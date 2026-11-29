@@ -77,6 +77,12 @@ def _spawn(port: int, mapname: str | None, extra: list[str] | None,
     if mapname:
         args.append(mapname)
     args += ["-game", "-windowed", "-ResX=1280", "-ResY=720", "-RCWebControlEnable", f"-UAPRCPort={port}"]
+    # Bind the client's RC HTTP server on ITS port from the first moment. Without this
+    # WebRemoteControl starts on the project's configured port (the editor already holds it) and logs
+    # `LogHttpListener: Error: HttpListener unable to bind to 127.0.0.1:<editor port>`; the runtime
+    # then rebinds to -UAPRCPort, and the engine's restart retries the stale failed listener: a
+    # second identical Error. The ini override makes the startup bind and the rebind agree.
+    args.append(f"-ini:RemoteControl:[/Script/RemoteControlCommon.RemoteControlSettings]:RemoteControlHttpServerPort={port}")
     if no_vr:
         # Run flat (no HMD) so the boot flow takes the desktop/FPS path and doesn't wait
         # for a headset to be worn -- required for headless agent auto-testing. The game's
