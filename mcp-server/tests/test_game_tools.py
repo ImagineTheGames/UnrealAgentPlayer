@@ -124,3 +124,14 @@ def test_missing_or_bad_launch_file_is_empty(monkeypatch, tmp_path):
     assert game_mod.project_launch_args() == []
     (tmp_path / "uap-launch.json").write_text("{nope")
     assert game_mod.project_launch_args() == []
+
+
+def test_spawn_binds_rc_port_from_startup(monkeypatch):
+    """The client's RC server must bind its own port at startup, not the editor's configured one."""
+    seen = {}
+    monkeypatch.setattr(game_mod.subprocess, "Popen", lambda args, **kw: seen.setdefault("args", args) or FakeProc())
+    game_mod._spawn(30137, None, None)
+    args = seen["args"]
+    assert "-UAPRCPort=30137" in args
+    assert ("-ini:RemoteControl:[/Script/RemoteControlCommon.RemoteControlSettings]"
+            ":RemoteControlHttpServerPort=30137") in args
