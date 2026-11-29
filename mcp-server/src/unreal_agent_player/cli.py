@@ -288,10 +288,82 @@ def _report_note(args) -> int:
     return 0
 
 
+def _device_shot(args, platform: str, ident: str, file: str | None) -> tuple[dict, int]:
+    """Capture a device screenshot ITSELF (adb / ssh), stamp its source, refuse a blank frame,
+    attach to this agent's report. Shared by `uap device screenshot` and
+    `uap report screenshot --source device:...`."""
+    from unreal_agent_player import device_capture as dc
+    from unreal_agent_player.png_stats import png_blank_stats
+
+    body: dict = {"ok": False, "platform": platform, "device": ident}
+    s, refusal = _report_for_attach(getattr(args, "agent", None))
+    if not file:
+        if s is None:
+            body["error"] = ("no output file and no open report: pass an ABSOLUTE <file.png>, "
+                             "or `report start` first")
+            return body, 1
+        file = str(s.run_dir / f"device_{int(time.time() * 1000)}.png")
+    if not os.path.isabs(file):
+        body["error"] = f"pass an ABSOLUTE path for the image, got {file!r}"
+        return body, 1
+    try:
+        png, stamp = dc.capture(platform, ident)
+    except dc.DeviceError as exc:
+        body["error"] = f"device capture failed: {exc}"
+        return body, 1
+    os.makedirs(os.path.dirname(file) or ".", exist_ok=True)
+    with open(file, "wb") as fh:
+        fh.write(png)
+    stats = png_blank_stats(file)
+    body.update({"path": file, "exists": True, "source": dc.describe(stamp), "stamp": stamp,
+                 "provenance": dc.provenance(stamp), "blank": stats.get("blank")})
+    if stats.get("blank") is True:
+        body["error"] = (f"BLANK device capture ({stats.get('reason')}): screen off, headset asleep "
+                         f"or app not presenting. NOT attached as proof.")
+        return body, 1
+    if refusal:
+        body["report"] = refusal
+    elif s is not None:
+        rel = s.add_screenshot(file, getattr(args, "caption", "") or "",
+                               provenance=dc.provenance(stamp), source=stamp)
+        body["attached"] = rel
+        try:
+            s.add_tool_call("device screenshot", {"platform": platform, "device": ident, "file": file},
+                            ok=True, ms=0, error=None)
+        except Exception:
+            pass
+    body["ok"] = True
+    return body, 0
+
+
+def _device(args) -> int:
+    """`uap device screenshot <abs.png> --quest <serial> | --frame <host>`."""
+    if bool(args.quest) == bool(args.frame):
+        _emit({"ok": False, "error": "pass exactly one of --quest <adb serial> or --frame <ssh host>"})
+        return 2
+    plat, ident = ("quest", args.quest) if args.quest else ("frame", args.frame)
+    body, rc = _device_shot(args, plat, ident, args.file)
+    _emit(body)
+    return rc
+
+
 def _report_screenshot(args) -> int:
-    """Attach an EXISTING image file to the active report (vs the top-level `screenshot`
-    verb, which captures from the editor via RC and attaches). Useful when the image was
-    produced another way (e.g. `uap exec` HighResShot from an editor RC can't reach)."""
+    """Attach an image to the active report. With --source device:quest:<serial> (or
+    device:frame:<host>) uap CAPTURES it itself and stamps the device as the source; a plain
+    file attach carries no source and is never pass proof."""
+    if getattr(args, "source", None):
+        from unreal_agent_player import device_capture as dc
+        try:
+            plat, ident = dc.parse_source(args.source)
+        except dc.DeviceError as exc:
+            _emit({"ok": False, "error": str(exc)})
+            return 2
+        body, rc = _device_shot(args, plat, ident, args.file)
+        _emit(body)
+        return rc
+    if not args.file:
+        _emit({"ok": False, "error": "report screenshot needs <file> (or --source device:...)"})
+        return 2
     s = _require_active(getattr(args, "agent", None))
     if s is None:
         return 2
@@ -3825,6 +3897,11 @@ DRIVE + OBSERVE
                                   capture a STANDALONE -game client's window (PrintWindow; works
                                   unfocused/paused), stamped with its process/project/context;
                                   blank frames refused; counts as pass proof for its project
+  uap device screenshot <abs.png> --quest <adb-serial> | --frame <ssh-host>
+                                  capture a HEADSET build (Quest adb screencap / Frame ssh) with
+                                  verified provenance (source=device:quest:<serial>, time,
+                                  foreground app); counts as pass proof. Same via
+                                  `uap report screenshot --source device:quest:<serial>`
   uap helpers [--grep RE] [--names]   list the project's test helpers with their arg schemas
 
 LEVEL (change the open map SAFELY -- never load_level from `uap exec`)
@@ -4119,7 +4196,8 @@ VERBS (uap help <verb>)
   level open <map> | level current   change/read the open level; never load_level via exec
   rc <Func> k=v ...              a plugin UFUNCTION over Remote Control
   read-ui | click <text> | tab <id> | nav <dir>     on-screen UMG / CommonUI
-  screenshot <abs.png> [--window <client>]          3D + UI composite; standalone clients
+  screenshot <abs.png> [--window <client>]   3D + UI composite
+  device screenshot <png> --quest|--frame
   input hold|axis|release|status|mouse              sustained / analog / mouse input
   sample start|read|stop         per-frame property series, --name for several at once
   log cursor|tail|since          editor log ring; --grep, cursor-based sweeps
@@ -4167,7 +4245,7 @@ _HELP_SECTIONS = {
     "exec-file": ("DRIVE + OBSERVE",), "read-ui": ("DRIVE + OBSERVE",),
     "click": ("DRIVE + OBSERVE",), "tab": ("DRIVE + OBSERVE",), "nav": ("DRIVE + OBSERVE",),
     "screenshot": ("DRIVE + OBSERVE",), "helpers": ("DRIVE + OBSERVE",),
-    "viewport": ("DRIVE + OBSERVE",),
+    "viewport": ("DRIVE + OBSERVE",), "device": ("DRIVE + OBSERVE",),
     "level": ("LEVEL (",),
     "instances": ("DRIVE + OBSERVE", "FLAGS:"),
     "input": ("SUSTAINED INPUT", "MOUSE"),
@@ -4568,8 +4646,13 @@ def build_parser() -> argparse.ArgumentParser:
     # --project (shared parent) selects the editor these diagnostics are read from, via exec.
     rd.set_defaults(func=_report_diag)
     rsh = rep.add_parser("screenshot", parents=[common])
-    rsh.add_argument("file")
+    rsh.add_argument("file", nargs="?", default=None)
     rsh.add_argument("--caption", default="")
+    rsh.add_argument("--source", default=None, metavar="device:quest:SERIAL|device:frame:HOST",
+                     help="uap captures from that device itself (adb screencap / ssh) and stamps "
+                          "it as the source, which counts as pass proof. Only a device spec uap "
+                          "then verifies by capturing is accepted; a hand-typed source cannot "
+                          "be recorded. <file> = where to save (default: the report folder)")
     rsh.set_defaults(func=_report_screenshot)
     rf = rep.add_parser("finish", parents=[common])
     rf.add_argument("verdict", choices=["pass", "fail"])
@@ -4869,6 +4952,18 @@ def build_parser() -> argparse.ArgumentParser:
         xg.set_defaults(func=_xr)
 
     # PIE pawn placement: the PIE-safe way to put the pawn next to a test object.
+    dv = sub.add_parser("device", help="screenshot a headset build (Quest over adb, Frame over ssh) "
+                                       "with verified provenance")
+    dvs = dv.add_subparsers(dest="device_cmd", required=True)
+    dvsh = dvs.add_parser("screenshot", parents=[proj],
+                          help="capture the device screen itself, stamp source=device:..., attach "
+                               "to the report; counts as pass proof")
+    dvsh.add_argument("file", help="absolute .png path to write")
+    dvsh.add_argument("--quest", default=None, metavar="SERIAL", help="adb serial (adb exec-out screencap)")
+    dvsh.add_argument("--frame", default=None, metavar="HOST",
+                      help="ssh host of the Steam Frame (grim; override with $UAP_FRAME_SHOT_CMD)")
+    dvsh.add_argument("--caption", default="")
+    dvsh.set_defaults(func=_device)
     gm = sub.add_parser("game", help="control a standalone -game client (needs --instance)")
     gms = gm.add_subparsers(dest="game_cmd", required=True)
     gc = gms.add_parser("close", parents=[proj],
