@@ -10,6 +10,7 @@ import httpx
 
 from unreal_agent_player import coordination as _coord
 from unreal_agent_player import launch_registry as _reg
+from unreal_agent_player import steam_session as _steam_session
 from unreal_agent_player.errors import ErrorCode, error_response, ok_response
 from unreal_agent_player.instances import InstanceRegistry
 from unreal_agent_player.tools import machine as _machine
@@ -119,6 +120,9 @@ async def game_launch(
 ) -> dict[str, Any]:
     # A game client is a game window: it needs the machine-wide lock exactly as PIE does, and holds
     # it for as long as the process lives (the hold tracks its pid and frees itself on exit).
+    # PC and Frame share one Steam account: wait (bounded) while the Frame test leg holds the steam-session flag.
+    # Before the machine lock, so a long wait never blocks other agents' PIE.
+    await _steam_session.wait_free("uap game launch")
     grant, refusal = _machine.take_sticky("game:launch")
     if refusal is not None:
         return refusal
