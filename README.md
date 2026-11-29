@@ -197,3 +197,7 @@ that changes a plugin signature has to say): **[CONTRIBUTING.md](CONTRIBUTING.md
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+### Device screenshots (Quest / Steam Frame)
+
+`uap device screenshot <abs.png> --quest <adb-serial>` runs `adb exec-out screencap -p`, checks the device answers as that serial, and stamps `source=device:quest:<serial>`, the time and the foreground package/activity. `--frame <ssh-host>` does the same over ssh (`grim`, override with `$UAP_FRAME_SHOT_CMD`). `uap report screenshot --source device:quest:<serial>` captures the same way straight into the report. uap always captures itself; a hand-typed source is rejected, and a plain file attach (no provenance) still auto-fails `report finish pass`.
