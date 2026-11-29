@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from typing import Awaitable, Callable
+from collections.abc import Awaitable, Callable
 
 STALE_SECONDS = 600.0
 MAX_WAIT_SECONDS = 600.0
