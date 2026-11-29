@@ -40,7 +40,7 @@ def _run(cmd: list[str], timeout: float = 30.0) -> bytes:
     if not exe:
         raise DeviceError(f"`{cmd[0]}` not found on PATH")
     try:
-        p = subprocess.run([exe] + cmd[1:], capture_output=True, timeout=timeout)
+        p = subprocess.run([exe] + cmd[1:], capture_output=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired as exc:
         raise DeviceError(f"`{' '.join(cmd[:4])}...` timed out after {timeout:.0f}s") from exc
     if p.returncode != 0:
