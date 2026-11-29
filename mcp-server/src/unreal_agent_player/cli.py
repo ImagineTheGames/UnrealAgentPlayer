@@ -4196,8 +4196,8 @@ VERBS (uap help <verb>)
   level open <map> | level current   change/read the open level; never load_level via exec
   rc <Func> k=v ...              a plugin UFUNCTION over Remote Control
   read-ui | click <text> | tab <id> | nav <dir>     on-screen UMG / CommonUI
-  screenshot <abs.png> [--window <client>]          3D + UI composite; standalone clients
-  device screenshot <abs.png> --quest <serial>|--frame <host>   Quest/Frame build, verified source
+  screenshot <abs.png> [--window <client>]   3D + UI composite
+  device screenshot <png> --quest|--frame
   input hold|axis|release|status|mouse              sustained / analog / mouse input
   sample start|read|stop         per-frame property series, --name for several at once
   log cursor|tail|since          editor log ring; --grep, cursor-based sweeps
