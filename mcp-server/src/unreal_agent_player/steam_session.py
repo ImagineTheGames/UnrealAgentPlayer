@@ -5,6 +5,9 @@ The PC and the Steam Frame share ONE Steam account. While the SOVR device-test s
 ``%USERPROFILE%/.sovr-ops/device-busy/steam-session``; a PC game client started meanwhile logs the
 other session out ("Logged In Elsewhere"). ``wait_free`` holds a game launch (bounded) while that flag
 is fresh. A flag older than 10 minutes is stale, so a crashed holder never blocks forever.
+Test clients NEVER touch the owner's Steam session by default (owner 2026-11-29: a -game client that
+initialised Steam as the owner coincided with two "Logged In Elsewhere" kicks): ``game_launch`` adds
+``-NOSTEAM`` unless ``use_steam=true`` AND the ``steam-ok`` flag file exists next to the flag above.
 Override the directory with UAP_STEAM_SESSION_DIR (tests).
 """
 from __future__ import annotations
@@ -23,6 +26,15 @@ def flag_path() -> str:
     base = os.environ.get("UAP_STEAM_SESSION_DIR") or os.path.join(
         os.environ.get("USERPROFILE") or os.path.expanduser("~"), ".sovr-ops", "device-busy")
     return os.path.join(base, "steam-session")
+
+
+def steam_ok_path() -> str:
+    """Opt-in flag a director creates ONLY when the owner says a test client may use the real Steam session."""
+    return os.path.join(os.path.dirname(flag_path()), "steam-ok")
+
+
+def steam_ok() -> bool:
+    return os.path.isfile(steam_ok_path())
 
 
 def fresh_flag(now: float | None = None) -> str | None:

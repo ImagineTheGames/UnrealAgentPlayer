@@ -116,13 +116,22 @@ async def game_launch(
     *, registry: InstanceRegistry, rc: Any = None, py_exec: Any = None,
     target: str = "standalone", map: str | None = None,
     extra_args: list[str] | None = None, no_vr: bool = True,
-    default_args: bool = True,
+    default_args: bool = True, use_steam: bool = False,
 ) -> dict[str, Any]:
     # A game client is a game window: it needs the machine-wide lock exactly as PIE does, and holds
     # it for as long as the process lives (the hold tracks its pid and frees itself on exit).
     # PC and Frame share one Steam account: wait (bounded) while the Frame test leg holds the steam-session flag.
     # Before the machine lock, so a long wait never blocks other agents' PIE.
-    await _steam_session.wait_free("uap game launch")
+    # Test clients never touch the owner's Steam session: -NOSTEAM unless use_steam AND the steam-ok flag exists.
+    if use_steam and not _steam_session.steam_ok():
+        return error_response(
+            ErrorCode.GAME_LAUNCH_FAILED,
+            f"use_steam refused: {_steam_session.steam_ok_path()} does not exist. Test clients run -NOSTEAM so they "
+            "cannot log the owner's Steam account out; only the director creates that file, when the owner allows Steam.")
+    if use_steam:
+        await _steam_session.wait_free("uap game launch")
+    else:
+        extra_args = [a for a in (extra_args or []) if a.lower() != "-nosteam"] + ["-NOSTEAM"]
     grant, refusal = _machine.take_sticky("game:launch")
     if refusal is not None:
         return refusal

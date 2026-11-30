@@ -100,7 +100,7 @@ async def test_game_launch_applies_project_default_args(monkeypatch, tmp_path):
     _project(tmp_path, monkeypatch, ["-ini:Engine:[X]:Y=Anonymous"])
     seen = _capture(monkeypatch)
     r = await game_mod.game_launch(registry=InstanceRegistry(editor_port=30010), extra_args=["-foo"])
-    assert r["ok"] and seen["extra"] == ["-ini:Engine:[X]:Y=Anonymous", "-foo"]
+    assert r["ok"] and seen["extra"] == ["-ini:Engine:[X]:Y=Anonymous", "-foo", "-NOSTEAM"]
 
 
 @pytest.mark.asyncio
@@ -108,10 +108,10 @@ async def test_game_launch_default_args_opt_out(monkeypatch, tmp_path):
     _project(tmp_path, monkeypatch, ["-bar"])
     seen = _capture(monkeypatch)
     await game_mod.game_launch(registry=InstanceRegistry(editor_port=30010), default_args=False)
-    assert not seen["extra"]
+    assert seen["extra"] == ["-NOSTEAM"]   # only the Steam guard, no project defaults
     monkeypatch.setenv("UAP_NO_PROJECT_LAUNCH_ARGS", "1")
     await game_mod.game_launch(registry=InstanceRegistry(editor_port=30010))
-    assert not seen["extra"]
+    assert seen["extra"] == ["-NOSTEAM"]
 
 
 def test_merge_explicit_arg_overrides_default():
