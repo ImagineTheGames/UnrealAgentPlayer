@@ -85,3 +85,51 @@ def test_exec_refuses_and_does_not_run(capsys):
     assert cli.main(["exec", WITH_WORLD[0]]) == 1
     assert _Fake.ran == []
     assert "SONavDevLibrary" in json.loads(capsys.readouterr().out)["error"]
+
+
+ALIAS = [
+    "n = unreal.NavigationSystemV1\nr = n.find_path_to_location_synchronously(w, a, b)",
+    "n=unreal.NavigationSystemV1\nn.project_point_to_navigation(w, p)",
+    "f = getattr(unreal.NavigationSystemV1, 'find_path_to_location_synchronously')",
+    "f = unreal.NavigationSystemV1.find_path_to_location_synchronously\nf(w, a, b)",
+]
+
+
+@pytest.mark.parametrize("code", ALIAS)
+def test_alias_refused_while_pie_live(code):
+    msg = cli._exec_nav_cdo_refusal(code)
+    assert msg and "SONavDevLibrary" in msg
+
+
+@pytest.mark.parametrize("code", ALIAS)
+def test_alias_allowed_when_no_pie(code):
+    _PIE["live"] = False
+    assert cli._exec_nav_cdo_refusal(code) is None
+
+
+def test_isinstance_not_refused():
+    assert cli._exec_nav_cdo_refusal("isinstance(x, unreal.NavigationSystemV1)") is None
+
+
+MATPROP_LOOPS = [
+    "for p in unreal.MaterialProperty:\n    unreal.MaterialEditingLibrary.get_material_property_input_node(m, p)",
+    "[unreal.MaterialEditingLibrary.get_material_property_input_node(m, p) for p in list(unreal.MaterialProperty)]",
+    "for n in dir(unreal.MaterialProperty):\n    get_material_property_input_node(m, getattr(unreal.MaterialProperty, n))",
+]
+
+
+@pytest.mark.parametrize("code", MATPROP_LOOPS)
+def test_matprop_loop_refused(code):
+    msg = cli._exec_matprop_loop_refusal(code)
+    assert msg and "MaterialProperty" in msg
+
+
+def test_matprop_single_call_allowed():
+    code = "unreal.MaterialEditingLibrary.get_material_property_input_node(m, unreal.MaterialProperty.MP_BASE_COLOR)"
+    assert cli._exec_matprop_loop_refusal(code) is None
+    assert cli._exec_matprop_loop_refusal("for p in props: print(p)") is None
+
+
+def test_exec_refuses_matprop_loop_and_does_not_run(capsys):
+    assert cli.main(["exec", MATPROP_LOOPS[0]]) == 1
+    assert _Fake.ran == []
