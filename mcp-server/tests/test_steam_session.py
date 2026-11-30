@@ -87,6 +87,7 @@ class _P:
 
 async def _launch(monkeypatch, **kw):
     seen = {}
+    monkeypatch.setenv("UAP_NO_PROJECT_LAUNCH_ARGS", "1")  # hermetic: ignore the machine uap-launch.json
     monkeypatch.setattr(game_mod, "_spawn", lambda port, m, extra, no_vr=True: seen.update(extra=extra) or _P())
     async def _ready(port): return True
     monkeypatch.setattr(game_mod, "_wait_rc_ready", _ready)
