@@ -3580,19 +3580,17 @@ def _exec_pie_write_refusal(code: str, client_tag: str = "", allowlisted: bool =
 # and UNavigationSystemV1::GetWorld ensures on its CDO (`!HasAnyFlags(RF_ClassDefaultObject)`,
 # NavigationSystem.h:293) -> crash report + editor incident (2026-11-23, jobs e0072e28 / 022041e5).
 # Passing a PIE world does NOT help. The no-world spelling is refused even with no PIE (always wrong).
-_EXEC_NAV_STATIC_RE = re.compile(r"\bNavigationSystemV1\s*\.\s*(?P<fn>[A-Za-z_]\w*)\s*\(")
+from unreal_agent_player.nav_guard import (
+    EXEC_NAV_ALIAS_RE as _EXEC_NAV_ALIAS_RE,
+)
+from unreal_agent_player.nav_guard import (
+    EXEC_NAV_STATIC_RE as _EXEC_NAV_STATIC_RE,
+)
+from unreal_agent_player.nav_guard import (
+    nav_refusal_message,
+)
+
 _EXEC_NAV_NOWORLD_RE = re.compile(r"\bNavigationSystemV1\s*\.\s*[A-Za-z_]\w*\s*\(\s*(?:\)|None\b|,)")
-
-
-# The same CDO call reached through an alias, which the literal-spelling regex above cannot see:
-# `n = unreal.NavigationSystemV1` then `n.find_path_to_location_synchronously(w, a, b)` -> the same
-# editor ensure (SHARED EDITOR CRASH, 2026-11-29 22:30, UECC-Windows-DAA299E6...). Also `getattr(
-# unreal.NavigationSystemV1, name)` and a bound static (`f = unreal.NavigationSystemV1.fn`).
-_EXEC_NAV_ALIAS_RE = re.compile(
-    r"(?:=\s*(?:unreal\s*\.\s*)?NavigationSystemV1\s*(?:$|[;,)#])"
-    r"|\bgetattr\s*\(\s*(?:unreal\s*\.\s*)?NavigationSystemV1\b"
-    r"|=\s*(?:unreal\s*\.\s*)?NavigationSystemV1\s*\.\s*[A-Za-z_]\w*\s*(?:$|[;#]))",
-    re.MULTILINE)
 
 
 def _exec_nav_cdo_refusal(code: str, project: str | None = None) -> str | None:
@@ -3611,14 +3609,7 @@ def _exec_nav_cdo_refusal(code: str, project: str | None = None) -> str | None:
                 return None
         except (AgentError, json.JSONDecodeError):
             return None  # editor unreachable: nothing to crash, the real call will report that
-    return (f"refusing: `NavigationSystemV1.{fn}(` from Python ensures while PIE is live, "
-            "whatever the arguments (PIE runs it on the class default object; "
-            "`UNavigationSystemV1::GetWorld` ensures `!HasAnyFlags(RF_ClassDefaultObject)` "
-            "[NavigationSystem.h:293]) and writes a crash report on the SHARED editor. Passing a "
-            "world does not help. Use the game-side helper instead: "
-            "`unreal.SONavDevLibrary.find_nav_path(pie_world, start, end)`, "
-            "`.project_point_to_nav(pie_world, point, extent)`, `.get_nav_data_summary(pie_world)`. "
-            "The script was NOT run.")
+    return nav_refusal_message(fn)
 
 
 # `MaterialEditingLibrary.get_material_property_input_node` on a property the material does not expose
