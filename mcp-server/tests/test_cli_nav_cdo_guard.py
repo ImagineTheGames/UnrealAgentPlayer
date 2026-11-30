@@ -133,3 +133,35 @@ def test_matprop_single_call_allowed():
 def test_exec_refuses_matprop_loop_and_does_not_run(capsys):
     assert cli.main(["exec", MATPROP_LOOPS[0]]) == 1
     assert _Fake.ran == []
+
+
+MORE_FNS = [
+    "unreal.NavigationSystemV1.is_navigation_being_built(world)",
+    "unreal.NavigationSystemV1.get_navigation_system(world)",
+    "unreal.NavigationSystemV1.get_current(world)",
+    "from unreal import NavigationSystemV1 as N\nN.is_navigation_being_built(w)",
+    "print(unreal.NavigationSystemV1.is_navigation_being_built)",
+]
+
+
+@pytest.mark.parametrize("code", MORE_FNS)
+def test_more_fns_refused_while_pie_live(code):
+    msg = cli._exec_nav_cdo_refusal(code)
+    assert msg and "SONavDevLibrary" in msg and "editor-python-traps.md" in msg
+
+
+def test_static_class_allowed():
+    assert cli._exec_nav_cdo_refusal("unreal.NavigationSystemV1.static_class()") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", MORE_FNS)
+async def test_mcp_exec_python_refuses_nav_static(code):
+    from unreal_agent_player.tools.python_exec import exec_python
+
+    class Py:
+        def exec_python(self, code, unattended=True):
+            raise AssertionError("must not run")
+
+    res = await exec_python(rc=None, py_exec=Py(), code=code)
+    assert res["ok"] is False and "SONavDevLibrary" in str(res)
