@@ -43,6 +43,40 @@ def project_launch_args() -> list[str]:
         return []
 
 
+def _project_dir() -> str:
+    uproject = os.environ.get("UAP_UPROJECT", r"E:\ImagineGames\SchoolsOutVR\SchoolsOut.uproject")
+    return os.path.dirname(uproject)
+
+
+def project_preflight() -> list[str]:
+    """Scripts from uap-launch.json {"preflight": ["rel/path.ps1"]}, run from the project root."""
+    try:
+        with open(os.path.join(_project_dir(), LAUNCH_ARGS_FILE), encoding="utf-8-sig") as fh:
+            data = json.load(fh)
+        items = data.get("preflight", []) if isinstance(data, dict) else []
+        return [str(a) for a in items if str(a).strip()]
+    except (OSError, ValueError):
+        return []
+
+
+async def run_preflight() -> str | None:
+    """Run each preflight script (powershell, cwd = project root). Return a failure message or None."""
+    root = _project_dir()
+    for script in project_preflight():
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
+                cwd=root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+            code = proc.returncode
+        except Exception as exc:  # missing powershell/script, timeout: refuse, never launch blind
+            return f"preflight {script!r} could not run: {exc}"
+        if code != 0:
+            tail = (out or b"").decode("utf-8", "replace").strip()[-500:]
+            return f"preflight {script!r} exited {code}: {tail}"
+    return None
+
+
 def merge_launch_args(defaults: list[str], extra: list[str] | None) -> list[str]:
     """Defaults first; an explicit extra arg with the same key (text before '=') wins."""
     given = {a.split("=", 1)[0].lower() for a in (extra or [])}
@@ -135,6 +169,9 @@ async def game_launch(
         await _steam_session.wait_free("uap game launch")
     else:
         extra_args = [a for a in (extra_args or []) if a.lower() != "-nosteam"] + ["-NOSTEAM"]
+    failure = await run_preflight()
+    if failure:
+        return error_response(ErrorCode.GAME_LAUNCH_FAILED, f"launch aborted by project {failure}")
     grant, refusal = _machine.take_sticky("game:launch")
     if refusal is not None:
         return refusal

@@ -5,6 +5,11 @@ from unreal_agent_player.instances import InstanceRegistry
 from unreal_agent_player.tools import game as game_mod
 
 
+@pytest.fixture(autouse=True)
+def _no_real_preflight(monkeypatch, tmp_path_factory):
+    monkeypatch.setenv("UAP_UPROJECT", str(tmp_path_factory.mktemp("proj") / "P.uproject"))
+
+
 class FakeProc:
     def __init__(self): self.pid = 4321; self._alive = True
     def poll(self): return None if self._alive else 0
@@ -135,3 +140,18 @@ def test_spawn_binds_rc_port_from_startup(monkeypatch):
     assert "-UAPRCPort=30137" in args
     assert ("-ini:RemoteControl:[/Script/RemoteControlCommon.RemoteControlSettings]"
             ":RemoteControlHttpServerPort=30137") in args
+
+
+@pytest.mark.asyncio
+async def test_preflight_failure_aborts_launch(monkeypatch, tmp_path):
+    import json
+    (tmp_path / "fail.ps1").write_text("exit 3")
+    (tmp_path / "ok.ps1").write_text("exit 0")
+    (tmp_path / "uap-launch.json").write_text(json.dumps({"preflight": ["fail.ps1"]}))
+    monkeypatch.setenv("UAP_UPROJECT", str(tmp_path / "P.uproject"))
+    seen = _capture(monkeypatch)
+    r = await game_mod.game_launch(registry=InstanceRegistry(editor_port=30010))
+    assert not r["ok"] and "exited 3" in str(r) and "extra" not in seen
+    (tmp_path / "uap-launch.json").write_text(json.dumps({"preflight": ["ok.ps1"]}))
+    r = await game_mod.game_launch(registry=InstanceRegistry(editor_port=30010))
+    assert r["ok"]
