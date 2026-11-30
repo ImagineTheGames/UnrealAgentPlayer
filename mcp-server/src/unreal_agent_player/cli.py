@@ -1181,6 +1181,12 @@ def _exec(args) -> int:
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
         _emit(body)
         return 1
+    mp = _exec_matprop_loop_refusal(code)
+    if mp:
+        body = {"ok": False, "error": mp}
+        _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
+        _emit(body)
+        return 1
     if getattr(args, "allow_pie_writes", False):
         if _EXEC_PIE_WRITE_RE.search(code) and (_client_tag() or _EXEC_PIE_WORLD_RE.search(code)):
             print("!!! WARNING: --allow-pie-writes: running property/transform writes on a live PIE "
@@ -3578,19 +3584,34 @@ _EXEC_NAV_STATIC_RE = re.compile(r"\bNavigationSystemV1\s*\.\s*(?P<fn>[A-Za-z_]\
 _EXEC_NAV_NOWORLD_RE = re.compile(r"\bNavigationSystemV1\s*\.\s*[A-Za-z_]\w*\s*\(\s*(?:\)|None\b|,)")
 
 
+# The same CDO call reached through an alias, which the literal-spelling regex above cannot see:
+# `n = unreal.NavigationSystemV1` then `n.find_path_to_location_synchronously(w, a, b)` -> the same
+# editor ensure (SHARED EDITOR CRASH, 2026-11-29 22:30, UECC-Windows-DAA299E6...). Also `getattr(
+# unreal.NavigationSystemV1, name)` and a bound static (`f = unreal.NavigationSystemV1.fn`).
+_EXEC_NAV_ALIAS_RE = re.compile(
+    r"(?:=\s*(?:unreal\s*\.\s*)?NavigationSystemV1\s*(?:$|[;,)#])"
+    r"|\bgetattr\s*\(\s*(?:unreal\s*\.\s*)?NavigationSystemV1\b"
+    r"|=\s*(?:unreal\s*\.\s*)?NavigationSystemV1\s*\.\s*[A-Za-z_]\w*\s*(?:$|[;#]))",
+    re.MULTILINE)
+
+
 def _exec_nav_cdo_refusal(code: str, project: str | None = None) -> str | None:
-    """Refusal for `unreal.NavigationSystemV1.<static>(` while PIE is live (any arguments), or with
-    an empty/None world at any time. Points at `unreal.SONavDevLibrary`."""
+    """Refusal for `unreal.NavigationSystemV1.<static>(` while PIE is live (any arguments, also via an
+    alias / getattr), or with an empty/None world at any time. Points at `unreal.SONavDevLibrary`."""
     m = _EXEC_NAV_STATIC_RE.search(code or "")
     if not m:
-        return None
-    if not _EXEC_NAV_NOWORLD_RE.search(code or ""):
+        if not _EXEC_NAV_ALIAS_RE.search(code or ""):
+            return None
+        fn = "<alias>"
+    else:
+        fn = m.group("fn")
+    if m is None or not _EXEC_NAV_NOWORLD_RE.search(code or ""):
         try:
             if not _rc_call("IsInPIE", {}, project):
                 return None
         except (AgentError, json.JSONDecodeError):
             return None  # editor unreachable: nothing to crash, the real call will report that
-    return (f"refusing: `NavigationSystemV1.{m.group('fn')}(` from Python ensures while PIE is live, "
+    return (f"refusing: `NavigationSystemV1.{fn}(` from Python ensures while PIE is live, "
             "whatever the arguments (PIE runs it on the class default object; "
             "`UNavigationSystemV1::GetWorld` ensures `!HasAnyFlags(RF_ClassDefaultObject)` "
             "[NavigationSystem.h:293]) and writes a crash report on the SHARED editor. Passing a "
@@ -3598,6 +3619,28 @@ def _exec_nav_cdo_refusal(code: str, project: str | None = None) -> str | None:
             "`unreal.SONavDevLibrary.find_nav_path(pie_world, start, end)`, "
             "`.project_point_to_nav(pie_world, point, extent)`, `.get_nav_data_summary(pie_world)`. "
             "The script was NOT run.")
+
+
+# `MaterialEditingLibrary.get_material_property_input_node` on a property the material does not expose
+# dereferences null in the native thunk: ACCESS_VIOLATION reading 0x0 in
+# `UMaterialEditingLibrary::execGetMaterialPropertyInputNode` -> SHARED EDITOR CRASH 2026-11-29 22:41
+# (UECC-Windows-DAA299E6..._0001) when an agent looped it over every MaterialProperty value.
+_EXEC_MATPROP_CALL_RE = re.compile(r"\bget_material_property_input_node\s*\(")
+_EXEC_MATPROP_LOOP_RE = re.compile(
+    r"\bfor\b[^\n:]*\bMaterialProperty\b|\bdir\s*\(\s*(?:unreal\s*\.\s*)?MaterialProperty\b"
+    r"|\bMaterialProperty\s*\.\s*__(?:members|dict)__"
+    r"|\b(?:list|tuple|set|vars)\s*\(\s*(?:unreal\s*\.\s*)?MaterialProperty\b")
+
+
+def _exec_matprop_loop_refusal(code: str) -> str | None:
+    """Refusal for `get_material_property_input_node` driven by a loop over the MaterialProperty enum."""
+    if not _EXEC_MATPROP_CALL_RE.search(code or "") or not _EXEC_MATPROP_LOOP_RE.search(code or ""):
+        return None
+    return ("refusing: `get_material_property_input_node` inside a loop over `MaterialProperty`. A "
+            "property the material does not expose makes the native call dereference null "
+            "(ACCESS_VIOLATION in execGetMaterialPropertyInputNode) and kills the SHARED editor "
+            "(2026-11-29 22:41). Call it only for the specific properties this material is known to "
+            "use (e.g. MP_BASE_COLOR, MP_NORMAL), one explicit call each. The script was NOT run.")
 
 
 def _exec_travel_refusal(code: str) -> str | None:
