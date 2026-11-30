@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import subprocess
 from typing import Any
@@ -14,6 +15,8 @@ from unreal_agent_player import steam_session as _steam_session
 from unreal_agent_player.errors import ErrorCode, error_response, ok_response
 from unreal_agent_player.instances import InstanceRegistry
 from unreal_agent_player.tools import machine as _machine
+
+_log = logging.getLogger(__name__)
 
 _PROCS: dict[str, subprocess.Popen] = {}
 _REG_FILES: dict[str, Any] = {}
@@ -138,6 +141,10 @@ async def game_launch(
     port = registry.next_free_port()
     if default_args:
         extra_args = merge_launch_args(project_launch_args(), extra_args)
+    if use_steam and any(a.lower() == "-nosteam" for a in (extra_args or [])):
+        # steam-ok allowed real Steam: a project default (uap-launch.json) must not silently veto it.
+        extra_args = [a for a in extra_args if a.lower() != "-nosteam"]
+        _log.info("use_steam=true: stripped -NOSTEAM from merged launch args")
     try:
         proc = _spawn(port, map, extra_args, no_vr)
     except Exception:
