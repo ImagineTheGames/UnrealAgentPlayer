@@ -46,11 +46,27 @@ if ! "$PY" -m ruff check src tests; then
     exit 1
 fi
 
-echo "[pre-push] pytest -q (excluding editor-dependent remote-exec test)"
-if ! "$PY" -m pytest -q --deselect tests/test_python_remote_exec.py::test_exec_python_no_editor_raises; then
-    echo ""
-    echo "[pre-push] BLOCKED: tests failing."
-    exit 1
+# scripts/prepush-check runs the same pytest BEFORE `git push` and records the checked HEAD sha;
+# pytest here runs after git has connected to GitHub, which drops an idle connection after ~110 s.
+gitdir=$(git rev-parse --git-dir)
+case "$gitdir" in /*|?:*) : ;; *) gitdir="$root/$gitdir" ;; esac
+okfile="$gitdir/uap-prepush-ok"
+head_sha=$(git rev-parse HEAD)
+pushed_sha=""
+if [ -f "$okfile" ] && [ "$(tr -d '
+ ' < "$okfile")" = "$head_sha" ] && [ -z "$(git status --porcelain)" ]; then
+    pushed_sha="$head_sha"
+fi
+if [ -n "$pushed_sha" ]; then
+    echo "[pre-push] pytest already passed for $head_sha (scripts/prepush-check) -- skipping"
+else
+    echo "[pre-push] pytest -q (excluding editor-dependent remote-exec test)"
+    if ! "$PY" -m pytest -q --deselect tests/test_python_remote_exec.py::test_exec_python_no_editor_raises; then
+        echo ""
+        echo "[pre-push] BLOCKED: tests failing."
+        exit 1
+    fi
+
 fi
 
 echo "[pre-push] OK -- lint clean, tests green."

@@ -114,3 +114,12 @@ async def test_game_launch_use_steam_allowed_with_steam_ok(monkeypatch):
     _touch_steam_ok()
     r, seen = await _launch(monkeypatch, use_steam=True)
     assert r["ok"] and "-NOSTEAM" not in (seen["extra"] or [])
+
+
+@pytest.mark.asyncio
+async def test_use_steam_strips_nosteam_from_project_defaults(monkeypatch):
+    _touch_steam_ok()
+    monkeypatch.setattr(game_mod, "project_launch_args", lambda: ["-nosteam", "-foo"])
+    r, seen = await _launch(monkeypatch, use_steam=True)
+    assert r["ok"] and "-foo" in seen["extra"]
+    assert not any(a.lower() == "-nosteam" for a in seen["extra"])

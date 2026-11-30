@@ -1,0 +1,22 @@
+#!/bin/sh
+# Run the pre-push checks (ruff + pytest) BEFORE `git push`, so the slow part is not run while
+# git holds an idle connection to GitHub (which drops it on a loaded machine). On success, with a
+# clean working tree, writes .git/uap-prepush-ok containing HEAD's sha; .githooks/pre-push then
+# skips its pytest for that exact sha. Usage:  scripts/prepush-check && git push
+root=$(git rev-parse --show-toplevel) || exit 1
+gitdir=$(git rev-parse --git-dir) || exit 1
+case "$gitdir" in /*|?:*) : ;; *) gitdir="$root/$gitdir" ;; esac
+rm -f "$gitdir/uap-prepush-ok"
+if [ -n "$(git -C "$root" status --porcelain)" ]; then
+    echo "[prepush-check] working tree not clean: commit or stash first (ok-file only for a clean HEAD)."
+    exit 1
+fi
+cd "$root/mcp-server" || exit 1
+PY="./.venv/Scripts/python.exe"
+[ -x "$PY" ] || PY="python"
+echo "[prepush-check] ruff check src tests"
+"$PY" -m ruff check src tests || exit 1
+echo "[prepush-check] pytest -q"
+"$PY" -m pytest -q --deselect tests/test_python_remote_exec.py::test_exec_python_no_editor_raises || exit 1
+git -C "$root" rev-parse HEAD > "$gitdir/uap-prepush-ok"
+echo "[prepush-check] OK -- now: git push"

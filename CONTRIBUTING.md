@@ -20,6 +20,18 @@ cd mcp-server
 
 The pre-push hook runs the same lint + tests CI runs, plus the signature check below.
 
+Slow machine? git connects to GitHub before the hook runs, and GitHub drops the idle connection
+if pytest takes more than ~110 s ("send-pack: unexpected disconnect while reading sideband
+packet"). Run the checks first, then push:
+
+```sh
+scripts/prepush-check && git push
+```
+
+`scripts/prepush-check` runs ruff + the same pytest as the hook and, only with a clean working
+tree and passing checks, writes `.git/uap-prepush-ok` holding HEAD's sha. The hook skips pytest
+when that file matches HEAD (ruff and the signature check always run); otherwise it runs as before.
+
 A check that does not run the same thing as the gate it stands in for is not a check. The hook
 and `ci-python` run the same `ruff check src tests`, which is necessary and was not sufficient:
 `ruff>=0.5` let the hook lint with the venv's ruff while CI installed a newer one with a wider
