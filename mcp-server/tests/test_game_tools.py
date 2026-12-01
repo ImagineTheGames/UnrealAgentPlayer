@@ -142,6 +142,14 @@ def test_spawn_binds_rc_port_from_startup(monkeypatch):
             ":RemoteControlHttpServerPort=30137") in args
 
 
+def test_spawn_disables_screensaver_inhibitor(monkeypatch):
+    """-game clients must not run the engine FScreenSaverInhibitor (SendInput every 50 s = real OS input)."""
+    seen = {}
+    monkeypatch.setattr(game_mod.subprocess, "Popen", lambda args, **kw: seen.setdefault("env", kw.get("env")) or FakeProc())
+    game_mod._spawn(30138, None, None)
+    assert seen["env"]["UE-DisallowScreenSaverInhibitor"] == "1"
+
+
 @pytest.mark.asyncio
 async def test_preflight_failure_aborts_launch(monkeypatch, tmp_path):
     import json

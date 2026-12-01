@@ -129,7 +129,11 @@ def _spawn(port: int, mapname: str | None, extra: list[str] | None,
         args.append("-nohmd")
     if extra:
         args += extra
-    return subprocess.Popen(args, **_no_activate_kwargs())
+    # Engine FScreenSaverInhibitor thread calls SendInput (zero-delta mouse move) every 50 s in every -game client:
+    # real OS input. The engine skips it when this env var is true. Owner rule 2026-11-11: no real OS input.
+    env = dict(os.environ)
+    env["UE-DisallowScreenSaverInhibitor"] = "1"
+    return subprocess.Popen(args, env=env, **_no_activate_kwargs())
 
 
 async def _wait_rc_ready(port: int, timeout: float = 90.0) -> bool:
