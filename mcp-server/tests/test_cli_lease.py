@@ -255,3 +255,37 @@ def test_waiter_release_succeeds_while_holders_pie_is_live(tmp_path, monkeypatch
     assert st["exclusive"]["agent"] == "A"      # holder untouched
     # ...and the holder's own release is still refused while PIE is live.
     assert main(["lease", "release", "--agent", "A", "--project", "demo"]) == 1
+
+
+def _status(capsys, extra):
+    capsys.readouterr()
+    assert main(["lease", "status", "--project", "demo"] + extra) == 0
+    return json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+
+def test_lease_status_holder_shape_contract_for_both_output_modes(tmp_path, monkeypatch, capsys):
+    """Callers (Grip View) must tell 'I hold the lease' from either output mode. The FULL body
+    names the holder under `exclusive`, the BRIEF body (UAP_OUTPUT=brief / --brief) under
+    `holder` and has no `exclusive` key at all. A caller that reads only one of them concludes
+    'nobody holds it' under the other mode, re-acquires and later releases the caller's lease
+    (2026-12-01). Both keys must stay present, with the holder's `agent`, and `None` when free."""
+    monkeypatch.setenv("UAP_REPORTS_DIR", str(tmp_path))
+    monkeypatch.setenv("UAP_MACHINE_LOCK", "0")
+    monkeypatch.delenv("UAP_AGENT_ID", raising=False)
+    monkeypatch.delenv("UAP_OUTPUT", raising=False)
+
+    free_full = _status(capsys, ["--full"])
+    free_brief = _status(capsys, ["--brief"])
+    assert "exclusive" in free_full and free_full["exclusive"] is None
+    assert "holder" in free_brief and free_brief["holder"] is None
+    assert "exclusive" not in free_brief
+
+    assert main(["lease", "acquire", "exclusive", "--reason", "pie", "--agent", "gv-fix",
+                 "--project", "demo", "--wait", "0"]) == 0
+    full = _status(capsys, ["--full", "--agent", "gv-fix"])
+    brief = _status(capsys, ["--brief", "--agent", "gv-fix"])
+    assert full["exclusive"]["agent"] == "gv-fix"
+    assert brief["holder"]["agent"] == "gv-fix"
+    assert "exclusive" not in brief and "holder" not in full
+    monkeypatch.setenv("UAP_OUTPUT", "brief")
+    assert _status(capsys, ["--agent", "gv-fix"])["holder"]["agent"] == "gv-fix"
