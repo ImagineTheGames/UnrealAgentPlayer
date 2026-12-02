@@ -358,7 +358,7 @@ def test_main_never_crashes_printing_non_ascii_on_cp1252_stdout(monkeypatch):
                         lambda a: print("café straße ← 中文") or 0)
     assert cli.main(["log", "since", "--since", "37"]) == 0
     fake.flush()
-    assert "café".encode("utf-8") in raw.getvalue()
+    assert "café".encode() in raw.getvalue()
 
 
 def test_log_since_accepts_a_positional_cursor(monkeypatch, capsys):
