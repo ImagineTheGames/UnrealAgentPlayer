@@ -95,6 +95,8 @@ def _pid_alive(pid: int) -> bool:
 SUBSYSTEM_OBJECT_PATH = "/Engine/Transient.UAPAgentSubsystem_0"
 DEFAULT_PRESET_NAME = "UAP_Preset"
 PRESET_FUNCTION_URL = "/remote/preset/{preset}/function/{func}"
+# Any non-empty value satisfies the engine's /remote/batch Passphrase lookup (see call_batch).
+BATCH_PASSPHRASE = "uap"
 
 
 def rc_for_port(port: int, timeout: float = 10.0) -> RemoteControlClient:
@@ -205,6 +207,43 @@ class RemoteControlClient:
         if vals and isinstance(vals[0], dict) and "ReturnValue" in vals[0]:
             return vals[0]["ReturnValue"]
         return body
+
+    async def call_batch(self, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """PUT /remote/batch: several preset calls applied in ONE engine frame.
+
+        `requests` are {"URL": "/remote/preset/<p>/function/<f>", "Body": {...}} dicts. The
+        Passphrase header is ALWAYS sent and never empty: the engine's WebRemoteControl.cpp
+        (~line 930) indexes a TMap by it with operator[] on /remote/batch, so a missing or empty
+        header crashes a -game client (ClickUp 17tm467bk4x). Returns the per-request responses.
+        """
+        payload = {"Requests": [
+            {"RequestId": i, "URL": r["URL"], "Verb": r.get("Verb", "PUT"), "Body": r.get("Body", {})}
+            for i, r in enumerate(requests)]}
+        try:
+            resp = await self._client.put(f"{self._base}/remote/batch", json=payload,
+                                          headers={"Passphrase": BATCH_PASSPHRASE})
+        except httpx.ConnectError as exc:
+            raise AgentError(
+                ErrorCode.UE_UNREACHABLE,
+                f"Could not reach Remote Control at {self._base}: {exc}",
+                retry_hint="start UE editor and enable Remote Control HTTP server",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise AgentError(
+                ErrorCode.UE_UNREACHABLE, f"HTTP error talking to Remote Control: {exc}"
+            ) from exc
+        if resp.status_code >= 400:
+            raise AgentError(
+                ErrorCode.UE_UNREACHABLE,
+                f"Remote Control batch returned {resp.status_code}: {resp.text[:200]}",
+                recoverable=False,
+            )
+        try:
+            body = resp.json()
+        except json.JSONDecodeError:
+            return []
+        out = body.get("Responses") if isinstance(body, dict) else body
+        return out if isinstance(out, list) else []
 
     async def exec_console(self, command: str) -> str:
         """Execute a console command through the stable preset endpoint."""
