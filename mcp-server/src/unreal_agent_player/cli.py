@@ -1992,12 +1992,22 @@ def _input(args) -> int:
             # The OpenXR path: Enhanced Input InjectInputForAction on the local player. A key
             # (hold/axis) stops at the PlayerController's key mappings; an action-driven game
             # (the VR pawn's jump stick) is only reachable this way.
-            body.update(_rc_object_json(
-                _INPUT_ACTION_OBJ, "InjectInputAction",
-                {"ActionPath": args.path, "Value": args.value,
-                 "Client": str(_CLIENT[0] or "").strip()},
-                args.project,
-                needs="driving an Enhanced Input action (uap input action); rebuild the plugin"))
+            seconds = getattr(args, "seconds", None)
+            if seconds is not None:
+                # Held mode: the plugin re-injects every engine tick for `seconds`, then injects 0.
+                body.update(_rc_object_json(
+                    _INPUT_ACTION_OBJ, "HoldInputAction",
+                    {"ActionPath": args.path, "Value": args.value, "Seconds": seconds,
+                     "Client": str(_CLIENT[0] or "").strip()},
+                    args.project,
+                    needs="holding an Enhanced Input action (uap input action --seconds); rebuild the plugin"))
+            else:
+                body.update(_rc_object_json(
+                    _INPUT_ACTION_OBJ, "InjectInputAction",
+                    {"ActionPath": args.path, "Value": args.value,
+                     "Client": str(_CLIENT[0] or "").strip()},
+                    args.project,
+                    needs="driving an Enhanced Input action (uap input action); rebuild the plugin"))
         elif sub == "release":
             if not (args.key or getattr(args, "all", False)):
                 # A bare release used to drop EVERY hold and flush every pressed key, so a caller
@@ -4883,6 +4893,10 @@ def build_parser() -> argparse.ArgumentParser:
     iact.add_argument("value", type=float, nargs="?", default=1.0,
                       help="action value (bool actions: >0.5 = pressed). One injection lasts one "
                            "input tick; feed 0 after to release / re-arm an edge gate")
+    iact.add_argument("--seconds", type=float, default=None, metavar="S",
+                      help="HOLD the value: re-inject every engine tick in-engine for S seconds, then "
+                           "inject 0. Needed for locomotion (ControllerMovementLeft/Right): a single "
+                           "injection lasts one tick and walks 0 cm")
     iact.set_defaults(func=_input)
     ir = inps.add_parser("release", parents=[proj],
                          help="end ONE named hold early (--all: every hold + flush, recovery)")

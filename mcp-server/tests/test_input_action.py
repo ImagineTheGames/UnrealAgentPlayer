@@ -85,3 +85,38 @@ def test_cpp_really_injects_for_the_action():
     assert "InjectInputForAction(" in src
     assert "UEnhancedInputLocalPlayerSubsystem" in src
     assert '"EnhancedInput"' in BUILD_CS.read_text(encoding="utf-8")
+
+
+def test_seconds_selects_the_held_call_with_duration(monkeypatch, capsys):
+    seen = _stub(monkeypatch, {"ok": True, "held": True})
+    rc = cli.main(["input", "action", "/Game/VRE/Input/Actions/ControllerMovementLeft", "1", "--seconds", "2"])
+    assert rc == 0
+    obj, func, params = seen[0]
+    assert obj == "/Script/UnrealAgentPlayerRuntime.Default__UAPInputActionLibrary"
+    assert func == "HoldInputAction"
+    assert params["ActionPath"] == "/Game/VRE/Input/Actions/ControllerMovementLeft"
+    assert params["Value"] == 1.0
+    assert params["Seconds"] == 2.0
+    assert params["Client"] == ""
+    assert _out(capsys)["held"] is True
+
+
+def test_held_call_forwards_client(monkeypatch):
+    seen = _stub(monkeypatch, {"ok": True})
+    cli.main(["input", "action", "/Game/A/IA_X", "1", "--seconds", "0.5", "--client", "2"])
+    assert seen[0][1] == "HoldInputAction"
+    assert seen[0][2]["Client"] == "2"
+
+
+def test_without_seconds_stays_one_shot(monkeypatch):
+    seen = _stub(monkeypatch, {"ok": True})
+    cli.main(["input", "action", "/Game/A/IA_X", "1"])
+    assert seen[0][1] == "InjectInputAction"
+    assert "Seconds" not in seen[0][2]
+
+
+def test_cpp_hold_reinjects_every_tick_and_recentres():
+    src = LIB_CPP.read_text(encoding="utf-8")
+    assert "HoldInputAction(" in src
+    assert "FTSTicker" in src          # the hold is driven in-engine, not by CLI round trips
+    assert "UAPInjectActionOnce(A, 0.f" in src   # re-centres to 0 when the hold ends

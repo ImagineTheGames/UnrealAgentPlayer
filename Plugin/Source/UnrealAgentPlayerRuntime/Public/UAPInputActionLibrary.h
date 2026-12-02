@@ -22,4 +22,14 @@ public:
      */
     UFUNCTION(BlueprintCallable, Category="Agent|Input")
     static FString InjectInputAction(FString ActionPath, float Value, FString Client);
+
+    /**
+     * Held variant [17tm467b99p]: re-injects Value every engine tick for Seconds, then injects 0 and stops.
+     * One InjectInputForAction lasts one input tick, so a locomotion action (ControllerMovementLeft/Right on
+     * the VR pawn) never accumulates movement from a single call. The ticker runs in-engine, so CLI
+     * round-trip jitter does not shorten the hold. A second hold on the same action + client replaces the
+     * first. Returns JSON {ok, action, value, error, seconds, held}.
+     */
+    UFUNCTION(BlueprintCallable, Category="Agent|Input")
+    static FString HoldInputAction(FString ActionPath, float Value, float Seconds, FString Client);
 };
