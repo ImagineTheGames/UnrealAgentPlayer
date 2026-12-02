@@ -16,6 +16,7 @@ from datetime import datetime as datetime_cls
 from datetime import timezone
 
 from unreal_agent_player import coordination as _coord
+from unreal_agent_player import social_guard as _social
 from unreal_agent_player import throttle as _throttle
 from unreal_agent_player.errors import AgentError, ErrorCode
 from unreal_agent_player.reporting import session as sess
@@ -3053,8 +3054,21 @@ def _click(args) -> int:
             body = {"ok": False, "error": f"no on-screen element matching {args.label!r}",
                     "seen": [e.get("text") for e in elements]}
         else:
+            # Checked on the SAME dump the click position comes from: a guarded social button
+            # (Accept / Accept all / Decline all / Remove / Block) goes out only for seeded rows.
+            seeded = _social.parse_seeded_ids(getattr(args, "seeded_ids", None))
+            refused = _social.refusal(elements, match.get("text"), seeded)
+            if refused:
+                body = {"ok": False, "label": args.label, "matched": match.get("text"),
+                        "clicked": False, "refused": "social-guard", "error": refused}
+                _capture("click", {"label": args.label}, body,
+                         int((time.monotonic() - t0) * 1000))
+                _emit(body)
+                return 1
             x, y = float(match["x"]), float(match["y"])
             body.update({"matched": match.get("text"), "x": x, "y": y})
+            if seeded and _social.guarded_label(match.get("text")):
+                body["seeded_ids"] = seeded
             # ClickMouse stamps the position onto the pointer events. The old chain below took
             # its click position from the OS cursor, which cannot be moved while the PIE
             # viewport holds the mouse -- so it clicked 0,0 and reported ok (ClickUp
@@ -3963,6 +3977,10 @@ DRIVE + OBSERVE
   uap exec "<python>"             run `import unreal; ...` in the editor (escape hatch)
   uap read-ui                     dump on-screen UMG: [{text, x, y}, ...] + focused
   uap click "<label>"             click an on-screen UMG element by its visible text
+                                  (Accept / Accept all / Decline all / Remove / Block on a
+                                  friends / requests / party / crew screen is REFUSED unless
+                                  --seeded-ids <id,id> names every fake row on screen: those
+                                  buttons change a real account)
   uap tab "<TabId>"               select a CommonUI tab by id (menus are tab-driven)
   uap nav up|down|left|right|accept|back   move UI focus / activate (Slate nav path)
   uap screenshot <file>           capture composited game+UMG frame (needs live PIE)
@@ -4839,6 +4857,11 @@ def build_parser() -> argparse.ArgumentParser:
     ru.set_defaults(func=_read_ui)
     cl = sub.add_parser("click", parents=[proj], help="click an on-screen UMG element by its text")
     cl.add_argument("label", help="visible text of the element to click")
+    cl.add_argument("--seeded-ids", dest="seeded_ids", default=None, metavar="ID,ID",
+                    help="REQUIRED to click Accept / Accept all / Decline all / Remove / Block on "
+                         "a social screen (friends, requests, party, crew): every fake id your "
+                         "test seeded. The click goes out only when the frame shows all of them "
+                         "and no extra row; otherwise it is refused and nothing is sent")
     cl.set_defaults(func=_click)
     tb = sub.add_parser("tab", parents=[proj], help="select a CommonUI tab by its id")
     tb.add_argument("tab_id")
