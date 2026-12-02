@@ -10,6 +10,7 @@ import pathlib
 import re
 import shlex
 import sys
+import threading
 import time
 from datetime import datetime as datetime_cls
 from datetime import timezone
@@ -673,7 +674,7 @@ _RUNTIME_PRESET = "UAP_RuntimePreset"
 _UAPRCPORT_RE = re.compile(r"-UAPRCPort=(\d+)", re.IGNORECASE)
 # The verbs the runtime subsystem serves, i.e. the ones a standalone client can be driven with.
 _INSTANCE_RC_CMDS = frozenset({"input", "xr", "pawn", "actor", "click", "tab", "nav", "read-ui", "rc", "sample", "log", "screenshot",
-                                "game"})
+                                "game", "helpers", "rc-batch"})
 
 
 def _resolve_instance_target(instance: str | None, project: str | None) -> dict | None:
@@ -1097,6 +1098,44 @@ def _parse_rc_params(tokens: list[str], types: dict | None = None) -> tuple[dict
 # params, which empties any nested struct. The plugin exposes a JSON-string twin; `uap rc`
 # transparently uses it so the documented incantation keeps working and keeps its data.
 _RC_JSON_TWINS = {"ListTestHelpers": "ListTestHelpersJson"}
+
+
+def _rc_batch(args) -> int:
+    """`uap rc-batch "cmd1" "cmd2" ...`: N ExecuteConsoleCommand calls in one same-frame PUT.
+
+    The engine does not split `a | b` in a console command, so this is the way to land several
+    commands on one frame. The transport always sends a non-empty Passphrase header (a missing
+    one crashes a -game client, ClickUp 17tm467bk4x).
+    """
+    cmds = list(args.commands)
+    for c in cmds:
+        net = _net_emulation_refusal(str(c), args.project, scan=False)
+        if net:
+            _emit({"ok": False, "error": net})
+            return 1
+    target = _RC_TARGET[0]
+    port = target["port"] if target else _rc_port_for(args.project)
+    preset = target["preset"] if target else _contract.DEFAULT_PRESET
+    url = f"/remote/preset/{preset}/function/ExecuteConsoleCommand"
+    reqs = [{"URL": url, "Body": {"Parameters": _with_client(
+        "ExecuteConsoleCommand", {"Command": c}, args.project)}} for c in cmds]
+
+    async def _go():
+        rc = RemoteControlClient(port=port)
+        try:
+            return await rc.call_batch(reqs)
+        finally:
+            await rc.aclose()
+
+    try:
+        responses = asyncio.run(_go())
+    except AgentError as exc:
+        _emit(_err(exc))
+        return 1
+    codes = [r.get("ResponseCode") if isinstance(r, dict) else None for r in responses]
+    ok = len(codes) == len(cmds) and all(isinstance(c, int) and c < 400 for c in codes)
+    _emit({"ok": ok, "sent": len(cmds), "response_codes": codes, "responses": responses})
+    return 0 if ok else 1
 
 
 def _rc(args) -> int:
@@ -3548,7 +3587,7 @@ _EXEC_PIE_WRITE_RE = re.compile(
 _EXEC_PIE_WORLD_RE = re.compile(r"UEDPIE_|\bget_game_world\b|\b_uap_world\b|\bpie_world\b|\bclient_world\b")
 
 _PIE_WRITE_SAFE = ("`uap input` (in-engine input injection), `uap xr pose` (HMD/controller pose), "
-                   "or a dev console command (`uap console ...`) that the game owns")
+                   "or a dev console command (`uap rc ExecuteConsoleCommand Command=<cmd>`) that the game owns")
 
 
 # Scripts that may run property/transform writes against PIE from `uap exec-file`, matched by the
@@ -4348,7 +4387,7 @@ def _help(args) -> int:
 
 
 # Editor-touching verbs auto-wait while another agent is rebuilding this editor (see main()).
-_REBUILD_GUARDED = {"status", "rc", "exec", "exec-file", "pie", "level",
+_REBUILD_GUARDED = {"status", "rc", "rc-batch", "exec", "exec-file", "pie", "level",
                     "read-ui", "click", "tab", "nav", "screenshot", "viewport",
                     "input", "xr", "pawn", "actor", "sample", "log", "helpers"}
 
@@ -4734,6 +4773,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="key=value pairs (e.g. Command=stat fps KeyName=E bPressed=true) "
                           "or a single JSON object")
     rcp.set_defaults(func=_rc)
+    rcb = sub.add_parser("rc-batch", parents=[proj],
+                         help="run several console commands in ONE engine frame "
+                              "(one Remote Control /remote/batch PUT)")
+    rcb.add_argument("commands", nargs="+", help="console commands, one per argument")
+    rcb.set_defaults(func=_rc_batch)
     inst = sub.add_parser("instances", parents=[proj],
                           help="list every Unreal process answering remote-exec discovery "
                                "(editor vs -game client), and which one verbs will target")
@@ -5341,6 +5385,18 @@ def _batch_run_step(args) -> int:
     return _run_parsed(args)
 
 
+BATCH_STEP_TIMEOUT_DEFAULT = 60.0
+
+
+def _batch_step_timeout() -> float:
+    """Per-step wall limit in seconds: $UAP_BATCH_STEP_TIMEOUT, default 60."""
+    try:
+        val = float(os.environ.get("UAP_BATCH_STEP_TIMEOUT", ""))
+        return val if val > 0 else BATCH_STEP_TIMEOUT_DEFAULT
+    except ValueError:
+        return BATCH_STEP_TIMEOUT_DEFAULT
+
+
 def _batch(args) -> int:
     parser = build_parser()
     try:
@@ -5365,19 +5421,41 @@ def _batch(args) -> int:
             argv = [*argv, "--agent", args.agent]
         if "--task" not in argv and getattr(args, "task_label", None):
             argv = [*argv, "--task", args.task_label]
+        for flag in ("--instance", "--client"):
+            val = getattr(args, flag[2:], None)
+            if val and flag not in argv:
+                argv = [*argv, flag, str(val)]
         for flag in ("--brief", "--full"):
             if getattr(args, flag[2:], False) and flag not in argv:
                 argv = [*argv, flag]
         step: dict = {"step": i + 1, "argv": argv}
         buf = io.StringIO()
-        try:
-            with contextlib.redirect_stdout(buf):
-                code = _batch_run_step(parser.parse_args(_glue_negative_vectors(list(argv))))
-        except SystemExit as exc:            # argparse refused the step's own arguments
-            code = int(exc.code or 2)
-        except Exception as exc:             # a bad step must not kill the whole batch
-            code = 1
-            step["error"] = str(exc)
+        box: dict = {}
+
+        def _work(argv=argv, box=box):
+            try:
+                box["code"] = _batch_run_step(parser.parse_args(_glue_negative_vectors(list(argv))))
+            except SystemExit as exc:        # argparse refused the step's own arguments
+                box["code"] = int(exc.code or 2)
+            except Exception as exc:         # a bad step must not kill the whole batch
+                box["code"] = 1
+                box["error"] = str(exc)
+
+        # stdout is redirected here in the main thread (process-global), the step runs in a
+        # daemon thread so a step stuck on a lease wait cannot hang the whole batch.
+        with contextlib.redirect_stdout(buf):
+            worker = threading.Thread(target=_work, daemon=True)
+            worker.start()
+            worker.join(_batch_step_timeout())
+        if worker.is_alive():
+            code = 124
+            step["error"] = (f"step {i + 1} ({' '.join(argv)}) timed out after "
+                             f"{_batch_step_timeout():g}s (UAP_BATCH_STEP_TIMEOUT); "
+                             "it likely waited on an editor lease or an unreachable target")
+        else:
+            code = box.get("code", 1)
+            if "error" in box:
+                step["error"] = box["error"]
         out = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
         step["exit_code"] = code
         step["seconds"] = round(time.monotonic() - t0, 2)

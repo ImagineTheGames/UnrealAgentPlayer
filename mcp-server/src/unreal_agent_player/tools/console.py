@@ -43,8 +43,8 @@ _LITERAL_CMD_RE = re.compile(r"""^(?:command\s*=\s*)?(?P<q>['"])(?P<cmd>.*?)(?P=
 NONE_WORLD_REFUSAL = ("refusing: this Python calls execute_console_command with a None world context. "
                       "World-requiring commands (open, travel, NetEmulation.*) then assert in "
                       "UnrealEngine.cpp:16996 HandleInvalidWorldContext and kill the SHARED editor "
-                      "(2026-11-15/16). Use `uap console <cmd>` (resolves the world, refuses without "
-                      "PIE) or pass a real world object (UAP_WORLD). The script was NOT run.")
+                      "(2026-11-15/16). Use `uap rc ExecuteConsoleCommand Command=<cmd>` (the game "
+                      "resolves the world) or pass a real world object (UAP_WORLD). The script was NOT run.")
 
 
 def is_net_emulation_command(command: str) -> bool:
