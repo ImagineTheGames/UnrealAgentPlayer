@@ -5626,6 +5626,13 @@ def main(argv: list[str] | None = None) -> int:
     t_start = time.time()
     m0 = time.monotonic()
     _TIMING["guard_ms"] = 0.0
+    # Windows consoles/pipes default to cp1252; Unreal logs carry non-ASCII text and printing
+    # it raised UnicodeEncodeError/OSError. Never crash on output encoding.
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     out = _CountingOut(sys.stdout)
     sys.stdout = out
     args = None

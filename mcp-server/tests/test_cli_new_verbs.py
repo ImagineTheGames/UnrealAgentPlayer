@@ -333,6 +333,34 @@ def test_log_since_uses_the_supplied_cursor(monkeypatch, capsys):
     assert seen[0][1]["AfterCursor"] == 37
 
 
+def test_log_since_survives_non_ascii_under_cp1252_stdout(monkeypatch):
+    import io
+    text = "café straße ← 中文"
+    payload = json.dumps({"cursor": 42, "lines": [
+        {"cursor": 41, "category": "LogTemp", "verbosity": "Log", "message": text}]},
+        ensure_ascii=False)
+    _stub_rc(monkeypatch, {"GetLogsSince": payload})
+    raw = io.BytesIO()
+    fake = io.TextIOWrapper(raw, encoding="cp1252", errors="strict", write_through=True)
+    monkeypatch.setattr("sys.stdout", fake)
+    assert cli.main(["log", "since", "--since", "37"]) == 0
+    fake.flush()
+    assert b"caf" in raw.getvalue()
+
+
+def test_main_never_crashes_printing_non_ascii_on_cp1252_stdout(monkeypatch):
+    """Any raw print of Unreal log text (not json-escaped) must not raise on a cp1252 stdout."""
+    import io
+    raw = io.BytesIO()
+    fake = io.TextIOWrapper(raw, encoding="cp1252", errors="strict", write_through=True)
+    monkeypatch.setattr("sys.stdout", fake)
+    monkeypatch.setattr(cli, "_run_parsed",
+                        lambda a: print("café straße ← 中文") or 0)
+    assert cli.main(["log", "since", "--since", "37"]) == 0
+    fake.flush()
+    assert "café".encode("utf-8") in raw.getvalue()
+
+
 def test_log_since_accepts_a_positional_cursor(monkeypatch, capsys):
     """`uap help` documents `log since <cursor>` positionally; argparse used to reject it, so
     the documented incantation was an error."""
