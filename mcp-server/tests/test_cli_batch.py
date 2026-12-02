@@ -102,3 +102,66 @@ def test_a_step_with_bad_arguments_is_recorded_not_fatal(monkeypatch, capsys):
     assert rc == 1
     assert summary["ran"] == 2 and summary["failed"] == 2
     assert summary["results"][0]["exit_code"] == 2
+
+
+def test_instance_and_client_are_inherited_by_every_step(monkeypatch, capsys):
+    seen = []
+
+    def fake(args):
+        seen.append((getattr(args, "instance", None), getattr(args, "client", None)))
+        cli._emit({"ok": True})
+        return 0
+
+    monkeypatch.setattr(cli, "_batch_run_step", fake)
+    cli.main(["batch", "--instance", "pid:123", "--client", "2", "lease status", "lease status"])
+    capsys.readouterr()
+    assert seen == [("pid:123", "2")] * 2
+
+
+def test_a_step_may_override_the_batch_instance(monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(cli, "_batch_run_step",
+                        lambda a: (seen.append(a.instance), cli._emit({"ok": True}), 0)[2])
+    cli.main(["batch", "--instance", "pid:1", "lease status --instance pid:2"])
+    capsys.readouterr()
+    assert seen == ["pid:2"]
+
+
+def test_helpers_is_an_instance_rc_verb():
+    assert "helpers" in cli._INSTANCE_RC_CMDS
+
+
+def test_a_hung_step_times_out_naming_the_step(monkeypatch, capsys):
+    import threading
+    release = threading.Event()
+
+    def hang(args):
+        release.wait(5)
+        return 0
+
+    monkeypatch.setattr(cli, "_batch_run_step", hang)
+    monkeypatch.setenv("UAP_BATCH_STEP_TIMEOUT", "0.2")
+    rc = cli.main(["batch", "lease status"])
+    release.set()
+    out = _lines(capsys)
+    assert rc == 1
+    assert out[0]["exit_code"] == 124
+    assert "step 1" in out[0]["error"] and "timed out after 0.2s" in out[0]["error"]
+    assert "UAP_BATCH_STEP_TIMEOUT" in out[0]["error"]
+
+
+def test_step_timeout_env_parsing(monkeypatch):
+    monkeypatch.delenv("UAP_BATCH_STEP_TIMEOUT", raising=False)
+    assert cli._batch_step_timeout() == 60.0
+    monkeypatch.setenv("UAP_BATCH_STEP_TIMEOUT", "bogus")
+    assert cli._batch_step_timeout() == 60.0
+    monkeypatch.setenv("UAP_BATCH_STEP_TIMEOUT", "5")
+    assert cli._batch_step_timeout() == 5.0
+
+
+def test_none_world_refusal_names_a_real_verb():
+    from unreal_agent_player.tools import console
+    assert "uap console" not in console.NONE_WORLD_REFUSAL
+    assert "uap rc ExecuteConsoleCommand Command=<cmd>" in console.NONE_WORLD_REFUSAL
+    assert "uap console" not in cli._PIE_WRITE_SAFE
+    assert "uap rc ExecuteConsoleCommand" in cli._PIE_WRITE_SAFE
