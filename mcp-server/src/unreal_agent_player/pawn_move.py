@@ -37,6 +37,12 @@ if "UEDPIE" not in _w.get_outer().get_name():
     _emit({"ok": False, "error": "refusing: world %s is not a PIE world (start PIE first)" % _w.get_outer().get_name()})
 elif _pawn is None:
     _emit({"ok": False, "error": "player %d has no controlled pawn" % _player})
+elif _pawn.get_local_role() != _u.NetRole.ROLE_AUTHORITY:
+    # A net client's pawn is server-owned: a local move is snapped back by the server's correction, so the
+    # pawn is "teleported" for a frame and then the move reverts (17tm467bqt2). Move the server's copy.
+    _emit({"ok": False, "pawn": _pawn.get_name(), "world": _w.get_name(),
+           "error": "refusing: %s is not authoritative in world %s (net client); the server reverts a client-side move. "
+                    "Teleport the host's copy: uap pawn teleport ... --client 0 --player <that client's player index>" % (_pawn.get_name(), _w.get_name())})
 else:
 '''
 
