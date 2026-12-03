@@ -41,6 +41,14 @@ def test_probe_code_compiles_and_writes_no_property():
         assert "teleport" in code and "UEDPIE" in code
 
 
+def test_probe_refuses_non_authoritative_client_pawn():
+    # 17tm467bqt2: a teleport on a net client is reverted by the server; refuse and name the fix.
+    for code in (pawn_move.teleport_code(1, 2, 3), pawn_move.place_code("Loop", 100)):
+        compile(code, "probe", "exec")
+        assert "ROLE_AUTHORITY" in code and "--client 0 --player" in code
+        assert code.index("ROLE_AUTHORITY") < code.index(".teleport(")
+
+
 def test_probe_refuses_non_pie_world_and_logs():
     code = pawn_move.teleport_code(0, 0, 0)
     assert "is not a PIE world" in code and "_u.log(" in code
