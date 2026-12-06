@@ -98,8 +98,9 @@ def test_unreachable_editor_fails_open(monkeypatch, clock):
 
 
 def _args(**over):
-    ns = dict(code="print(1)", project="P", instance=None, unsafe_level_load=False,
-              level_guard="refuse", agent=None, script_path=None, allow_pie_writes=False)
+    ns = {"code": "print(1)", "project": "P", "instance": None, "unsafe_level_load": False,
+          "level_guard": "refuse", "agent": None, "script_path": None,
+          "allow_pie_writes": False}
     ns.update(over)
     return argparse.Namespace(**ns)
 
