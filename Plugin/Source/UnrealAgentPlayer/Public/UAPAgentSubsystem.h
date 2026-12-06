@@ -76,6 +76,15 @@ public:
     UFUNCTION(BlueprintCallable, Category="Agent|PIE")
     bool IsPIEInProgress() const;
 
+    // The PIE TRANSITION state, for the CLI's exec guard: "idle" | "starting" | "live" | "stopping".
+    // "starting" = a start is queued OR PreBeginPIE has fired and PostPIEStarted has not;
+    // "stopping" = an end-play is queued OR PrePIEEnded has fired and EndPIE has not. An editor
+    // Python call (`uap exec`) that lands in either transition re-enters TaskGraph and crashes
+    // the shared editor [17tm466kmjv], so `uap exec` refuses with PIE_TRANSITION_BUSY and retries.
+    // Cheap, read-only, touches no world.
+    UFUNCTION(BlueprintCallable, Category="Agent|PIE")
+    FString GetPIETransitionState() const;
+
     UFUNCTION(BlueprintCallable, Category="Agent|Log")
     int64 GetLogCursor() const;
 
@@ -324,6 +333,8 @@ private:
     bool bPriorThrottleSetting = true;
 
     EAgentPIEPhase CurrentPhase = EAgentPIEPhase::NotPlaying;
+    // True from PreBeginPIE until PostPIEStarted / EndPIE / CancelPIE (see GetPIETransitionState).
+    bool bPIEStarting = false;
     double PIEStartTimeSeconds = 0.0;
 
     FDelegateHandle HPreBeginPIE;

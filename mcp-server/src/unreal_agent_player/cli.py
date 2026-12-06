@@ -1216,6 +1216,68 @@ def _rc(args) -> int:
     return 0 if body["ok"] else 1
 
 
+# --- exec vs PIE start/stop -------------------------------------------------------------
+# An editor-Python call that lands while PIE is STARTING (play world being built) or STOPPING
+# (being torn down) re-enters TaskGraph and crashes the shared editor [17tm466kmjv]. The engine's
+# remote-exec channel is not ours, so the plugin cannot veto it; the CLI therefore asks the plugin
+# for the transition state first and waits it out. A human pressing Play is covered too, because
+# the state comes from the editor, not from what this CLI did. Residual: the check and the exec
+# are two calls, so a Play pressed in between still gets through (OPEN, see the PR).
+_PIE_TRANSITION_WAIT_S = 30.0
+_PIE_TRANSITION_BACKOFF = (0.25, 0.5, 1.0, 2.0)
+
+
+def _pie_transition_state(project: str | None) -> str | None:
+    """"idle" | "starting" | "live" | "stopping", or None when it cannot be asked (editor down,
+    RC unreachable: the exec then reports its own, better error -- fail OPEN, never block)."""
+    try:
+        state = _rc_call("GetPIETransitionState", {}, project)
+        if isinstance(state, str) and state:
+            return state.strip().lower()
+        return None
+    except AgentError as exc:
+        if not _is_missing_verb(exc):
+            return None
+    except Exception:
+        return None
+    # Older plugin copy: a start is queued exactly when PIE is "in progress" with no live world.
+    # (A stop in flight is invisible to this fallback; it needs the plugin rebuild.)
+    try:
+        if bool(_rc_call("IsPIEInProgress", {}, project)) and not bool(_rc_call("IsInPIE", {}, project)):
+            return "starting"
+        return "idle"
+    except Exception:
+        return None
+
+
+def _exec_pie_transition_refusal(project: str | None, wait_s: float | None = None) -> dict | None:
+    """None when exec may run; else a PIE_TRANSITION_BUSY error body after waiting wait_s."""
+    if wait_s is None:
+        try:
+            wait_s = float(os.environ.get("UAP_PIE_TRANSITION_WAIT", _PIE_TRANSITION_WAIT_S))
+        except ValueError:
+            wait_s = _PIE_TRANSITION_WAIT_S
+    deadline = time.monotonic() + max(0.0, wait_s)
+    attempt = 0
+    state = _pie_transition_state(project)
+    while state in ("starting", "stopping"):
+        if time.monotonic() >= deadline:
+            exc = AgentError(
+                ErrorCode.PIE_TRANSITION_BUSY,
+                f"refusing: PIE is {state} and still was after {wait_s:g}s. Editor Python run "
+                "during a PIE start/stop re-enters TaskGraph and crashes the shared editor. The "
+                "script was NOT run.",
+                retry_hint="Wait for PIE to finish starting/stopping (`uap pie status`), then re-run. "
+                           "Override only if you accept the crash risk: --allow-pie-transition.")
+            body = _err(exc)
+            body["pie_transition_state"] = state
+            return body
+        time.sleep(_PIE_TRANSITION_BACKOFF[min(attempt, len(_PIE_TRANSITION_BACKOFF) - 1)])
+        attempt += 1
+        state = _pie_transition_state(project)
+    return None
+
+
 def _exec(args) -> int:
     code = args.code
     t0 = time.monotonic()
@@ -1270,6 +1332,12 @@ def _exec(args) -> int:
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
         _emit(body)
         return 1
+    if not getattr(args, "allow_pie_transition", False)             and not _standalone_instance_selected(args, None):
+        busy = _exec_pie_transition_refusal(args.project)
+        if busy:
+            _capture("exec", {"code": code[:200]}, busy, int((time.monotonic() - t0) * 1000))
+            _emit(busy)
+            return 1
     client = PythonRemoteExecClient(node_project_substr=args.project,
                                     node_instance=getattr(args, "instance", None))
     try:
@@ -1407,7 +1475,8 @@ def _exec_file(args) -> int:
                                     unsafe_level_load=getattr(args, "unsafe_level_load", False),
                                     level_guard="warn", agent=getattr(args, "agent", None),
                                     script_path=args.path,
-                                    allow_pie_writes=getattr(args, "allow_pie_writes", False)))
+                                    allow_pie_writes=getattr(args, "allow_pie_writes", False),
+                                    allow_pie_transition=getattr(args, "allow_pie_transition", False)))
 
 
 def _pie_start(mode: str, project: str | None) -> dict:
@@ -4817,6 +4886,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="run Python that writes properties/transforms/attachments on a live PIE "
                          "world (set_editor_property, set_actor_*, k2_set_*, attach_to_*). Refused by "
                          "default: it crashed the shared editor (0BD72FF1). Prints a loud warning.")
+    ex.add_argument("--allow-pie-transition", action="store_true", default=False,
+                    help="run even while PIE is starting/stopping. Refused by default (waits up to "
+                         "$UAP_PIE_TRANSITION_WAIT, 30s): editor Python during a PIE transition "
+                         "crashes the shared editor (TaskGraph RecursionGuard).")
     ex.set_defaults(func=_exec)
     exf = sub.add_parser("exec-file", parents=[proj])
     exf.add_argument("path")
@@ -4827,6 +4900,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="run Python that writes properties/transforms/attachments on a live PIE "
                          "world (set_editor_property, set_actor_*, k2_set_*, attach_to_*). Refused by "
                          "default: it crashed the shared editor (0BD72FF1). Prints a loud warning.")
+    exf.add_argument("--allow-pie-transition", action="store_true", default=False,
+                    help="run even while PIE is starting/stopping. Refused by default (waits up to "
+                         "$UAP_PIE_TRANSITION_WAIT, 30s): editor Python during a PIE transition "
+                         "crashes the shared editor (TaskGraph RecursionGuard).")
     exf.set_defaults(func=_exec_file)
     lv = sub.add_parser("level", help="open / read the editor level SAFELY (never load_level from Python)")
     lvs = lv.add_subparsers(dest="level_cmd", required=True)
