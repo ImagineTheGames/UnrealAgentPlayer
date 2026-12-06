@@ -84,6 +84,8 @@ PURPOSE = {
     "StartPIEMode": "`pie start --mode vr` (the HMD code path; flat PIE cannot show HMD-only bugs)",
     "StopPIEEx": "`pie stop` teardown confirmation (a stop that is not confirmed can be a no-op)",
     "IsPIEInProgress": "`pie stop` / lease-release confirmation that the editor is really free",
+    "GetPIETransitionState": "`exec` / `exec-file` PIE start/stop guard (without it the CLI infers "
+                             "'starting' from IsPIEInProgress minus IsInPIE and cannot see 'stopping')",
     "HoldKey": "`input hold` -- sustained in-engine input; a single injected event is not a hold",
     "HoldAxis": "`input axis` -- analog/VR locomotion held at frame rate",
     "ReleaseHeldInput": "`input release` -- the recovery path for a stuck key",

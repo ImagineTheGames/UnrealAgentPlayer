@@ -205,7 +205,9 @@ Guidance (docs + `uap help`): to read a DataTable, iterate rows (`row_names` + p
 never `ExportDataTableToJSONString`; treat any whole-asset `...ToJSONString` exporter as unsafe; and
 prefer asset-author tooling (`blueprint-mcp`) over runtime `exec` for inspecting assets.
 
-## 12. Tight-looping `uap exec` during PIE startup hard-crashes the editor -- GUIDANCE
+## 12. Tight-looping `uap exec` during PIE startup hard-crashes the editor -- GUARDED
+
+**Guard (17tm466kmjv):** `uap exec` / `exec-file` now ask the plugin's `GetPIETransitionState` first and wait (up to `$UAP_PIE_TRANSITION_WAIT`, default 30s, with backoff) while PIE is `starting` or `stopping`, then refuse with `PIE_TRANSITION_BUSY`. `--allow-pie-transition` overrides. An older plugin copy is inferred from `IsPIEInProgress` minus `IsInPIE` (starts only; stops need the plugin rebuild). Residual: check and exec are two calls, so a Play pressed between them still gets through. The text below is the original analysis.
 
 Observed in the wild (burned 3+ editor restarts before it was pinned): polling `uap exec` (Python
 remote-exec) in a tight loop -- e.g. the "poll `get_game_world()` until ready" recipe -- WHILE PIE

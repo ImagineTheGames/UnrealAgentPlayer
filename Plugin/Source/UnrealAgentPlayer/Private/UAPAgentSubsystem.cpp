@@ -172,13 +172,13 @@ void UUAPAgentSubsystem::SuppressBackgroundThrottle(bool bSuppress)
     }
 }
 
-void UUAPAgentSubsystem::OnPreBeginPIE(bool)    { SuppressBackgroundThrottle(true); }
-void UUAPAgentSubsystem::OnPostPIEStarted(bool) { SuppressBackgroundThrottle(true); CurrentPhase = EAgentPIEPhase::Playing; PIEStartTimeSeconds = FPlatformTime::Seconds(); }
+void UUAPAgentSubsystem::OnPreBeginPIE(bool)    { SuppressBackgroundThrottle(true); bPIEStarting = true; }
+void UUAPAgentSubsystem::OnPostPIEStarted(bool) { SuppressBackgroundThrottle(true); bPIEStarting = false; CurrentPhase = EAgentPIEPhase::Playing; PIEStartTimeSeconds = FPlatformTime::Seconds(); }
 void UUAPAgentSubsystem::OnPrePIEEnded(bool)    { CurrentPhase = EAgentPIEPhase::Ending; }
-void UUAPAgentSubsystem::OnEndPIE(bool)         { SuppressBackgroundThrottle(false); CurrentPhase = EAgentPIEPhase::NotPlaying; PIEStartTimeSeconds = 0.0; }
+void UUAPAgentSubsystem::OnEndPIE(bool)         { SuppressBackgroundThrottle(false); bPIEStarting = false; CurrentPhase = EAgentPIEPhase::NotPlaying; PIEStartTimeSeconds = 0.0; }
 void UUAPAgentSubsystem::OnPausePIE(bool)       { CurrentPhase = EAgentPIEPhase::Paused; }
 void UUAPAgentSubsystem::OnResumePIE(bool)      { CurrentPhase = EAgentPIEPhase::Playing; }
-void UUAPAgentSubsystem::OnCancelPIE()          { SuppressBackgroundThrottle(false); CurrentPhase = EAgentPIEPhase::NotPlaying; PIEStartTimeSeconds = 0.0; }
+void UUAPAgentSubsystem::OnCancelPIE()          { SuppressBackgroundThrottle(false); bPIEStarting = false; CurrentPhase = EAgentPIEPhase::NotPlaying; PIEStartTimeSeconds = 0.0; }
 
 EAgentPIEPhase UUAPAgentSubsystem::GetPIEPhase() const { return CurrentPhase; }
 
@@ -368,6 +368,17 @@ bool UUAPAgentSubsystem::IsPIEInProgress() const
     // world does not exist yet: polling IsInPIE() to confirm a teardown confirms nothing in
     // exactly the case that matters. This is the authoritative "PIE is live or about to be".
     return GEditor ? GEditor->IsPlaySessionInProgress() : false;
+}
+
+FString UUAPAgentSubsystem::GetPIETransitionState() const
+{
+    if (!GEditor) { return TEXT("idle"); }
+    // Stopping first: an end-play queued against a live world, or PrePIEEnded fired and EndPIE
+    // not yet. The play world still exists, so IsPlayingSessionInEditor() alone would say "live".
+    if (CurrentPhase == EAgentPIEPhase::Ending || GEditor->ShouldEndPlayMap()) { return TEXT("stopping"); }
+    if (bPIEStarting || GEditor->IsPlaySessionRequestQueued()) { return TEXT("starting"); }
+    if (GEditor->IsPlayingSessionInEditor()) { return TEXT("live"); }
+    return TEXT("idle");
 }
 
 int64 UUAPAgentSubsystem::GetLogCursor() const
