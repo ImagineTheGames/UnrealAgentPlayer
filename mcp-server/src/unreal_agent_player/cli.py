@@ -674,7 +674,12 @@ _RUNTIME_PRESET = "UAP_RuntimePreset"
 _UAPRCPORT_RE = re.compile(r"-UAPRCPort=(\d+)", re.IGNORECASE)
 # The verbs the runtime subsystem serves, i.e. the ones a standalone client can be driven with.
 _INSTANCE_RC_CMDS = frozenset({"input", "xr", "pawn", "actor", "click", "tab", "nav", "read-ui", "rc", "sample", "log", "screenshot",
-                                "game", "helpers", "rc-batch"})
+                                "game", "helpers", "rc-batch", "status", "pie", "level"})
+# Verbs that only exist on the EDITOR subsystem. They accept the global --instance flag, but a
+# standalone `-game` client cannot serve them, so a selector that resolves to one is REFUSED
+# rather than silently answered by the editor (ticket 86akjdaq0). `--instance pid:<editor>` still
+# pins that editor like every other verb.
+_EDITOR_ONLY_CMDS = frozenset({"status", "pie", "level"})
 
 
 def _resolve_instance_target(instance: str | None, project: str | None) -> dict | None:
@@ -723,6 +728,17 @@ def _resolve_instance_target(instance: str | None, project: str | None) -> dict 
             f"both are banned.", recoverable=False)
     return {"port": int(m.group(1)), "preset": _RUNTIME_PRESET, "pid": node.get("pid"),
             "role": node.get("role")}
+
+
+def _editor_only_refusal(cmd: str, instance: str | None, target: dict | None) -> AgentError | None:
+    """An AgentError when `cmd` is editor-only but --instance resolved to a standalone client."""
+    if cmd in _EDITOR_ONLY_CMDS and target is not None and target.get("role") == "game":
+        return AgentError(
+            ErrorCode.INSTANCE_NOT_FOUND,
+            f"`uap {cmd}` only exists on the editor; --instance {instance!r} is a standalone -game "
+            f"client and cannot serve it. Drop --instance (or use pid:<editor>) to target the "
+            f"editor.", recoverable=False)
+    return None
 
 
 def _standalone_instance_selected(args, target: dict | None) -> bool:
@@ -5777,6 +5793,10 @@ def _run_parsed(args) -> int:
             _INSTANCE_TARGET[0] = _resolve_instance_target(args.instance, getattr(args, "project", None))
         except AgentError as exc:
             _emit(_err(exc))
+            return 1
+        refusal = _editor_only_refusal(cmd, args.instance, _INSTANCE_TARGET[0])
+        if refusal is not None:
+            _emit(_err(refusal))
             return 1
     project = getattr(args, "project", "") or _env_project()
     # `screenshot --window` captures a standalone game client from the OS side. It touches no
