@@ -29,6 +29,13 @@ from unreal_agent_player.transport import guard_py_path_trigger
 
 MARK_WORLD = "@@UAP_CLIENT_WORLD@@"
 MARK_REFUSED = "@@UAP_CLIENT_REFUSED@@"
+MARK_NET = "@@UAP_NET_MODE@@"
+
+# Net modes the preamble reports. Anything but STANDALONE means Server RPCs called from this
+# Python run LOCALLY (FEditorScriptExecutionGuard -> GAllowActorScriptExecutionInEditor makes
+# GetFunctionCallspace answer Local for every RPC), so a multiplayer result from it is false.
+NET_STANDALONE = "Standalone"
+NET_UNKNOWN = "Unknown"
 
 # The editor-side half. Names are underscore-prefixed so they cannot collide with the user's.
 # `__UAP_SEL__` is replaced by the integer client index; `__UAP_USER__` by the user's code literal.
@@ -99,6 +106,34 @@ else:
                 "now: %s." % (_uap_sel, ", ".join(
                     "%d (%s)" % (_k, _uap_found[_k].get_outer().get_name()) for _k in sorted(_uap_found))))
 
+def _uap_net_mode(_w):
+    """Standalone / ListenServer / DedicatedServer / Client, or Unknown. Runs in the SAME exec as the
+    script (no extra game-thread round trip). Tries the world's own getter, then the
+    KismetSystemLibrary predicates; every probe is optional because the Python surface varies."""
+    try:
+        _v = _w.get_net_mode()
+        _t = _uap_re.sub(r"[^a-z]", "", str(getattr(_v, "name", _v)).lower())
+        for _k, _n in (("standalone", "Standalone"), ("listen", "ListenServer"),
+                       ("dedicated", "DedicatedServer"), ("client", "Client")):
+            if _k in _t:
+                return _n
+    except Exception:
+        pass
+    try:
+        _lib = _uap_u.SystemLibrary
+        if _lib.is_dedicated_server(_w):
+            return "DedicatedServer"
+        _srv = _lib.is_server(_w)
+        try:
+            if _lib.is_standalone(_w):
+                return "Standalone"
+        except Exception:
+            pass
+        return "ListenServer" if _srv else "Client"
+    except Exception:
+        return "Unknown"
+
+
 _uap_code = __UAP_USER__
 if _uap_err is None and _uap_world is not None and "get_game_world" in _uap_code:
     # unreal's wrapped classes are immutable, so get_game_world() CANNOT be pointed at client N:
@@ -129,6 +164,10 @@ else:
         if _uap_dups:
             _uap_note += " (duplicate index %s ignored)" % sorted(set(_uap_dups))
         print("@@UAP_CLIENT_WORLD@@ %d|%s%s" % (_uap_sel, _uap_world.get_outer().get_name(), _uap_note))
+        _uap_nm = _uap_net_mode(_uap_world)
+        if _uap_nm == "Unknown" and len(_uap_found) > 1:
+            _uap_nm = "Unknown (multi-client PIE: networked)"
+        print("@@UAP_NET_MODE@@ " + _uap_nm)
     try:
         exec(compile(_uap_code, "<uap exec --client>", "exec"))
     finally:
@@ -169,6 +208,30 @@ def build_client_code(code: str, selector: str, owner: str = "") -> str:
 
 _WORLD_RE = re.compile(re.escape(MARK_WORLD) + r"\s+(-?\d+)\|([^\n]*)")
 _REFUSED_RE = re.compile(re.escape(MARK_REFUSED) + r"\s+(.*)")
+_NET_RE = re.compile(re.escape(MARK_NET) + r"\s+([^\n]*)")
+
+
+def net_warning(net_mode: str | None) -> tuple[str, str] | None:
+    """(code, text) for a result whose script ran in a networked world, else None.
+
+    None for Standalone and for "no world reported" (an editor-only script). The text says what
+    is false about the result and where to go instead."""
+    if not net_mode or net_mode == NET_STANDALONE:
+        return None
+    unknown = net_mode.startswith(NET_UNKNOWN)
+    networked = "networked" in net_mode
+    if unknown and not networked:
+        return ("EXEC_NET_UNKNOWN",
+                "WARNING EXEC_NET_UNKNOWN: could not read the target world's NetMode. If it is a "
+                "listen server or client, Python runs on this process only and Server RPCs called "
+                "from it execute LOCALLY, so a multiplayer result from it is false. Use `uap input` "
+                "/ `uap click`, or `uap exec --defer \"<console cmd>\"`.")
+    return ("EXEC_NET_LOCAL",
+            f"WARNING EXEC_NET_LOCAL: target world NetMode is {net_mode}, not Standalone. Python runs "
+            "on this process only and Server RPCs called from it execute LOCALLY (never sent over "
+            "the wire; NetMulticast runs on the caller only), so any multiplayer result from this "
+            "exec is FALSE. Drive networked behaviour with `uap input` / `uap click`, or "
+            "`uap exec --defer \"<console cmd>\"` (next tick, outside the Python guard).")
 
 
 def parse_client_output(lines: list[str]) -> tuple[list[str], dict | None, str | None]:
@@ -180,6 +243,7 @@ def parse_client_output(lines: list[str]) -> tuple[list[str], dict | None, str |
     must treat that as NOT having honoured --client."""
     info: dict | None = None
     refusal: str | None = None
+    net: str | None = None
     kept: list[str] = []
     for raw in lines:
         # One output entry can hold several lines (print buffers), so scan line by line.
@@ -189,6 +253,10 @@ def parse_client_output(lines: list[str]) -> tuple[list[str], dict | None, str |
             if m:
                 info = {"index": int(m.group(1)), "world": m.group(2).strip()}
                 continue
+            nm = _NET_RE.search(line)
+            if nm:
+                net = nm.group(1).strip()
+                continue
             r = _REFUSED_RE.search(line)
             if r:
                 refusal = r.group(1).strip()
@@ -197,4 +265,6 @@ def parse_client_output(lines: list[str]) -> tuple[list[str], dict | None, str |
         text = "".join(out_lines)
         if text.strip() or not str(raw).strip():
             kept.append(text)
+    if info is not None and net:
+        info["net_mode"] = net
     return kept, info, refusal

@@ -1278,7 +1278,53 @@ def _exec_pie_transition_refusal(project: str | None, wait_s: float | None = Non
     return None
 
 
+_DEFER_PYTHON_RE = re.compile(r"(^|\n)\s*(import |from \w+ import |unreal\.)|\bunreal\.\w|\bprint\(")
+
+
+def _exec_defer(args) -> int:
+    """`uap exec --defer "<console cmd>"`: queue a CONSOLE command for the next game tick.
+
+    Python cannot escape FEditorScriptExecutionGuard (it is taken around every UFunction call made
+    from Python, on any tick), so a deferred Python snippet would still run its Server RPCs locally.
+    The only path that does escape it is the plugin's console DEFER ticker (FAgentWorld::
+    ExecConsoleOnClient), which runs the command in the target client's world from a core ticker,
+    outside any Python frame. So --defer takes a console command (e.g. `ke <actor> <func>`), not
+    Python, and goes through ExecuteConsoleCommand with the client's index (default 0 = host)."""
+    code = args.code
+    t0 = time.monotonic()
+    cmd = code.strip()
+    if cmd[:6].upper() == "DEFER ":
+        cmd = cmd[6:].lstrip()
+    try:
+        if not cmd:
+            raise AgentError(ErrorCode.SCHEMA_VALIDATION, "--defer needs a console command, got nothing.")
+        if _DEFER_PYTHON_RE.search(cmd):
+            raise AgentError(
+                ErrorCode.SCHEMA_VALIDATION,
+                "--defer takes a CONSOLE command (e.g. `ke <actor> <func>`), not Python: Python cannot "
+                "escape the editor script guard, so a deferred Python snippet would still run its RPCs "
+                "locally. The command was NOT queued. Use `uap input` / `uap click` for gameplay input.")
+        client = _client_tag() or "0"
+        gap = _missing_arg("ExecuteConsoleCommand", "Client", args.project)
+        if gap:
+            raise _skew_error("ExecuteConsoleCommand", args.project,
+                              "--defer needs the per-client console path (it ticks in the target world)")
+        raw = _rc_call("ExecuteConsoleCommand", {"Command": "DEFER " + cmd, "Client": client}, args.project)
+        text = raw if isinstance(raw, str) else json.dumps(raw)
+        body = {"ok": not text.startswith("ERROR"), "deferred": True, "client": client,
+                "command": cmd, "result": text}
+        if not body["ok"]:
+            body["error"] = text
+    except AgentError as exc:
+        body = _err(exc)
+    _capture("exec", {"code": code[:200], "defer": True}, body, int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body["ok"] else 1
+
+
 def _exec(args) -> int:
+    if getattr(args, "defer", False):
+        return _exec_defer(args)
     code = args.code
     t0 = time.monotonic()
     body: dict = {"ok": True}
@@ -1386,6 +1432,14 @@ def _exec(args) -> int:
             else:
                 if info.get("index", 0) >= 0:
                     body["client"] = info
+                # The preamble already ran inside this exec, so the NetMode costs no extra round trip.
+                nw = _xc.net_warning(info.get("net_mode"))
+                if info.get("net_mode"):
+                    body["net_mode"] = info["net_mode"]
+                if nw:
+                    body["warning_code"] = nw[0]
+                    level_warning = ((level_warning + " | ") if level_warning else "") + nw[1]
+                    print("!!! " + nw[1], file=sys.stderr)
     except AgentError as exc:
         body = _err(exc)
     # Always say WHICH process answered. The failure this exists for was an exec that landed on
@@ -4890,6 +4944,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="run even while PIE is starting/stopping. Refused by default (waits up to "
                          "$UAP_PIE_TRANSITION_WAIT, 30s): editor Python during a PIE transition "
                          "crashes the shared editor (TaskGraph RecursionGuard).")
+    ex.add_argument("--defer", action="store_true", default=False,
+                    help="treat CODE as a CONSOLE command (e.g. `ke <actor> <func>`) and queue it for the "
+                         "next game tick in the --client world (default client 0), OUTSIDE the Python "
+                         "script guard, so Server RPCs it triggers go over the network. Python cannot be "
+                         "deferred this way. exec warns (EXEC_NET_LOCAL) when plain Python runs in a "
+                         "non-Standalone world, because its RPCs run locally.")
     ex.set_defaults(func=_exec)
     exf = sub.add_parser("exec-file", parents=[proj])
     exf.add_argument("path")
