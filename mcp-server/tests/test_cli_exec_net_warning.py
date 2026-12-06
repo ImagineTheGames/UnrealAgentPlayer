@@ -1,4 +1,4 @@
-# ruff: noqa: S102, RUF012
+# ruff: noqa: S102
 """`uap exec` must never give a silent false multiplayer result (ClickUp 86akjj0k8).
 
 Python run by `uap exec` executes inside FEditorScriptExecutionGuard, so every Server RPC it calls
@@ -18,7 +18,7 @@ from unreal_agent_player import cli
 from unreal_agent_player import exec_client as xc
 from unreal_agent_player.errors import AgentError
 
-from .test_exec_client import _FakeExec, _World, _fake_unreal
+from .test_exec_client import _fake_unreal, _FakeExec, _World
 
 
 class _NetWorld(_World):

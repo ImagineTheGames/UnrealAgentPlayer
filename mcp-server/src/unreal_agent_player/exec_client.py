@@ -221,17 +221,17 @@ def net_warning(net_mode: str | None) -> tuple[str, str] | None:
     unknown = net_mode.startswith(NET_UNKNOWN)
     networked = "networked" in net_mode
     if unknown and not networked:
-        return ("EXEC_NET_UNKNOWN",
+        return ("EXEC_NET_UNKNOWN", (
                 "WARNING EXEC_NET_UNKNOWN: could not read the target world's NetMode. If it is a "
                 "listen server or client, Python runs on this process only and Server RPCs called "
                 "from it execute LOCALLY, so a multiplayer result from it is false. Use `uap input` "
-                "/ `uap click`, or `uap exec --defer \"<console cmd>\"`.")
-    return ("EXEC_NET_LOCAL",
+                "/ `uap click`, or `uap exec --defer \"<console cmd>\"`."))
+    return ("EXEC_NET_LOCAL", (
             f"WARNING EXEC_NET_LOCAL: target world NetMode is {net_mode}, not Standalone. Python runs "
             "on this process only and Server RPCs called from it execute LOCALLY (never sent over "
             "the wire; NetMulticast runs on the caller only), so any multiplayer result from this "
             "exec is FALSE. Drive networked behaviour with `uap input` / `uap click`, or "
-            "`uap exec --defer \"<console cmd>\"` (next tick, outside the Python guard).")
+            "`uap exec --defer \"<console cmd>\"` (next tick, outside the Python guard)."))
 
 
 def parse_client_output(lines: list[str]) -> tuple[list[str], dict | None, str | None]:
