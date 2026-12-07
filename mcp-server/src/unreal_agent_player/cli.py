@@ -1149,6 +1149,24 @@ def _parse_rc_params(tokens: list[str], types: dict | None = None) -> tuple[dict
 _RC_JSON_TWINS = {"ListTestHelpers": "ListTestHelpersJson"}
 
 
+# `quit` / `exit` sent as a console command is queued by the engine and the process is still alive
+# afterwards, yet the RC call returns ok [86akc8b29]: an acknowledgement of a request that was not
+# carried out, and the way stray -game clients get left running. Refuse it and name the verb that
+# does close a client (and that the caller can then confirm by pid).
+_QUIT_CONSOLE_RE = re.compile(r"^\s*(?:quit|exit|quit_editor|quitapp)\b", re.IGNORECASE)
+
+
+def _quit_console_refusal(command: str) -> str | None:
+    """None when `command` may be sent; else why a quit-style console command is refused."""
+    if not _QUIT_CONSOLE_RE.match(command or ""):
+        return None
+    return ("refusing: a `quit`/`exit` console command through Remote Control is acknowledged "
+            "(`ok: true`) but does NOT end the process, so it reports success for work that was "
+            "never done and leaves a stray client running. To close a standalone -game client use "
+            "`uap game close --instance <pid:N|name>` (in-engine window close) and confirm the pid "
+            "is gone. The command was NOT sent.")
+
+
 def _rc_batch(args) -> int:
     """`uap rc-batch "cmd1" "cmd2" ...`: N ExecuteConsoleCommand calls in one same-frame PUT.
 
@@ -1158,7 +1176,7 @@ def _rc_batch(args) -> int:
     """
     cmds = list(args.commands)
     for c in cmds:
-        net = _net_emulation_refusal(str(c), args.project, scan=False)
+        net = _quit_console_refusal(str(c)) or _net_emulation_refusal(str(c), args.project, scan=False)
         if net:
             _emit({"ok": False, "error": net})
             return 1
@@ -1187,12 +1205,38 @@ def _rc_batch(args) -> int:
     return 0 if ok else 1
 
 
+def _console(args) -> int:
+    """`uap console <command...> [--client N]`: send ONE console command through the plugin's
+    ExecuteConsoleCommand, the first-class spelling of `uap rc ExecuteConsoleCommand Command=...`
+    [86akfq7mb]. It does not go through Python remote-exec (no editor script guard, no game-thread
+    Python just to type a console command). It delegates to `_rc`, so every console guard `rc`
+    has applies here too. `uap rc ExecConsole` / `uap rc ExecuteConsole` / `uap rc Console`
+    (names people reach for) are redirected here instead of surfacing a raw RC 404."""
+    cmd = " ".join(args.console_cmd).strip()
+    if not cmd:
+        _emit({"ok": False, "error": "console needs a command, e.g. `uap console stat fps`"})
+        return 2
+    args.rc_func = "ExecuteConsoleCommand"
+    args.params = [json.dumps({"Command": cmd})]
+    return _rc(args)
+
+
+_CONSOLE_ALIASES = frozenset({"execconsole", "execute_console", "executeconsole", "console",
+                              "execconsolecommand", "consolecommand"})
+
+
 def _rc(args) -> int:
     """The raw UFUNCTION passthrough -- and the one verb whose parameters arrive as untyped
     shell text, so it is where a mistyped argument gets silently dropped by RemoteControl. It
     now asks the editor for the target function's DECLARED parameter types first and encodes
     against them, instead of guessing from the text (see `_coerce` / ClickUp 86ak7kcm7)."""
     func = args.rc_func
+    if func.lower() in _CONSOLE_ALIASES:
+        _emit({"ok": False, "error": (
+            f"`{func}` is not a plugin function (Remote Control would answer 404 'Unable to "
+            "resolve the preset field'). To run a console command use `uap console <command>` "
+            "(or `uap rc ExecuteConsoleCommand Command=\"<command>\"`)." )})
+        return 2
     types = None
     if any("=" in t for t in args.params):
         live = _live_contract(args.project)
@@ -1218,7 +1262,8 @@ def _rc(args) -> int:
             return 2
 
     if func == "ExecuteConsoleCommand":
-        net = _net_emulation_refusal(str(params.get("Command", "")), args.project, scan=False)
+        net = (_quit_console_refusal(str(params.get("Command", "")))
+               or _net_emulation_refusal(str(params.get("Command", "")), args.project, scan=False))
         if net:
             _emit({"ok": False, "error": net})
             return 1
@@ -4183,6 +4228,8 @@ DRIVE + OBSERVE
                                   `coercion.guessed`, those types were inferred from your text:
                                   pass them as one JSON object instead --
                                   uap rc <Func> '{"Name": "value"}'
+  uap console <command...>        run a console command in the game world (no Python); same as
+                                  `uap rc ExecuteConsoleCommand Command="<command>"`
   uap exec "<python>"             run `import unreal; ...` in the editor (escape hatch)
   uap read-ui                     dump on-screen UMG: [{text, x, y}, ...] + focused
                                   A hit means the widget EXISTS and its own visibility is on, NOT
@@ -4987,6 +5034,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="key=value pairs (e.g. Command=stat fps KeyName=E bPressed=true) "
                           "or a single JSON object")
     rcp.set_defaults(func=_rc)
+    con = sub.add_parser("console", parents=[proj],
+                         help="run one console command in the game world (no Python; "
+                              "= rc ExecuteConsoleCommand); --client N picks a PIE client")
+    con.add_argument("console_cmd", nargs="+", help="the console command, e.g. stat fps")
+    con.set_defaults(func=_console)
     rcb = sub.add_parser("rc-batch", parents=[proj],
                          help="run several console commands in ONE engine frame "
                               "(one Remote Control /remote/batch PUT)")
