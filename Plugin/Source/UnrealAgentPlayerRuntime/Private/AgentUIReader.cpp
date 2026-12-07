@@ -9,6 +9,11 @@
 #include "Components/RichTextBlock.h"
 #include "Components/PanelWidget.h"
 #include "Widgets/SWidget.h"
+#include "Widgets/SOverlay.h"
+#include "Widgets/SViewport.h"
+#include "Widgets/Text/STextBlock.h"
+#include "Layout/Children.h"
+#include "Engine/GameViewportClient.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
@@ -70,6 +75,31 @@ namespace
         return bEnabled;
     }
 
+    // Same predicate as IsEffectivelyEnabled(UWidget*) but starting from a raw Slate widget
+    // (code-built UI has no UWidget). Also reports whether an SButton encloses the widget.
+    bool IsSlateEffectivelyEnabled(const TSharedPtr<SWidget>& Start, FString& OutDisabledBy, bool& bOutInButton)
+    {
+        OutDisabledBy.Reset();
+        bOutInButton = false;
+        static const FName ButtonType(TEXT("SButton"));
+        bool bEnabled = true;
+        for (TSharedPtr<SWidget> Cur = Start; Cur.IsValid(); Cur = Cur->Advanced_GetPaintParentWidget())
+        {
+            if (!Cur->IsEnabled())
+            {
+                bEnabled = false;
+                OutDisabledBy = DescribeSlateWidget(Cur);
+            }
+            if (Cur->GetType() == ButtonType) { bOutInButton = true; }
+        }
+        return bEnabled;
+    }
+
+    // Bounds for the code-built Slate walk: a viewport tree is small; these only stop a runaway.
+    constexpr int32 GSlateWalkMaxDepth = 64;
+    constexpr int32 GSlateWalkMaxNodes = 5000;
+    constexpr int32 GSlateWalkMaxEntries = 300;
+
     struct FUIEntry
     {
         FString Text;
@@ -77,6 +107,8 @@ namespace
         bool bFocused = false;
         bool bEnabled = true;
         FString DisabledBy;
+        bool bSlate = false;     // found by the Slate-tree walk (code-built), not a UMG widget
+        bool bInButton = false;  // an SButton encloses this text
     };
 
     FString SerializeEmpty(bool bAvailable)
@@ -105,8 +137,20 @@ FString FAgentUIReader::DumpViewportUI()
     TArray<FUIEntry> Entries;
     FString FocusedText;
 
+    // Slate widgets owned by a UMG widget. The Slate walk skips these so a UMG label is not
+    // reported twice (recorded BEFORE the visibility filters: a UMG text we chose not to emit
+    // must not come back through the Slate door).
+    TSet<const SWidget*> UmgOwned;
+
     auto Emit = [&](UWidget* Widget, const FString& RawText)
     {
+        if (IsValid(Widget))
+        {
+            if (TSharedPtr<SWidget> Cached = Widget->GetCachedWidget())
+            {
+                UmgOwned.Add(Cached.Get());
+            }
+        }
         if (!IsValid(Widget) || Widget->GetWorld() != World || !Widget->IsVisible())
         {
             return;
@@ -144,6 +188,70 @@ FString FAgentUIReader::DumpViewportUI()
         Emit(*It, It->GetText().ToString());
     }
 
+    // Code-built Slate (SButton / STextBlock added through AddViewportWidgetContent, no UMG
+    // wrapper). The UMG iterators above cannot see it. Walk the game viewport's own widget
+    // subtree (never the editor's top-level windows: that is thousands of editor labels),
+    // bounded by depth and node count, skipping anything a UMG widget already reported.
+    if (UGameViewportClient* GVC = World->GetGameViewport())
+    {
+        TSharedPtr<SViewport> ViewportWidget = GVC->GetGameViewportWidget();
+        if (ViewportWidget.IsValid())
+        {
+            TSet<FString> Seen;
+            for (const FUIEntry& E : Entries)
+            {
+                Seen.Add(FString::Printf(TEXT("%s|%d|%d"), *E.Text, FMath::RoundToInt(E.Pos.X), FMath::RoundToInt(E.Pos.Y)));
+            }
+            static const FName TextBlockType(TEXT("STextBlock"));
+            int32 Nodes = 0;
+            int32 SlateAdded = 0;
+            TFunction<void(const TSharedRef<SWidget>&, int32)> Walk = [&](const TSharedRef<SWidget>& W, int32 Depth)
+            {
+                if (Depth > GSlateWalkMaxDepth || Nodes >= GSlateWalkMaxNodes || SlateAdded >= GSlateWalkMaxEntries)
+                {
+                    return;
+                }
+                ++Nodes;
+                // Hidden / Collapsed subtrees are not on screen; do not descend.
+                if (!W->GetVisibility().IsVisible())
+                {
+                    return;
+                }
+                if (W->GetType() == TextBlockType && !UmgOwned.Contains(&W.Get()))
+                {
+                    const FString Text = StaticCastSharedRef<STextBlock>(W)->GetText().ToString().TrimStartAndEnd();
+                    const FVector2D Pos = W->GetCachedGeometry().GetAbsolutePosition();
+                    if (!Text.IsEmpty() && !Pos.IsNearlyZero())
+                    {
+                        bool bInButton = false;
+                        FUIEntry Entry;
+                        Entry.Text = Text;
+                        Entry.Pos = Pos;
+                        Entry.bSlate = true;
+                        Entry.bFocused = W->HasAnyUserFocusOrFocusedDescendants() || W->HasKeyboardFocus();
+                        Entry.bEnabled = IsSlateEffectivelyEnabled(W, Entry.DisabledBy, bInButton);
+                        Entry.bInButton = bInButton;
+                        bool bDuplicate = false;
+                        Seen.Add(FString::Printf(TEXT("%s|%d|%d"), *Text, FMath::RoundToInt(Pos.X), FMath::RoundToInt(Pos.Y)), &bDuplicate);
+                        if (!bDuplicate)
+                        {
+                            Entries.Add(MoveTemp(Entry));
+                            ++SlateAdded;
+                        }
+                    }
+                }
+                if (FChildren* Kids = W->GetChildren())
+                {
+                    Kids->ForEachWidget([&](SWidget& Child)
+                    {
+                        Walk(Child.AsShared(), Depth + 1);
+                    });
+                }
+            };
+            Walk(ViewportWidget.ToSharedRef(), 0);
+        }
+    }
+
     // SCREEN ORDER, not allocation order. The iterators above walk the object table, so the
     // list used to come out in UObject allocation order -- which is why a caller taking "the
     // first match" for a duplicated label (`>`, `Equip`) got an unpredictable row rather than
@@ -176,6 +284,12 @@ FString FAgentUIReader::DumpViewportUI()
         if (!E.bEnabled)
         {
             Obj->SetStringField(TEXT("disabled_by"), E.DisabledBy);
+        }
+        if (E.bSlate)
+        {
+            // Code-built Slate: no UMG widget behind it. in_button = an SButton encloses the text.
+            Obj->SetStringField(TEXT("source"), TEXT("slate"));
+            Obj->SetBoolField(TEXT("in_button"), E.bInButton);
         }
         Texts.Add(MakeShared<FJsonValueObject>(Obj));
 
