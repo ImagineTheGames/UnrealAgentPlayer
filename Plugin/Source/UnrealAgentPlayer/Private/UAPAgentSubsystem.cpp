@@ -36,6 +36,8 @@
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "RHIGlobals.h"
+#include "RHIStats.h"
+#include "MultiGPU.h"
 #include "RenderTimer.h"
 #include "AgentMotionController.h"
 #include "AgentUIReader.h"
@@ -1350,6 +1352,32 @@ FString UUAPAgentSubsystem::GetStatGroupText(FString GroupName)
     if (GroupName == TEXT("draw") || GroupName == TEXT("render"))
     {
         return FString::Printf(TEXT("Draw: %.2f ms"), RenderMs);
+    }
+    if (GroupName == TEXT("rhi"))
+    {
+        // Draw calls / primitives the RHI submitted LAST frame (the engine's own counters behind
+        // `stat RHI`; GPUProfiler.cpp publishes them once per frame). Machine-readable lines.
+        // When the counters are not compiled in (Shipping, or no STATS / CSV stats) say
+        // "unavailable": a 0 there would read as "nothing was drawn".
+        const FString Rhi = GDynamicRHI ? FString(GDynamicRHI->GetName()) : FString(TEXT("none"));
+#if HAS_GPU_STATS
+        int64 Draws = 0;
+        int64 Prims = 0;
+        const uint32 NumGpus = FMath::Min<uint32>(GNumExplicitGPUsForRendering, MAX_NUM_GPUS);
+        for (uint32 Gpu = 0; Gpu < NumGpus; ++Gpu)
+        {
+            Draws += GNumDrawCallsRHI[Gpu];
+            Prims += GNumPrimitivesDrawnRHI[Gpu];
+        }
+        return FString::Printf(
+            TEXT("Draw calls: %lld\nPrimitives: %lld\nGPUs: %u\nRHI: %s\nPlatform: %s\nFrame: %llu"),
+            Draws, Prims, NumGpus, *Rhi, ANSI_TO_TCHAR(FPlatformProperties::IniPlatformName()),
+            (uint64)GFrameCounter);
+#else
+        return FString::Printf(
+            TEXT("Draw calls: unavailable\nPrimitives: unavailable\nRHI: %s\nPlatform: %s\nFrame: %llu\nReason: RHI draw counters not compiled in (HAS_GPU_STATS=0)"),
+            *Rhi, ANSI_TO_TCHAR(FPlatformProperties::IniPlatformName()), (uint64)GFrameCounter);
+#endif
     }
     return TEXT("");
 }

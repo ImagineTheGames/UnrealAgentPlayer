@@ -374,11 +374,42 @@ def _report_screenshot(args) -> int:
     return 0 if rel is not None else 1
 
 
-def _parse_perf(unit_text: str, fps_text: str) -> dict:
+def _parse_rhi(rhi_text: str) -> dict:
+    """Parse GetStatGroupText('rhi') into {available, draw_calls, primitives, gpus, rhi, platform,
+    frame, reason}. The counts are None (never 0) when the plugin says "unavailable", when the
+    plugin predates the group (empty text), or when a line does not parse."""
+    out: dict = {"available": False, "draw_calls": None, "primitives": None}
+    for line in (rhi_text or "").splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k, v = k.strip().lower(), v.strip()
+        if k in ("draw calls", "primitives", "gpus", "frame"):
+            key = {"draw calls": "draw_calls", "primitives": "primitives", "gpus": "gpus",
+                   "frame": "frame"}[k]
+            try:
+                out[key] = int(v)
+            except ValueError:
+                out[key] = None
+        elif k in ("rhi", "platform", "reason"):
+            out[k] = v
+    out["available"] = out["draw_calls"] is not None and out["primitives"] is not None
+    if not rhi_text:
+        out["reason"] = "plugin has no 'rhi' stat group (older plugin copy: rebuild)"
+    return out
+
+
+def _parse_perf(unit_text: str, fps_text: str, rhi_text: str = "") -> dict:
     """Parse the plugin's GetStatGroupText output into a perf dict for the report.
     unit_text is like 'Frame: 11.20 ms\\nGame: 5.10 ms\\nDraw: 3.40 ms\\nGPU: 8.90 ms';
-    fps_text is like 'FPS: 60.0'."""
+    fps_text is like 'FPS: 60.0'; rhi_text (optional) is the 'rhi' group, see _parse_rhi.
+    draw_calls / primitives are the string "unavailable" when the engine counters are not compiled
+    in, never 0; with no rhi_text at all the keys are simply absent."""
     perf: dict = {}
+    if rhi_text:
+        r = _parse_rhi(rhi_text)
+        perf["draw_calls"] = r["draw_calls"] if r["draw_calls"] is not None else "unavailable"
+        perf["primitives"] = r["primitives"] if r["primitives"] is not None else "unavailable"
     for line in (unit_text or "").splitlines():
         if ":" in line:
             k, v = line.split(":", 1)
@@ -416,7 +447,8 @@ def _report_diag(args) -> int:
         "'world': (w.get_name() if w else None),"
         "'is_in_pie': ss.is_in_pie(),"
         "'unit': ss.get_stat_group_text('unit'),"
-        "'fps': ss.get_stat_group_text('fps')})\n"
+        "'fps': ss.get_stat_group_text('fps'),"
+        "'rhi': ss.get_stat_group_text('rhi')})\n"
     )
     body: dict = {"ok": True}
     try:
@@ -440,7 +472,8 @@ def _report_diag(args) -> int:
                 "project": args.project,
                 "bridge": {"remote_exec_reachable": True},
             }
-            perf = _parse_perf(diag.get("unit", ""), diag.get("fps", ""))
+            perf = _parse_perf(diag.get("unit", ""), diag.get("fps", ""), diag.get("rhi", ""))
+            env["rhi"] = _parse_rhi(diag.get("rhi", ""))
             s.set_env(env)
             if perf:
                 s.set_perf(perf)
@@ -673,7 +706,7 @@ _INSTANCE_TARGET: list = [None]
 _RUNTIME_PRESET = "UAP_RuntimePreset"
 _UAPRCPORT_RE = re.compile(r"-UAPRCPort=(\d+)", re.IGNORECASE)
 # The verbs the runtime subsystem serves, i.e. the ones a standalone client can be driven with.
-_INSTANCE_RC_CMDS = frozenset({"input", "xr", "pawn", "actor", "click", "tab", "nav", "read-ui", "rc", "sample", "log", "screenshot",
+_INSTANCE_RC_CMDS = frozenset({"input", "xr", "pawn", "actor", "click", "tab", "nav", "read-ui", "stat", "rc", "sample", "log", "screenshot",
                                 "game", "helpers", "rc-batch", "status", "pie", "level"})
 # Verbs that only exist on the EDITOR subsystem. They accept the global --instance flag, but a
 # standalone `-game` client cannot serve them, so a selector that resolves to one is REFUSED
@@ -3294,6 +3327,33 @@ def _read_ui(args) -> int:
     return 0 if body["ok"] else 1
 
 
+def _stat(args) -> int:
+    """`uap stat <group>`: one stat group from the plugin, parsed. Groups: unit, fps, gpu, draw, rhi."""
+    t0 = time.monotonic()
+    group = args.group.lower()
+    body: dict = {"ok": True, "group": group}
+    try:
+        raw = _rc_call("GetStatGroupText", {"GroupName": group}, args.project)
+        text = raw if isinstance(raw, str) else str(raw or "")
+        body["raw"] = text
+        if group == "rhi":
+            body["rhi"] = _parse_rhi(text)
+            if not text:
+                body["ok"] = False
+                body["error"] = ("empty answer: this plugin copy has no 'rhi' stat group "
+                                 "(rebuild the editor against a current uap)")
+        elif not text:
+            body["ok"] = False
+            body["error"] = f"unknown stat group {group!r} (supported: unit, fps, gpu, draw, rhi)"
+        else:
+            body["parsed"] = _parse_perf(text if group != "fps" else "", text if group == "fps" else "")
+    except AgentError as exc:
+        body = _err(exc)
+    _capture("stat", {"group": group}, body, int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body["ok"] else 1
+
+
 def _screenshot_body(file: str, exists: bool) -> dict:
     """Build the screenshot result. A missing file after the poll window is a hard FAIL
     with a concrete reason -- not a silent ok:true/exists:false (which reads like a
@@ -4482,7 +4542,7 @@ _HELP_SECTIONS = {
     "rebuild": ("MULTI-AGENT COORDINATION",),
     "machine": ("TWO PROJECTS",),
     "rc": ("DRIVE + OBSERVE",), "exec": ("DRIVE + OBSERVE",),
-    "exec-file": ("DRIVE + OBSERVE",), "read-ui": ("DRIVE + OBSERVE",),
+    "exec-file": ("DRIVE + OBSERVE",), "read-ui": ("DRIVE + OBSERVE",), "stat": ("DRIVE + OBSERVE",),
     "click": ("DRIVE + OBSERVE",), "tab": ("DRIVE + OBSERVE",), "nav": ("DRIVE + OBSERVE",),
     "screenshot": ("DRIVE + OBSERVE",), "helpers": ("DRIVE + OBSERVE",),
     "viewport": ("DRIVE + OBSERVE",), "device": ("DRIVE + OBSERVE",),
@@ -4537,7 +4597,7 @@ def _help(args) -> int:
 
 # Editor-touching verbs auto-wait while another agent is rebuilding this editor (see main()).
 _REBUILD_GUARDED = {"status", "rc", "rc-batch", "exec", "exec-file", "pie", "level",
-                    "read-ui", "click", "tab", "nav", "screenshot", "viewport",
+                    "read-ui", "click", "tab", "nav", "stat", "screenshot", "viewport",
                     "input", "xr", "pawn", "actor", "sample", "log", "helpers"}
 
 # ...and additionally wait out ANY other agent's exclusive lease (pie / level / rebuild).
@@ -5016,8 +5076,14 @@ def build_parser() -> argparse.ArgumentParser:
     pw.add_argument("seconds", type=float, help="max seconds to wait for PIE to be live")
     pw.set_defaults(func=_pie)
 
-    ru = sub.add_parser("read-ui", parents=[proj])
+    ru = sub.add_parser("read-ui", parents=[proj],
+                        help="list on-screen text: UMG widgets plus code-built Slate (source:slate)")
     ru.set_defaults(func=_read_ui)
+    stt = sub.add_parser("stat", parents=[proj],
+                         help="read a perf stat group: unit|fps|gpu|draw|rhi (rhi = draw calls + "
+                              "primitives of the last frame; 'unavailable', never 0, if not compiled in)")
+    stt.add_argument("group", help="unit | fps | gpu | draw | rhi")
+    stt.set_defaults(func=_stat)
     cl = sub.add_parser("click", parents=[proj], help="click an on-screen UMG element by its text")
     cl.add_argument("label", help="visible text of the element to click")
     cl.add_argument("--seeded-ids", dest="seeded_ids", default=None, metavar="ID,ID",

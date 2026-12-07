@@ -279,7 +279,7 @@ def register_all(
         Tool(name="perf_stat",
              description="Read stat unit or fps and return parsed values + raw text.",
              inputSchema={"type":"object",
-                 "properties":{"stat_group":{"type":"string","enum":["unit","fps"],"default":"unit"}},
+                 "properties":{"stat_group":{"type":"string","enum":["unit","fps","rhi"],"default":"unit"}},
                  "additionalProperties":False}),
         Tool(name="perf_trace_start",
              description="Start an Unreal Insights trace. Returns trace_id.",
