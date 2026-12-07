@@ -99,6 +99,9 @@ bone delta, log line) settle a question -- never a screenshot alone.
   `uap screenshot <abs.png> --window <Context_N|pid:N|title> [--frames N --interval-ms M]` --
   capture a STANDALONE `-game` client's window instead (PrintWindow, works unfocused or paused),
   stamped with its process/project/context; blank frames are refused; counts as pass proof.
+  Caveat: the capture does NOT composite the engine debug canvas, so stat overlays (`stat RHI`,
+  `stat unit`) and HUDs such as `au.Debug.Sounds 1` never appear in it. Take that evidence from the
+  log (e.g. `au.DumpActiveSounds`) or `uap report diag` instead (ClickUp 86akjxr6j).
 - `uap input hold <Key> --seconds N` / `uap input axis <AxisKey> <v> --seconds N` /
   `uap input release [<Key>]` / `uap input status` -- **sustained** input. `rc InjectKey` is ONE
   event: the round-trip is ~1s so re-injecting per poll cannot cover a sub-second window, and any
