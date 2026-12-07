@@ -4185,6 +4185,11 @@ DRIVE + OBSERVE
                                   uap rc <Func> '{"Name": "value"}'
   uap exec "<python>"             run `import unreal; ...` in the editor (escape hatch)
   uap read-ui                     dump on-screen UMG: [{text, x, y}, ...] + focused
+                                  A hit means the widget EXISTS and its own visibility is on, NOT
+                                  that it is drawn: a widget inside a Collapsed/Hidden parent can
+                                  still be listed, at the x/y it last had. Never conclude "the
+                                  panel is still showing" (or "hidden") from read-ui alone --
+                                  confirm with `uap screenshot` [17tm466fdp7]
   uap click "<label>"             click an on-screen UMG element by its visible text
                                   (Accept / Accept all / Decline all / Remove / Block on a
                                   friends / requests / party / crew screen is REFUSED unless
