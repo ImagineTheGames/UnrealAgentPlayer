@@ -1082,6 +1082,95 @@ def _coerce(v: str):
     return v
 
 
+_STRUCT_SHORTHAND = {
+    "FVector": ("X", "Y", "Z"), "FVector3f": ("X", "Y", "Z"), "FVector3d": ("X", "Y", "Z"),
+    "FRotator": ("Pitch", "Yaw", "Roll"), "FVector2D": ("X", "Y"),
+    "FQuat": ("X", "Y", "Z", "W"), "FLinearColor": ("R", "G", "B", "A"),
+}
+
+
+def _bare_type(type_name: str | None) -> str:
+    return re.sub(r"^\s*const\s+", "", type_name or "").strip().rstrip("&*").strip()
+
+
+def _is_struct_type(type_name: str | None) -> bool:
+    """True for a declared UHT struct type: `F`-prefixed, not a scalar/string kind."""
+    if not type_name or _contract.kind_of(type_name) != "unknown":
+        return False
+    t = _bare_type(type_name)
+    return bool(re.match(r"^F[A-Z]\w*$", t))
+
+
+def _parse_ue_struct(text: str, pos: int = 0):
+    """Parse UE struct text `(X=1,Y=2,Z=3)` (nesting allowed) into (dict, next_pos)."""
+    n = len(text)
+    while pos < n and text[pos].isspace():
+        pos += 1
+    if pos >= n or text[pos] != "(":
+        raise ValueError(f"expected '(' at offset {pos}")
+    pos += 1
+    out: dict = {}
+    while True:
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos < n and text[pos] == ")":
+            return out, pos + 1
+        m = re.compile(r"\s*([A-Za-z_]\w*)\s*=\s*").match(text, pos)
+        if not m:
+            raise ValueError(f"expected Name=Value at offset {pos}")
+        key, pos = m.group(1), m.end()
+        if pos < n and text[pos] == "(":
+            val, pos = _parse_ue_struct(text, pos)
+        elif pos < n and text[pos] == '"':
+            end = text.find('"', pos + 1)
+            if end < 0:
+                raise ValueError("unterminated string")
+            val, pos = text[pos + 1:end], end + 1
+        else:
+            m2 = re.compile(r"[^,)]*").match(text, pos)
+            val, pos = _coerce(m2.group(0).strip()), m2.end()
+        out[key] = val
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos < n and text[pos] == ",":
+            pos += 1
+        elif pos < n and text[pos] == ")":
+            return out, pos + 1
+        else:
+            raise ValueError(f"expected ',' or ')' at offset {pos}")
+
+
+def _encode_struct(v: str, type_name: str | None):
+    """Encode struct text as the JSON object RemoteControl binds, or raise ValueError.
+
+    Accepts a JSON object, UE text `(X=1,Y=2,Z=3)`, or for the common math structs a
+    comma list `1,2,3`. Anything else is REFUSED so a dropped argument cannot look like success.
+    """
+    text = v.strip()
+    label = _bare_type(type_name) or "struct"
+    try:
+        if text.startswith("{"):
+            val = json.loads(text)
+        elif text.startswith("("):
+            val, end = _parse_ue_struct(text)
+            if text[end:].strip():
+                raise ValueError(f"trailing text after struct: {text[end:]!r}")
+        else:
+            fields = _STRUCT_SHORTHAND.get(label)
+            parts = [p.strip() for p in text.split(",")]
+            if not fields or len(parts) != len(fields):
+                raise ValueError("not a recognised struct form")
+            val = {f: float(p) for f, p in zip(fields, parts)}
+        if not isinstance(val, dict):
+            raise TypeError(f"needs a JSON object, got {type(val).__name__}")
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            f"cannot encode {text!r} as {label}: {exc}. Remote Control would drop it and the "
+            "struct would arrive zeroed while the call reports success, so it was NOT sent. "
+            'Use UE text (X=1,Y=2,Z=3) or a JSON object like {"X":1,"Y":2,"Z":3}.') from exc
+    return val
+
+
 def _coerce_declared(v: str, type_name: str | None):
     """Encode a key=value string as the parameter's DECLARED type actually needs.
 
@@ -1103,7 +1192,14 @@ def _coerce_declared(v: str, type_name: str | None):
             return float(v), False
         except ValueError:
             return _coerce(v), True
-    # Enum / struct / no contract. The risk in this whole class is text being silently
+    # Struct (FVector, FRotator, FTransform, project structs): RemoteControl binds a struct
+    # only from a JSON OBJECT. Shell text such as `(X=1,Y=2,Z=3)` used to go out as a bare
+    # string, bind to nothing and leave the struct zeroed while the call answered ok:true
+    # (`InjectXRControllerPose Position=...` put the hand at the origin; ClickUp 17tm466fxx8).
+    # Encode it, or refuse -- never send text the encoder cannot represent.
+    if _is_struct_type(type_name) or v.lstrip().startswith(("(", "{")):
+        return _encode_struct(v, type_name), False
+    # Enum / no contract. The risk in this whole class is text being silently
     # RETYPED, so flag it only when that actually happened: `Button=FaceBottom` goes out as
     # the caller's own string and carries no risk, while `Button=3` became a number on a guess
     # and the caller deserves to know.
