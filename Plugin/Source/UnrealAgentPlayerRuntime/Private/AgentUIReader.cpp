@@ -111,6 +111,24 @@ namespace
         bool bInButton = false;  // an SButton encloses this text
     };
 
+    // True when the widget and every Slate ancestor is visible. A null widget (never constructed)
+    // counts as not visible: it is not on screen.
+    bool IsSlateChainVisible(const TSharedPtr<SWidget>& Start)
+    {
+        if (!Start.IsValid())
+        {
+            return false;
+        }
+        for (TSharedPtr<SWidget> Cur = Start; Cur.IsValid(); Cur = Cur->GetParentWidget())
+        {
+            if (!Cur->GetVisibility().IsVisible())
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     FString SerializeEmpty(bool bAvailable)
     {
         TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
@@ -152,6 +170,13 @@ FString FAgentUIReader::DumpViewportUI()
             }
         }
         if (!IsValid(Widget) || Widget->GetWorld() != World || !Widget->IsVisible())
+        {
+            return;
+        }
+        // A visible widget under a Collapsed / Hidden parent is not drawn and its cached geometry is
+        // stale [17tm466fdp7]. The Slate walk already prunes such subtrees; do the same here. The
+        // ancestor test uses the cached Slate widget, which covers UMG parents and any Slate wrapper.
+        if (!IsSlateChainVisible(Widget->GetCachedWidget()))
         {
             return;
         }
