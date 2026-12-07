@@ -2856,6 +2856,27 @@ def _sample(args) -> int:
     return 0 if body["ok"] else 1
 
 
+def _sample_warnings(body: dict) -> list:
+    """Reasons a series that read back `ok` may still be the WRONG answer [17tm466fv0v]. The
+    payload of a stale series is well-formed (right name, plausible count, t starting at 0), so
+    the caller needs to be told, loudly, when the series cannot be trusted as a live reading."""
+    out = []
+    if body.get("world_ended"):
+        out.append("STALE: the PIE world this series sampled has ended; these samples are from a "
+                   "previous session, not the live world. Start a new series.")
+    samples = body.get("samples") or []
+    if len(samples) >= 10:
+        vals = [json.dumps(s.get("v"), sort_keys=True) for s in samples]
+        if len(set(vals)) == 1:
+            out.append(f"CONSTANT: all {len(samples)} samples read the identical value "
+                       f"({vals[0]}). Either the property did not change or this series is stale; "
+                       "cross-check with a live read (`uap exec`) before trusting a 'did not "
+                       "move' result.")
+    if not body.get("active", True) and body.get("count", 1) == 0:
+        out.append("EMPTY: the series holds no samples.")
+    return out
+
+
 def _sample_read(args) -> int:
     t0 = time.monotonic()
     body: dict = {"ok": True}
@@ -2866,6 +2887,9 @@ def _sample_read(args) -> int:
         if body.get("ok"):
             body["stats"] = _sample_stats(body.get("samples") or [])
             body.update(_throttle.sampler_annotation(body["stats"].get("hz")))
+            warns = _sample_warnings(body)
+            if warns:
+                body["warnings"] = warns
             if args.summary:
                 body.pop("samples", None)
     except (AgentError, json.JSONDecodeError) as exc:
