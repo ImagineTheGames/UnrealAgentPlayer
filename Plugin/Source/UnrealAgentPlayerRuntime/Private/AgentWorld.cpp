@@ -12,6 +12,9 @@
 #include "Engine/LocalPlayer.h"
 #include "Containers/Ticker.h"
 #include "Misc/OutputDevice.h"
+#include "Misc/Parse.h"
+#include "UObject/UObjectGlobals.h"
+#include "UObject/Class.h"
 
 namespace
 {
@@ -39,6 +42,41 @@ namespace
         ULocalPlayer* LP = PC ? PC->GetLocalPlayer() : nullptr;
         if (LP) { LP->Exec(World, *Cmd, Ar); }
         else    { GEngine->Exec(World, *Cmd, Ar); }
+    }
+
+    // DEFER of a `ke <target> <func> ...` command: resolve the target NOW. UEngine::HandleKismetEventCommand
+    // only logs "Failed to find an object named" when it runs next tick, so the caller used to get
+    // "deferred" for a target that reaches nothing [17tm466fb5e]. Returns an error string; empty when
+    // the command is not a ke command or its target resolves. `*` cannot be resolved up front and passes.
+    FString UAPResolveDeferKeTarget(const FString& Cmd)
+    {
+        const TCHAR* P = *Cmd;
+        if (!(FParse::Command(&P, TEXT("KE")) || FParse::Command(&P, TEXT("KISMETEVENT"))))
+        {
+            return FString();
+        }
+        const FString ObjectName = FParse::Token(P, false);
+        if (ObjectName.IsEmpty())
+        {
+            return TEXT("DEFER ke needs a target: ke <actor|class|*> <function> [args]. Nothing was deferred.");
+        }
+        if (ObjectName == TEXT("*"))
+        {
+            return FString();
+        }
+        UObject* Target = FindFirstObject<UObject>(*ObjectName, EFindFirstObjectOptions::None, ELogVerbosity::NoLogging);
+        if (!Target)
+        {
+            return FString::Printf(TEXT("DEFER ke target '%s' did not resolve: no object, actor or class has that name (a Blueprint class needs the _C suffix, an actor its instance name e.g. BP_TV_C_0). Nothing was deferred."), *ObjectName);
+        }
+        const FString FuncName = FParse::Token(P, false);
+        UClass* Cls = Cast<UClass>(Target);
+        if (!Cls) { Cls = Target->GetClass(); }
+        if (!FuncName.IsEmpty() && Cls && !Cls->FindFunctionByName(FName(*FuncName)))
+        {
+            return FString::Printf(TEXT("DEFER ke target '%s' resolved to %s but has no function '%s'. Nothing was deferred."), *ObjectName, *Target->GetPathName(), *FuncName);
+        }
+        return FString();
     }
 
     const TCHAR* UAPNetModeName(ENetMode Mode)
@@ -247,6 +285,11 @@ FString FAgentWorld::ExecConsoleOnClient(const FString& Client, const FString& C
     }
     if (bDefer)
     {
+        const FString ResolveError = UAPResolveDeferKeTarget(Cmd);
+        if (!ResolveError.IsEmpty())
+        {
+            return FString::Printf(TEXT("ERROR: %s"), *ResolveError);
+        }
         const TWeakObjectPtr<UWorld> Weak(World);
         FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([Weak, Cmd](float)
         {

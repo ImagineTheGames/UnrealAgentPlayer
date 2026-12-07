@@ -1149,6 +1149,24 @@ def _parse_rc_params(tokens: list[str], types: dict | None = None) -> tuple[dict
 _RC_JSON_TWINS = {"ListTestHelpers": "ListTestHelpersJson"}
 
 
+# `quit` / `exit` sent as a console command is queued by the engine and the process is still alive
+# afterwards, yet the RC call returns ok [86akc8b29]: an acknowledgement of a request that was not
+# carried out, and the way stray -game clients get left running. Refuse it and name the verb that
+# does close a client (and that the caller can then confirm by pid).
+_QUIT_CONSOLE_RE = re.compile(r"^\s*(?:quit|exit|quit_editor|quitapp)\b", re.IGNORECASE)
+
+
+def _quit_console_refusal(command: str) -> str | None:
+    """None when `command` may be sent; else why a quit-style console command is refused."""
+    if not _QUIT_CONSOLE_RE.match(command or ""):
+        return None
+    return ("refusing: a `quit`/`exit` console command through Remote Control is acknowledged "
+            "(`ok: true`) but does NOT end the process, so it reports success for work that was "
+            "never done and leaves a stray client running. To close a standalone -game client use "
+            "`uap game close --instance <pid:N|name>` (in-engine window close) and confirm the pid "
+            "is gone. The command was NOT sent.")
+
+
 def _rc_batch(args) -> int:
     """`uap rc-batch "cmd1" "cmd2" ...`: N ExecuteConsoleCommand calls in one same-frame PUT.
 
@@ -1158,7 +1176,7 @@ def _rc_batch(args) -> int:
     """
     cmds = list(args.commands)
     for c in cmds:
-        net = _net_emulation_refusal(str(c), args.project, scan=False)
+        net = _quit_console_refusal(str(c)) or _net_emulation_refusal(str(c), args.project, scan=False)
         if net:
             _emit({"ok": False, "error": net})
             return 1
@@ -1244,7 +1262,8 @@ def _rc(args) -> int:
             return 2
 
     if func == "ExecuteConsoleCommand":
-        net = _net_emulation_refusal(str(params.get("Command", "")), args.project, scan=False)
+        net = (_quit_console_refusal(str(params.get("Command", "")))
+               or _net_emulation_refusal(str(params.get("Command", "")), args.project, scan=False))
         if net:
             _emit({"ok": False, "error": net})
             return 1
