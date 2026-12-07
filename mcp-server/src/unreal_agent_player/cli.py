@@ -1205,12 +1205,38 @@ def _rc_batch(args) -> int:
     return 0 if ok else 1
 
 
+def _console(args) -> int:
+    """`uap console <command...> [--client N]`: send ONE console command through the plugin's
+    ExecuteConsoleCommand, the first-class spelling of `uap rc ExecuteConsoleCommand Command=...`
+    [86akfq7mb]. It does not go through Python remote-exec (no editor script guard, no game-thread
+    Python just to type a console command). It delegates to `_rc`, so every console guard `rc`
+    has applies here too. `uap rc ExecConsole` / `uap rc ExecuteConsole` / `uap rc Console`
+    (names people reach for) are redirected here instead of surfacing a raw RC 404."""
+    cmd = " ".join(args.console_cmd).strip()
+    if not cmd:
+        _emit({"ok": False, "error": "console needs a command, e.g. `uap console stat fps`"})
+        return 2
+    args.rc_func = "ExecuteConsoleCommand"
+    args.params = [json.dumps({"Command": cmd})]
+    return _rc(args)
+
+
+_CONSOLE_ALIASES = frozenset({"execconsole", "execute_console", "executeconsole", "console",
+                              "execconsolecommand", "consolecommand"})
+
+
 def _rc(args) -> int:
     """The raw UFUNCTION passthrough -- and the one verb whose parameters arrive as untyped
     shell text, so it is where a mistyped argument gets silently dropped by RemoteControl. It
     now asks the editor for the target function's DECLARED parameter types first and encodes
     against them, instead of guessing from the text (see `_coerce` / ClickUp 86ak7kcm7)."""
     func = args.rc_func
+    if func.lower() in _CONSOLE_ALIASES:
+        _emit({"ok": False, "error": (
+            f"`{func}` is not a plugin function (Remote Control would answer 404 'Unable to "
+            "resolve the preset field'). To run a console command use `uap console <command>` "
+            "(or `uap rc ExecuteConsoleCommand Command=\"<command>\"`)." )})
+        return 2
     types = None
     if any("=" in t for t in args.params):
         live = _live_contract(args.project)
@@ -4202,6 +4228,8 @@ DRIVE + OBSERVE
                                   `coercion.guessed`, those types were inferred from your text:
                                   pass them as one JSON object instead --
                                   uap rc <Func> '{"Name": "value"}'
+  uap console <command...>        run a console command in the game world (no Python); same as
+                                  `uap rc ExecuteConsoleCommand Command="<command>"`
   uap exec "<python>"             run `import unreal; ...` in the editor (escape hatch)
   uap read-ui                     dump on-screen UMG: [{text, x, y}, ...] + focused
   uap click "<label>"             click an on-screen UMG element by its visible text
@@ -5001,6 +5029,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="key=value pairs (e.g. Command=stat fps KeyName=E bPressed=true) "
                           "or a single JSON object")
     rcp.set_defaults(func=_rc)
+    con = sub.add_parser("console", parents=[proj],
+                         help="run one console command in the game world (no Python; "
+                              "= rc ExecuteConsoleCommand); --client N picks a PIE client")
+    con.add_argument("console_cmd", nargs="+", help="the console command, e.g. stat fps")
+    con.set_defaults(func=_console)
     rcb = sub.add_parser("rc-batch", parents=[proj],
                          help="run several console commands in ONE engine frame "
                               "(one Remote Control /remote/batch PUT)")
