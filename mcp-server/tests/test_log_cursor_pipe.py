@@ -10,9 +10,9 @@ import io
 import json
 
 import pytest
+from test_log_sweep_truthfulness import _FakeRing, _wire
 
 from unreal_agent_player import cli
-from test_log_sweep_truthfulness import _FakeRing, _wire  # noqa: F401  (shared ring model)
 
 
 @pytest.fixture(autouse=True)
