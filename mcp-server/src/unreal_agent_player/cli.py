@@ -663,6 +663,9 @@ _CLIENT_VERBS = frozenset({
     "InjectKey", "InjectMouseMove", "InjectMouseButton", "SetMousePosition", "ClickMouse",
     "InjectAxis", "InjectGamepad", "InjectXRButton", "HoldKey", "HoldAxis", "ReleaseHeldInput",
     "GetHeldInput", "DumpViewportUI", "RunInputSequence", "GetInputSequenceLog",
+    # The Slate key route [17tm467crcd]: the plugin checks that THIS client's viewport holds the
+    # Slate focus, so the selector is what makes it refuse a key that would land on a sibling.
+    "PressKeySlate", "HoldKeySlate",
     # The injected XR hands are per client too [17tm466zwx5]: a pose with no --client reaches client 0
     # ONLY (it used to reach every PIE player).
     "InjectXRControllerPose", "ClearXRControllerOverride", "SetXRAimEmulation", "GetXRControllerState",
@@ -2109,6 +2112,62 @@ def _pie(args) -> int:
 _NEEDS_HOLD = "sustained in-engine input; a single injected event is not a hold"
 _NEEDS_SAMPLE = "per-frame property sampling; an exec round-trip cannot see a sub-second window"
 _NEEDS_LOG = "reading the editor log ring buffer through the plugin"
+# No older verb answers this: InjectKey/HoldKey enter BELOW Slate, which is the whole gap, and
+# NavigateUI only knows six keys and checks no focus. So a behind plugin is refused, never
+# silently downgraded to the viewport route [17tm467crcd].
+_NEEDS_SLATE_KEY = ("a key on the SLATE route (FSlateApplication::ProcessKeyDownEvent), the only "
+                    "one Slate input pre-processors and focused widgets' key handlers see; "
+                    "InjectKey/HoldKey enter below Slate and cannot stand in for it")
+
+
+def _slate_key_refusal(args) -> dict | None:
+    """Refuse flag combinations the Slate key route cannot honour, before any RC call.
+
+    --user without --slate: a user index only exists on the Slate layer, and the viewport route
+    would silently ignore it. --client all with --slate: Slate keeps ONE focus per user, not one
+    per world, so the same key would reach the same focused widget once per client."""
+    slate = getattr(args, "slate", False)
+    if getattr(args, "user", None) is not None and not slate:
+        return {"ok": False, "pressed": False, "route": "viewport",
+                "error": "--user picks a SLATE user, but without --slate this key takes the game-"
+                         "viewport route, which has no user and would silently ignore it. Add "
+                         "--slate (the route input pre-processors and focused widgets see)."}
+    if slate and str(_CLIENT[0] or "").strip().lower() == "all":
+        return {"ok": False, "pressed": False, "route": "slate",
+                "error": "--client all is refused on the Slate route: Slate keeps ONE focus per "
+                         "user, not one per world, so the same key would be delivered once per "
+                         "client to the SAME focused widget. Name one client (--client 0 / 1; "
+                         "`uap input clients` lists them)."}
+    return None
+
+
+def _slate_key_params(args, **extra) -> dict:
+    """KeyName (+ Seconds) + SlateUser for PressKeySlate / HoldKeySlate. SlateUser is a STRING
+    on the wire ("" = resolve), for the RemoteControl zero-init reason in known-issues #26."""
+    return {"KeyName": args.key, **extra,
+            "SlateUser": "" if args.user is None else str(args.user)}
+
+
+def _press_key_viewport(key: str, project) -> dict:
+    """`input key <Key>` WITHOUT --slate: one InjectKey down + up, the pre-existing route.
+
+    Below Slate (UGameViewportClient::InputKey): gameplay / Enhanced Input sees it, an input
+    pre-processor or a focused widget's key handler never does. The result says so, because
+    "ok" from this route is exactly what made the Slate gap look like a broken feature."""
+    down = _rc_call("InjectKey", {"KeyName": key, "bPressed": True, "bRepeat": False}, project)
+    up = _rc_call("InjectKey", {"KeyName": key, "bPressed": False, "bRepeat": False}, project) \
+        if down else False
+    body = {"key": key, "action": "press", "route": "viewport",
+            "delivered": bool(down), "up_delivered": bool(up), "pressed": bool(down),
+            "note": "viewport route (UGameViewportClient::InputKey): BELOW Slate. Gameplay / "
+                    "Enhanced Input sees it; Slate input pre-processors and focused widgets' "
+                    "OnKeyDown / OnPreviewKeyDown never do. Use --slate for those."}
+    if not down:
+        body["ok"] = False
+        body["error"] = ("the plugin did not deliver the key: not a key in this engine's FKey "
+                         "registry, or no live game viewport accepting input (start PIE). "
+                         "`uap log since` has the plugin's reason.")
+    return body
 
 
 def _hold_ledger_path(project) -> pathlib.Path:
@@ -2331,8 +2390,18 @@ def _input(args) -> int:
         return _input_sequence(args)
     t0 = time.monotonic()
     body: dict = {"ok": True, "action": sub}
+    # `input key <Key> --seconds N` is the hold form of `input key`; it IS a hold (ledger, overlap
+    # refusal, --wait), on whichever route --slate picks.
+    is_hold = sub == "hold" or (sub == "key" and getattr(args, "seconds", None) is not None)
+    if sub in ("hold", "key"):
+        refusal = _slate_key_refusal(args)
+        if refusal is not None:
+            refusal["action"] = sub
+            _capture(f"input:{sub}", {"key": args.key}, refusal, int((time.monotonic() - t0) * 1000))
+            _emit(refusal)
+            return 1
     try:
-        if sub in ("hold", "axis"):
+        if is_hold or sub == "axis":
             clash = _hold_conflict(args.key, args.project,
                                    allow=getattr(args, "overlap", False))
             if clash is not None:
@@ -2345,9 +2414,17 @@ def _input(args) -> int:
         # must not invent one: a guessed "unknown key name" (for a key that was in fact valid,
         # and had already been pressed) sent a live investigation after a validation table
         # that does not exist. Pass the plugin's own message through.
-        if sub == "hold":
+        if is_hold and getattr(args, "slate", False):
+            body.update(_rc_json("HoldKeySlate", _slate_key_params(args, Seconds=args.seconds),
+                                 args.project, needs=_NEEDS_SLATE_KEY))
+        elif is_hold:
             body.update(_rc_json("HoldKey", {"KeyName": args.key, "Seconds": args.seconds},
                                  args.project, needs=_NEEDS_HOLD))
+        elif sub == "key" and args.slate:
+            body.update(_rc_json("PressKeySlate", _slate_key_params(args), args.project,
+                                 needs=_NEEDS_SLATE_KEY))
+        elif sub == "key":
+            body.update(_press_key_viewport(args.key, args.project))
         elif sub == "axis":
             # SlateUser goes on the wire ONLY when --user was given. Two reasons: an older
             # plugin copy has no such parameter, and "" is what the plugin reads as "resolve
@@ -2415,7 +2492,7 @@ def _input(args) -> int:
         # `seconds`, which reads as "it took that long" rather than "it is still going", and
         # nothing in the answer was awaitable -- so back-to-back holds overlapped and the
         # overlap was invisible until the pawn ended up somewhere it should not be.
-        if body.get("ok") and sub in ("hold", "axis"):
+        if body.get("ok") and (is_hold or sub == "axis"):
             if getattr(args, "wait", False):
                 time.sleep(args.seconds)
                 body["waited"] = True
@@ -2434,7 +2511,7 @@ def _input(args) -> int:
     except (AgentError, json.JSONDecodeError) as exc:
         body = _err(exc)
     _capture(f"input:{sub}", {k: v for k, v in vars(args).items()
-                              if k in ("key", "value", "seconds", "user")},
+                              if k in ("key", "value", "seconds", "user", "slate")},
              body, int((time.monotonic() - t0) * 1000))
     _emit(body)
     # .get: the body is merged from the plugin's envelope, so never assume the key is there.
@@ -4823,6 +4900,7 @@ _RC_PIE_STOP = {"StopPIE", "StopPIEEx"}
 _RC_FOREGROUND = {"InjectKey", "InjectAxis", "InjectGamepad", "InjectMouseButton",
                   "InjectMouseMove", "SetMousePosition", "ClickMouse", "HoldKey", "HoldAxis",
                   "InjectXRButton", "InjectXRControllerPose", "NavigateUI", "SelectTab",
+                  "PressKeySlate", "HoldKeySlate",
                   "CaptureViewportWithUI", "CaptureLevelViewport", "DumpViewportUI"}
 
 # `uap exec` / `exec-file` stay ungated (they are the generic transport), EXCEPT for Python that
@@ -5335,6 +5413,18 @@ def build_parser() -> argparse.ArgumentParser:
     _add_level_pose_args(vpp)
     vpp.set_defaults(func=_viewport)
 
+    def _add_slate_key_args(p):
+        p.add_argument("--slate", action="store_true",
+                       help="send the key through SLATE (FSlateApplication::ProcessKeyDownEvent), "
+                            "like a real keypress: Slate input pre-processors (IInputProcessor) and "
+                            "the focused widget's NativeOnPreviewKeyDown / NativeOnKeyDown see it. "
+                            "Without it the key takes the game-viewport route, BELOW Slate, which "
+                            "only gameplay / Enhanced Input sees. Refused unless the Slate user's "
+                            "focus is inside the target client's game viewport")
+        p.add_argument("--user", type=int, default=None, metavar="N",
+                       help="with --slate: stamp Slate user N (default: the user whose focus holds "
+                            "the game viewport). Refused loudly if Slate has no user N")
+
     # Sustained input. The plugin re-asserts the input every frame in-engine for the duration,
     # which is the only way to hold anything across a ~1s CLI round-trip -- and the only way to
     # drive an analog stick at all, since a real stick re-sends its value every frame.
@@ -5352,7 +5442,22 @@ def build_parser() -> argparse.ArgumentParser:
                          "axes at once). Without it a hold on a DIFFERENT key while another is "
                          "still running is refused, because back-to-back holds used to overlap "
                          "silently and the pawn kept moving after the caller thought it stopped")
+    _add_slate_key_args(ih)
     ih.set_defaults(func=_input)
+    # One key press, on either route [17tm467crcd]. Without --slate it is InjectKey down + up (the
+    # game-viewport route, below Slate); with --slate it enters FSlateApplication like a real key.
+    ik = inps.add_parser("key", parents=[proj],
+                         help="press a key once (down + up); --slate sends it through Slate so "
+                              "input pre-processors and focused widgets see it; --seconds N holds")
+    ik.add_argument("key", help="FKey name, e.g. M / Escape / Enter / SpaceBar / Gamepad_FaceButton_Bottom")
+    ik.add_argument("--seconds", type=float, default=None, metavar="N",
+                    help="HOLD instead of a single press (same as `input hold`, incl. --wait and "
+                         "--overlap); on the Slate route the hold auto-repeats at the OS cadence")
+    ik.add_argument("--wait", action="store_true", help="with --seconds: block until the hold expires")
+    ik.add_argument("--overlap", action="store_true",
+                    help="with --seconds: allow it to run alongside another hold")
+    _add_slate_key_args(ik)
+    ik.set_defaults(func=_input)
     ia = inps.add_parser("axis", parents=[proj],
                          help="drive an analog axis FKey for N seconds (VR/gamepad sticks)")
     ia.add_argument("key", help="axis FKey, e.g. OculusTouch_Left_Thumbstick_Y or Gamepad_LeftY")

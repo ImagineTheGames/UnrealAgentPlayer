@@ -272,6 +272,18 @@ FString UUAPAgentRuntimeSubsystem::HoldAxis(FString AxisKeyName, float Value, fl
     return FAgentInput::ForEachClientJson(Client, [&]() { return FAgentInput::HoldAxisJson(AxisKeyName, Value, Seconds, SlateUser); });
 }
 
+FString UUAPAgentRuntimeSubsystem::PressKeySlate(FString KeyName, FString SlateUser, FString Client)
+{
+    UAP_ACTIVITY(TEXT("input key slate"), KeyName);
+    return FAgentInput::SlateKeyForClientJson(Client, [&]() { return FAgentInput::PressKeySlateJson(KeyName, SlateUser); });
+}
+
+FString UUAPAgentRuntimeSubsystem::HoldKeySlate(FString KeyName, float Seconds, FString SlateUser, FString Client)
+{
+    UAP_ACTIVITY(TEXT("input hold slate"), KeyName);
+    return FAgentInput::SlateKeyForClientJson(Client, [&]() { return FAgentInput::HoldKeySlateJson(KeyName, Seconds, SlateUser); });
+}
+
 FString UUAPAgentRuntimeSubsystem::ReleaseHeldInput(FString KeyName, FString Client)
 {
     UAP_ACTIVITY(TEXT("input release"), KeyName);
