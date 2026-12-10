@@ -70,6 +70,20 @@ public:
     UFUNCTION(BlueprintCallable, Category="Agent|Input") FString HoldAxis(FString AxisKeyName, float Value, float Seconds, FString SlateUser, FString Client);
     UFUNCTION(BlueprintCallable, Category="Agent|Input") FString ReleaseHeldInput(FString KeyName, FString Client);
     UFUNCTION(BlueprintCallable, Category="Agent|Input") FString GetHeldInput(FString Client);
+    // SLATE KEY ROUTE [17tm467crcd]. InjectKey/HoldKey enter at UGameViewportClient::InputKey,
+    // BELOW Slate, so an input pre-processor (IInputProcessor::HandleKeyDownEvent) and a focused
+    // widget's NativeOnPreviewKeyDown / NativeOnKeyDown never see them. These enter at
+    // FSlateApplication::ProcessKeyDownEvent / ProcessKeyUpEvent, where a real key does. SlateUser
+    // as on InjectAxis ("" = resolve). REFUSED (nothing sent) when that user's focus is not inside
+    // the target client's game viewport (it would land on an editor widget or a sibling client),
+    // and for Client "all". Key events only, no character event (no text-box typing).
+    // PressKeySlate = down + up in one call; HoldKeySlate = down, OS-cadence repeats, up after
+    // Seconds -- in the hold registry, so GetHeldInput / ReleaseHeldInput cover it and the KeyUp
+    // is sent on every exit including PIE ending.
+    // {"ok":true,"key","action","route":"slate","user_index","handled","up_handled","focus","pressed":true}
+    // {"ok":false,"key","error","pressed":false}
+    UFUNCTION(BlueprintCallable, Category="Agent|Input") FString PressKeySlate(FString KeyName, FString SlateUser, FString Client);
+    UFUNCTION(BlueprintCallable, Category="Agent|Input") FString HoldKeySlate(FString KeyName, float Seconds, FString SlateUser, FString Client);
     // Timed input script: the whole thing in ONE call, played in-engine against world time, so the
     // CLI round trip (0.2-0.6 s of jitter on `HoldKey`) cannot move a step [17tm466zqax].
     // ScriptJson {"steps":[{"kind":"hold"|"axis","key","value","start","end"}]} (seconds after 0);
