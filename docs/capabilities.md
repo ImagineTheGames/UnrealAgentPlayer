@@ -198,6 +198,8 @@ Cursor-based capture from a ring buffer inside the plugin — the agent reads on
 ```
 uap log cursor                              # grab this BEFORE driving the condition
 uap log since <cursor> --grep "Janitor|Catch"
+uap log cursor --raw                        # bare integer, for $(...) capture
+uap log cursor | uap log since - --grep Error   # `log since` also takes the cursor JSON, or "-" for stdin
 uap log tail --lines 200 --grep "Error" --category LogUAP --verbosity Warning
 ```
 

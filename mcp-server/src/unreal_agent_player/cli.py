@@ -3297,6 +3297,32 @@ def _log_dropped(after: int, first_returned: int | None, project) -> tuple[int, 
     return max(0, oldest - after - 1), oldest
 
 
+def _parse_log_cursor(text) -> int:
+    """Accept a log cursor as a bare int, the JSON `uap log cursor` prints
+    (`{"ok": true, "cursor": 42}`), or `-` to read either form from stdin.
+
+    `uap log cursor | uap log since -` is the AGENTS.md sweep recipe; before this, `log since`
+    took only a bare int and the pipe failed (ClickUp 17tm467cj1c)."""
+    raw = str(text).strip()
+    if raw == "-":
+        raw = sys.stdin.read().strip()
+    try:
+        return int(raw)
+    except ValueError:
+        pass
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        obj = None
+    if isinstance(obj, dict):
+        obj = obj.get("cursor")
+    if isinstance(obj, int) and not isinstance(obj, bool):
+        return obj
+    raise argparse.ArgumentTypeError(
+        f"bad log cursor {raw[:60]!r}: want an integer, the JSON from `uap log cursor`, "
+        "or '-' to read one from stdin")
+
+
 def _log(args) -> int:
     """Read the editor's log through the plugin's in-process capture, so log evidence lands in
     the report instead of being tailed out-of-band with shell tools -- and so it targets the
@@ -3409,6 +3435,9 @@ def _log(args) -> int:
         body = _err(exc)
     _capture(f"log:{sub}", {"grep": getattr(args, "grep", None)}, body,
              int((time.monotonic() - t0) * 1000))
+    if sub == "cursor" and getattr(args, "raw", False) and body["ok"]:
+        print(body["cursor"])
+        return 0
     _emit(body)
     return 0 if body["ok"] else 1
 
@@ -5733,13 +5762,16 @@ def build_parser() -> argparse.ArgumentParser:
                         choices=["Fatal", "Error", "Warning", "Display", "Log",
                                  "Verbose", "VeryVerbose"],
                         help="minimum verbosity to include (default Log)")
-        lp.add_argument("--since", type=int, default=0,
-                        help="cursor from a previous call (required for `log since`)")
+        lp.add_argument("--since", type=_parse_log_cursor, default=0,
+                        help="cursor from a previous call (required for `log since`); also "
+                             "accepts the JSON `log cursor` prints, or '-' for stdin")
         if name == "since":
             # Positional form too -- `uap log since 42` is what the docs show and what reads
             # naturally; only accepting --since made the documented incantation an error.
-            lp.add_argument("cursor", type=int, nargs="?", default=None,
-                            help="cursor from `uap log cursor` (same as --since)")
+            lp.add_argument("cursor", type=_parse_log_cursor, nargs="?", default=None,
+                            help="cursor from `uap log cursor`: a bare integer, that command's "
+                                 "JSON output, or '-' to read either from stdin "
+                                 "(same as --since)")
         if name == "tail":
             # Same trap, other verb: `uap log tail 400` died with "unrecognized arguments: 400"
             # and required `--lines 400`. `since` already accepted its positional; this did not,
@@ -5747,9 +5779,11 @@ def build_parser() -> argparse.ArgumentParser:
             lp.add_argument("count", type=int, nargs="?", default=None,
                             help="how many lines (same as --lines)")
         lp.set_defaults(func=_log)
-    lgs.add_parser("cursor", parents=[proj],
-                   help="current log cursor -- grab one BEFORE driving the condition"
-                   ).set_defaults(func=_log)
+    lc = lgs.add_parser("cursor", parents=[proj],
+                        help="current log cursor -- grab one BEFORE driving the condition")
+    lc.add_argument("--raw", action="store_true",
+                    help="print only the bare integer (for `$(uap log cursor --raw)`)")
+    lc.set_defaults(func=_log)
 
     hp = sub.add_parser("helpers", parents=[proj],
                         help="list the project's test helpers (names + arg schemas)")
