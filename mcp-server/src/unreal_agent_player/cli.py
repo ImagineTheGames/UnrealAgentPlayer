@@ -18,6 +18,7 @@ from datetime import timezone
 from unreal_agent_player import coordination as _coord
 from unreal_agent_player import social_guard as _social
 from unreal_agent_player import throttle as _throttle
+from unreal_agent_player import vr_simulator as _vr_sim
 from unreal_agent_player.errors import AgentError, ErrorCode
 from unreal_agent_player.reporting import session as sess
 
@@ -1906,7 +1907,24 @@ def _pie_stop(project: str | None, timeout: float) -> dict:
         out["restops"] = restops
     if out["stopped"]:
         _note_pie_stopped(project)       # nothing uap started is running here any more
+        sim = _vr_sim_end(project)       # the Meta XR Simulator a `--mode vr` start caused (17tm467dex0)
+        if sim:
+            out["vr_simulator"] = sim
     return out
+
+
+def _vr_sim_holders(project: str | None) -> list[str]:
+    """Agents holding a lease on this project (exclusive or shared). Raises if unreadable."""
+    state = _coord._load(project)
+    held = [state.get("exclusive")] + list(state.get("shared") or [])
+    return [str(h.get("agent")) for h in held if isinstance(h, dict) and h.get("agent")]
+
+
+def _vr_sim_end(project: str | None) -> dict:
+    try:
+        return _vr_sim.end(project, other_holders=lambda: _vr_sim_holders(project))
+    except Exception:
+        return {}
 
 
 # --- PIE start: LIVE, not merely queued ---------------------------------------------------
@@ -2015,6 +2033,8 @@ def _pie(args) -> int:
     try:
         if sub == "start":
             requested_at = _coord._now()
+            if (getattr(args, "mode", "flat") or "flat") == "vr":
+                _vr_sim.begin(args.project, getattr(args, "agent", None))   # pre-start tool snapshot
             body.update(_pie_start(getattr(args, "mode", "flat") or "flat", args.project))
             if body.get("ok"):
                 # Recorded BEFORE the wait: a start that times out is still queued, and still ours.
@@ -2041,6 +2061,10 @@ def _pie(args) -> int:
                     if waited["playing"]:
                         _note_pie_started(args.project, getattr(args, "agent", None),
                                           requested_at, _coord._now(), "pie start")
+                        if (getattr(args, "mode", "flat") or "flat") == "vr":
+                            sim = _vr_sim.record(args.project)
+                            if sim:
+                                body["vr_simulator_pids"] = sim   # closed again by `uap pie stop`
                         if (getattr(args, "mode", "flat") or "flat") == "flat" \
                                 and not getattr(args, "no_head", False):
                             body["default_head"] = _pie_default_head(args)
