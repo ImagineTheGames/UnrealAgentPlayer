@@ -139,9 +139,9 @@ def test_key_slate_client_n_is_sent(monkeypatch, capsys):
     """The plugin refuses unless THIS client's viewport holds the Slate focus; that check only
     happens if the selector reaches it."""
     monkeypatch.setattr(cli, "_live_contract", lambda project=None: None)
-    cli._CLIENT[0] = "1"
     seen = _stub_rc(monkeypatch, {"PressKeySlate": _slate_ok(client=1)})
-    assert cli.main(["input", "key", "M", "--slate"]) == 0
+    # main() resets _CLIENT from --client, so the selector must come in through the flag.
+    assert cli.main(["input", "key", "M", "--slate", "--client", "1"]) == 0
     assert seen[0][1]["Client"] == "1"
 
 
@@ -164,9 +164,8 @@ def test_user_without_slate_is_refused(monkeypatch, capsys):
 
 def test_slate_with_client_all_is_refused(monkeypatch, capsys):
     """Slate has ONE focus per user: N clients = the same key N times into one widget."""
-    cli._CLIENT[0] = "all"
     seen = _stub_rc(monkeypatch, {})
-    assert cli.main(["input", "key", "M", "--slate"]) == 1
+    assert cli.main(["input", "key", "M", "--slate", "--client", "all"]) == 1
     assert seen == []
     assert "ONE focus per user" in _out(capsys)["error"]
 
@@ -225,7 +224,8 @@ def test_plugin_refuses_a_key_whose_focus_is_outside_the_target_viewport():
     src = AGENT_INPUT_CPP.read_text(encoding="utf-8")
     body = _fn_body(src, "bool UAPValidateSlateKey(")
     assert "IsWidgetInFocusPath" in body
-    assert "is NOT inside this client's game viewport" in body
+    # The message is split across adjacent TEXT() literals, so match inside one literal.
+    assert "NOT inside this client's game" in body
     assert "Nothing was sent" in body
 
 
