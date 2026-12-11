@@ -1,5 +1,6 @@
 #include "UnrealAgentPlayerRuntimeModule.h"
 #include "AgentInput.h"
+#include "AgentAudioWatch.h"
 #include "AgentMotionController.h"
 #include "AgentOverlay.h"
 #include "AgentSampler.h"
@@ -53,6 +54,9 @@ void FUnrealAgentPlayerRuntimeModule::StartupModule()
     // the callback outright rather than early-outing inside it.
     FUAPOverlay::Register();
 
+    // Ring of every sound start, for `uap audio played` (ClickUp 17tm46749xn).
+    FUAPAudioWatch::Start();
+
 #if !UE_BUILD_SHIPPING
     // Standalone -game: give the already-existing GameInstance its runtime subsystem (see header).
     // The post-world-init hook covers a game instance that is created later than this module.
@@ -92,6 +96,7 @@ void FUnrealAgentPlayerRuntimeModule::ShutdownModule()
 {
     // Drop the per-frame tickers first: they hold statics that outlive the module otherwise.
     FUAPOverlay::Unregister();
+    FUAPAudioWatch::Shutdown();
 #if !UE_BUILD_SHIPPING
     ShutdownStandaloneSubsystem();
 #endif
