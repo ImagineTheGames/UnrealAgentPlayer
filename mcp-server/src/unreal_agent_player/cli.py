@@ -740,7 +740,7 @@ _RUNTIME_PRESET = "UAP_RuntimePreset"
 _UAPRCPORT_RE = re.compile(r"-UAPRCPort=(\d+)", re.IGNORECASE)
 # The verbs the runtime subsystem serves, i.e. the ones a standalone client can be driven with.
 _INSTANCE_RC_CMDS = frozenset({"input", "xr", "pawn", "actor", "click", "tab", "nav", "read-ui", "stat", "rc", "sample", "log", "screenshot",
-                                "game", "helpers", "rc-batch", "console", "net", "status", "pie", "level"})
+                                "game", "helpers", "rc-batch", "console", "net", "status", "pie", "level", "audio"})
 # Verbs that only exist on the EDITOR subsystem. They accept the global --instance flag, but a
 # standalone `-game` client cannot serve them, so a selector that resolves to one is REFUSED
 # rather than silently answered by the editor (ticket 86akjdaq0). `--instance pid:<editor>` still
@@ -3533,6 +3533,49 @@ def _parse_log_cursor(text) -> int:
         "or '-' to read one from stdin")
 
 
+_AUDIO_WATCH_OBJ = "/Script/UnrealAgentPlayerRuntime.Default__UAPAudioWatchLibrary"
+
+
+def _audio(args) -> int:
+    """`uap audio cursor` / `uap audio played --since <cursor> --name <substr>`: confirm that a
+    one-shot sound STARTED. The engine logs nothing when a sound starts, an active-sound dump
+    polled from the CLI misses a sub-second cue, and the au.Debug overlay is not in screenshots,
+    so the plugin keeps a ring of every sound start (FUAPAudioWatch) and this reads it back
+    (ClickUp 17tm46749xn). Take a cursor BEFORE the action under test, then ask what started."""
+    t0 = time.monotonic()
+    needs = "reading the sound-start ring (uap audio); sync + rebuild the plugin"
+    try:
+        if args.audio_cmd == "cursor":
+            body = _rc_object_json(_AUDIO_WATCH_OBJ, "AudioCursor", {}, args.project, needs=needs)
+            if getattr(args, "raw", False):
+                print(int(body.get("cursor", 0)))
+                return 0
+        else:
+            body = _rc_object_json(
+                _AUDIO_WATCH_OBJ, "AudioStartedSince",
+                {"AfterCursor": int(args.since or 0), "NameFilter": args.name or "",
+                 "MaxEntries": int(args.lines)},
+                args.project, needs=needs)
+            if body.get("ok") and body.get("dropped"):
+                body["warning"] = ("the sound-start ring no longer holds the whole window "
+                                   f"(oldest retained cursor {body.get('oldest_cursor')}); "
+                                   "`count` is a floor. Take the cursor closer to the action.")
+            if body.get("ok") and args.expect is not None:
+                body["expected"] = args.expect
+                body["matched"] = body.get("count", 0) >= args.expect
+                if not body["matched"]:
+                    body["ok"] = False
+                    body["error"] = (f"expected at least {args.expect} sound start(s) matching "
+                                     f"{args.name!r}, saw {body.get('count', 0)}")
+    except (AgentError, json.JSONDecodeError) as exc:
+        body = _err(exc)
+    _capture(f"audio:{args.audio_cmd}", {"since": getattr(args, "since", None),
+                                         "name": getattr(args, "name", "")}, body,
+             int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body.get("ok") else 1
+
+
 def _log(args) -> int:
     """Read the editor's log through the plugin's in-process capture, so log evidence lands in
     the report instead of being tailed out-of-band with shell tools -- and so it targets the
@@ -4169,6 +4212,34 @@ def _refuse_blank_frame(body: dict, file: str, allow_blank: bool) -> dict:
     return body
 
 
+def _editor_project_dir(project: str | None) -> str | None:
+    """The project directory of the editor matching `project` (via exec), or None."""
+    code = "import unreal\n_uap_out = unreal.Paths.project_dir()\n"
+    try:
+        d = PythonRemoteExecClient(node_project_substr=(project or "")).eval_quiet(code)
+    except AgentError:
+        return None
+    return d.strip() if isinstance(d, str) and d.strip() else None
+
+
+def _screenshot_out_path(file: str, project: str | None, agent: str | None) -> str:
+    """Absolute path the screenshot is written to.
+
+    An absolute `file` is returned unchanged. A RELATIVE one lands in
+    `<project>/Saved/AgentWork/shots/<agent>/<file>` so loose PNGs stop piling up in the project
+    root (stray-files rule, ClickUp 17tm467dk6t). If the editor's project dir cannot be read, the
+    old behaviour (relative to this process's cwd) is kept."""
+    if os.path.isabs(file):
+        return os.path.abspath(file)
+    pdir = _editor_project_dir(project)
+    if not pdir:
+        return os.path.abspath(file)
+    who = re.sub(r"[^A-Za-z0-9._-]", "_", _agent_token(agent)) or "shared"
+    out = os.path.abspath(os.path.join(pdir, "Saved", "AgentWork", "shots", who, file))
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    return out
+
+
 def _screenshot(args) -> int:
     if getattr(args, "window", None):
         return _window_screenshot(args)
@@ -4177,7 +4248,7 @@ def _screenshot(args) -> int:
         # The ENGINE writes this file relative to ITS working directory, while this process polls
         # relative to ITS OWN: a relative path is checked in the wrong place and reads as "no
         # frame rendered" (ClickUp 17tm466ft2k, Prom report). Always hand the engine an absolute path.
-        args.file = os.path.abspath(args.file)
+        args.file = _screenshot_out_path(args.file, args.project, getattr(args, "agent", None))
         head_info = None
         if getattr(args, "head_at", None) or getattr(args, "head", False):
             head_info = _screenshot_head(args)
@@ -4984,6 +5055,12 @@ SAMPLING + LOGS (sub-second truth; a ~1s exec round-trip cannot see judder or a 
   uap log cursor                       grab a cursor BEFORE driving the condition
   uap log since <cursor> --grep RE     what the editor logged since then
   uap log tail 200 [--grep RE]         the last N captured lines (or --lines 200)
+  uap audio cursor                     grab a sound-start cursor BEFORE the action under test
+  uap audio played --since <cursor> --name <substr> [--expect N]   which sounds STARTED since then
+      (asset path, owner, location, volume). The engine logs no sound start and a polled dump misses
+      a sub-second cue; the plugin diffs every audio device's active sounds each frame into a ring.
+      A start inside one frame is still seen. `dropped`/`warning` mean the ring lost the window.
+      Needs a plugin build with UAPAudioWatchLibrary; an older copy is refused as skew.
     The capture is a fixed-size ring (LogBufferCapacity, 4096 records), so a long window does
     not fit and a low count can mean "not looked at" rather than "not there". Every read now
     carries `dropped` / `oldest_cursor`, and sets `truncated` + `warning` when part of the
@@ -5170,7 +5247,7 @@ _HELP_SECTIONS = {
     "instances": ("DRIVE + OBSERVE", "FLAGS:"),
     "input": ("SUSTAINED INPUT", "MOUSE"),
     "mouse": ("MOUSE",),
-    "sample": ("SAMPLING + LOGS",), "log": ("SAMPLING + LOGS",),
+    "sample": ("SAMPLING + LOGS",), "log": ("SAMPLING + LOGS",), "audio": ("SAMPLING + LOGS",),
     "recipes": ("RECIPES",),
     "batch": ("SPEED:",), "speed": ("SPEED:",),
     "flags": ("FLAGS:",),
@@ -5218,7 +5295,7 @@ def _help(args) -> int:
 # Editor-touching verbs auto-wait while another agent is rebuilding this editor (see main()).
 _REBUILD_GUARDED = {"status", "rc", "rc-batch", "exec", "exec-file", "pie", "level",
                     "read-ui", "click", "tab", "nav", "stat", "screenshot", "viewport",
-                    "input", "xr", "pawn", "actor", "sample", "log", "helpers"}
+                    "input", "xr", "pawn", "actor", "sample", "log", "audio", "helpers"}
 
 # ...and additionally wait out ANY other agent's exclusive lease (pie / level / rebuild).
 # `status` is deliberately exempt: it is the health probe you reach for WHILE diagnosing a
@@ -6135,6 +6212,24 @@ def build_parser() -> argparse.ArgumentParser:
     lc.add_argument("--raw", action="store_true",
                     help="print only the bare integer (for `$(uap log cursor --raw)`)")
     lc.set_defaults(func=_log)
+
+    # Sound starts, from the plugin's in-engine ring (ClickUp 17tm46749xn).
+    au = sub.add_parser("audio", help="did a one-shot sound start? (cursor-based, name-filtered)")
+    aus = au.add_subparsers(dest="audio_cmd", required=True)
+    ac = aus.add_parser("cursor", parents=[proj],
+                        help="current sound-start cursor -- grab one BEFORE the action under test")
+    ac.add_argument("--raw", action="store_true", help="print only the bare integer")
+    ac.set_defaults(func=_audio)
+    ap = aus.add_parser("played", parents=[proj],
+                        help="every sound that started after a cursor (asset, owner, location, volume)")
+    ap.add_argument("--since", type=int, default=0,
+                    help="cursor from `uap audio cursor` (0 = everything the ring still holds)")
+    ap.add_argument("--name", default="",
+                    help="case-insensitive substring of the sound asset path or its owner")
+    ap.add_argument("--lines", type=int, default=200, help="max sounds to list")
+    ap.add_argument("--expect", type=int, default=None,
+                    help="fail (exit 1) unless at least N matching starts were seen")
+    ap.set_defaults(func=_audio)
 
     hp = sub.add_parser("helpers", parents=[proj],
                         help="list the project's test helpers (names + arg schemas)")

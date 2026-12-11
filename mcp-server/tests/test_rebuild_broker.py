@@ -118,6 +118,18 @@ def test_default_command_is_the_projects_restart_script(proj_root):
     assert cmd[cmd.index("-LeaseWaitSeconds") + 1] == "3600"
 
 
+def test_default_command_passes_agent_and_reason(proj_root):
+    cmd = rb.rebuild_command(agent="a1, a2", reason="17tm1 one; 17tm2 two")
+    assert cmd[cmd.index("-Agent") + 1] == "a1, a2"
+    assert cmd[cmd.index("-Reason") + 1] == "17tm1 one; 17tm2 two"
+    assert "-Agent" not in rb.rebuild_command() and "-Reason" not in rb.rebuild_command()
+
+
+def test_env_command_ignores_agent_and_reason(proj_root, monkeypatch):
+    monkeypatch.setenv("UAP_REBUILD_COMMAND", "my-restart --now")
+    assert rb.rebuild_command(agent="a1", reason="x") == "my-restart --now"
+
+
 def test_env_command_overrides(proj_root, monkeypatch):
     monkeypatch.setenv("UAP_REBUILD_COMMAND", "my-restart --now")
     assert rb.rebuild_command() == "my-restart --now"
