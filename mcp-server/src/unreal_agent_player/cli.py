@@ -4845,7 +4845,7 @@ VERBS (uap help <verb>)
   report start|assert|note|screenshot|diag|finish     the verification record
   pie start|stop|wait            play-in-editor; start blocks until the world is live
   lease acquire|wait|release|status|heartbeat|machine-status|machine-release
-  rebuild request|wait|cancel|status  one shared editor restart
+  rebuild request|wait|cancel|status  one shared restart
   exec "<py>" | exec-file <p>    Python in the editor (read state; never drive RPCs from it)
                                   --client N runs it against client N's PIE world (UAP_WORLD, UAP_CLIENT;
                                   get_game_world() too); a missing client is REFUSED, never the host
