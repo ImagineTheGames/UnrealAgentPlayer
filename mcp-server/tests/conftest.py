@@ -42,6 +42,7 @@ def _isolated_coordination_state(tmp_path_factory, monkeypatch):
     """
     monkeypatch.setenv("UAP_REPORTS_DIR", str(tmp_path_factory.mktemp("uap-reports")))
     monkeypatch.setenv("UAP_LEASE_WAIT", "0")
+    monkeypatch.setenv("UAP_STEAM_SESSION_DIR", str(tmp_path_factory.mktemp("steam-session")))
     # A developer shell with brief output or a max-block set must not change what the suite
     # asserts about the default shapes and waits.
     monkeypatch.delenv("UAP_OUTPUT", raising=False)
@@ -100,3 +101,12 @@ def _no_exec_callback_release(monkeypatch):
     Python-remote-exec client (UDP discovery). A test run must never go looking for an editor.
     Tests of the release itself import the real function at module import time."""
     monkeypatch.setattr(cli, "_release_exec_callbacks", lambda project, agent: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_default_head(monkeypatch):
+    """`pie start` places a standing head over RC; tests with strict RC stubs must not see it.
+
+    tests/test_cli_pie_default_head.py opts back in by restoring the real function."""
+    from unreal_agent_player import cli
+    monkeypatch.setattr(cli, "_pie_default_head", lambda args: {"applied": False, "skipped": "test"})

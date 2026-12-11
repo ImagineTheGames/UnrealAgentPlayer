@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import os
 import subprocess
 from typing import Any
@@ -9,12 +11,79 @@ import httpx
 
 from unreal_agent_player import coordination as _coord
 from unreal_agent_player import launch_registry as _reg
+from unreal_agent_player import steam_session as _steam_session
 from unreal_agent_player.errors import ErrorCode, error_response, ok_response
 from unreal_agent_player.instances import InstanceRegistry
 from unreal_agent_player.tools import machine as _machine
 
+_log = logging.getLogger(__name__)
+
 _PROCS: dict[str, subprocess.Popen] = {}
 _REG_FILES: dict[str, Any] = {}
+# Per-project default launch args. A project drops this file next to its .uproject; every uap
+# game launch for that project then carries those args, so a project-wide trap (e.g. a login flow
+# that opens a browser on the human's screen) is fixed once, in the project, not per caller.
+# Shape: {"default_args": ["-flag", ...]}. Opt out per call (default_args=False) or with
+# UAP_NO_PROJECT_LAUNCH_ARGS=1, for tests of the real flow the defaults suppress.
+LAUNCH_ARGS_FILE = "uap-launch.json"
+
+
+def project_launch_args() -> list[str]:
+    """Default args from <uproject dir>/uap-launch.json. Missing/unreadable file -> []."""
+    if os.environ.get("UAP_NO_PROJECT_LAUNCH_ARGS", "").strip() not in ("", "0"):
+        return []
+    uproject = os.environ.get("UAP_UPROJECT", r"E:\ImagineGames\SchoolsOutVR\SchoolsOut.uproject")
+    path = os.path.join(os.path.dirname(uproject), LAUNCH_ARGS_FILE)
+    try:
+        with open(path, encoding="utf-8-sig") as fh:
+            data = json.load(fh)
+        args = data.get("default_args", []) if isinstance(data, dict) else []
+        return [str(a) for a in args if str(a).strip()]
+    except (OSError, ValueError):
+        return []
+
+
+def _project_dir() -> str:
+    uproject = os.environ.get("UAP_UPROJECT", r"E:\ImagineGames\SchoolsOutVR\SchoolsOut.uproject")
+    return os.path.dirname(uproject)
+
+
+def project_preflight() -> list[str]:
+    """Scripts from uap-launch.json {"preflight": ["rel/path.ps1"]}, run from the project root."""
+    try:
+        with open(os.path.join(_project_dir(), LAUNCH_ARGS_FILE), encoding="utf-8-sig") as fh:
+            data = json.load(fh)
+        items = data.get("preflight", []) if isinstance(data, dict) else []
+        return [str(a) for a in items if str(a).strip()]
+    except (OSError, ValueError):
+        return []
+
+
+async def run_preflight() -> str | None:
+    """Run each preflight script (powershell, cwd = project root). Return a failure message or None."""
+    root = _project_dir()
+    for script in project_preflight():
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
+                cwd=root, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+            code = proc.returncode
+        except Exception as exc:  # missing powershell/script, timeout: refuse, never launch blind
+            return f"preflight {script!r} could not run: {exc}"
+        if code != 0:
+            tail = (out or b"").decode("utf-8", "replace").strip()[-500:]
+            return f"preflight {script!r} exited {code}: {tail}"
+    return None
+
+
+def merge_launch_args(defaults: list[str], extra: list[str] | None) -> list[str]:
+    """Defaults first; an explicit extra arg with the same key (text before '=') wins."""
+    given = {a.split("=", 1)[0].lower() for a in (extra or [])}
+    kept = [a for a in defaults if a.split("=", 1)[0].lower() not in given]
+    return kept + list(extra or [])
+
+
 _RUNTIME_OBJ = "/Script/UnrealAgentPlayerRuntime.Default__UAPAgentRuntimeSubsystem"
 
 
@@ -46,6 +115,12 @@ def _spawn(port: int, mapname: str | None, extra: list[str] | None,
     if mapname:
         args.append(mapname)
     args += ["-game", "-windowed", "-ResX=1280", "-ResY=720", "-RCWebControlEnable", f"-UAPRCPort={port}"]
+    # Bind the client's RC HTTP server on ITS port from the first moment. Without this
+    # WebRemoteControl starts on the project's configured port (the editor already holds it) and logs
+    # `LogHttpListener: Error: HttpListener unable to bind to 127.0.0.1:<editor port>`; the runtime
+    # then rebinds to -UAPRCPort, and the engine's restart retries the stale failed listener: a
+    # second identical Error. The ini override makes the startup bind and the rebind agree.
+    args.append(f"-ini:RemoteControl:[/Script/RemoteControlCommon.RemoteControlSettings]:RemoteControlHttpServerPort={port}")
     if no_vr:
         # Run flat (no HMD) so the boot flow takes the desktop/FPS path and doesn't wait
         # for a headset to be worn -- required for headless agent auto-testing. The game's
@@ -54,7 +129,11 @@ def _spawn(port: int, mapname: str | None, extra: list[str] | None,
         args.append("-nohmd")
     if extra:
         args += extra
-    return subprocess.Popen(args, **_no_activate_kwargs())
+    # Engine FScreenSaverInhibitor thread calls SendInput (zero-delta mouse move) every 50 s in every -game client:
+    # real OS input. The engine skips it when this env var is true. Owner rule 2026-11-11: no real OS input.
+    env = dict(os.environ)
+    env["UE-DisallowScreenSaverInhibitor"] = "1"
+    return subprocess.Popen(args, env=env, **_no_activate_kwargs())
 
 
 async def _wait_rc_ready(port: int, timeout: float = 90.0) -> bool:
@@ -78,13 +157,35 @@ async def game_launch(
     *, registry: InstanceRegistry, rc: Any = None, py_exec: Any = None,
     target: str = "standalone", map: str | None = None,
     extra_args: list[str] | None = None, no_vr: bool = True,
+    default_args: bool = True, use_steam: bool = False,
 ) -> dict[str, Any]:
     # A game client is a game window: it needs the machine-wide lock exactly as PIE does, and holds
     # it for as long as the process lives (the hold tracks its pid and frees itself on exit).
+    # PC and Frame share one Steam account: wait (bounded) while the Frame test leg holds the steam-session flag.
+    # Before the machine lock, so a long wait never blocks other agents' PIE.
+    # Test clients never touch the owner's Steam session: -NOSTEAM unless use_steam AND the steam-ok flag exists.
+    if use_steam and not _steam_session.steam_ok():
+        return error_response(
+            ErrorCode.GAME_LAUNCH_FAILED,
+            f"use_steam refused: {_steam_session.steam_ok_path()} does not exist. Test clients run -NOSTEAM so they "
+            "cannot log the owner's Steam account out; only the director creates that file, when the owner allows Steam.")
+    if use_steam:
+        await _steam_session.wait_free("uap game launch")
+    else:
+        extra_args = [a for a in (extra_args or []) if a.lower() != "-nosteam"] + ["-NOSTEAM"]
+    failure = await run_preflight()
+    if failure:
+        return error_response(ErrorCode.GAME_LAUNCH_FAILED, f"launch aborted by project {failure}")
     grant, refusal = _machine.take_sticky("game:launch")
     if refusal is not None:
         return refusal
     port = registry.next_free_port()
+    if default_args:
+        extra_args = merge_launch_args(project_launch_args(), extra_args)
+    if use_steam and any(a.lower() == "-nosteam" for a in (extra_args or [])):
+        # steam-ok allowed real Steam: a project default (uap-launch.json) must not silently veto it.
+        extra_args = [a for a in extra_args if a.lower() != "-nosteam"]
+        _log.info("use_steam=true: stripped -NOSTEAM from merged launch args")
     try:
         proc = _spawn(port, map, extra_args, no_vr)
     except Exception:

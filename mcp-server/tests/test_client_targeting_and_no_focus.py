@@ -605,3 +605,62 @@ def test_plugin_runs_a_client_console_command_on_that_clients_local_player_and_h
     assert "LP->Exec(World" in cpp and "GetLocalPlayer()" in cpp
     assert 'TEXT("DEFER ")' in cpp and "FTSTicker" in cpp
     assert "DeferredCommands" not in cpp.replace("GEngine->DeferredCommands.Add", "")
+
+
+# --- `input mouse` (absolute screen coords) is refused against a -game standalone (2026-11-24) ---
+
+def test_input_mouse_refused_for_standalone_and_sends_nothing(monkeypatch, capsys):
+    sent = []
+    monkeypatch.setattr(cli, "_rc_json", lambda *a, **k: sent.append(a) or {"ok": True, "hit": "x"})
+    monkeypatch.setattr(cli, "_INSTANCE_TARGET", [{"role": "game"}])
+    args = cli.argparse.Namespace(mouse_cmd="click", x=100.0, y=200.0, button="left",
+                                  instance="pid:1234", project=None)
+    assert cli._input_mouse(args) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False and out["clicked"] is False
+    assert "standalone" in out["error"] and "vrmenu.dev.press" in out["error"]
+    assert sent == []
+
+
+def test_input_mouse_not_refused_for_the_editor():
+    args = cli.argparse.Namespace(instance=None, project=None)
+    assert cli._mouse_standalone_refusal(args, None) is None
+
+
+def test_mouse_injection_never_uses_engine_button_route():
+    src = (REPO / "Plugin/Source/UnrealAgentPlayerRuntime/Private/AgentInput.cpp").read_text(encoding="utf-8")
+    code = "\n".join(l for l in src.splitlines() if not l.strip().startswith(("//", "*", "/*")))
+    assert "ProcessMouseButtonDownEvent" not in code and "ProcessMouseButtonUpEvent" not in code
+
+
+# --- [86akjdaq0] every verb resolves --instance the same way: honoured or refused, never ignored ---
+
+@pytest.mark.parametrize("cmd", ["input", "log", "click", "read-ui", "rc", "screenshot", "actor"])
+def test_instance_routes_these_verbs_to_the_client_own_rc_port(monkeypatch, cmd):
+    _nodes(monkeypatch, _EDITOR, _CLIENT2)
+    calls = []
+    rc = _run_with_guards_that_must_not_run(monkeypatch, _args(cmd, "Context_2", calls))
+    assert rc == 0 and calls[0] == {"port": 30102, "preset": "UAP_RuntimePreset", "pid": 22,
+                                    "role": "game"}
+
+
+@pytest.mark.parametrize("cmd", ["status", "pie", "level"])
+def test_editor_only_verbs_refuse_a_standalone_client_instead_of_hitting_the_editor(
+        monkeypatch, cmd, capsys):
+    _nodes(monkeypatch, _EDITOR, _CLIENT2)
+    calls = []
+    rc = cli._run_parsed(_args(cmd, "Context_2", calls))
+    assert rc == 1 and calls == []              # the verb never ran, so the editor never answered
+    assert "INSTANCE_NOT_FOUND" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("cmd", ["status", "pie", "level"])
+def test_editor_only_verbs_still_accept_the_editor_pid(monkeypatch, cmd):
+    _nodes(monkeypatch, _EDITOR, _CLIENT2)
+    monkeypatch.setattr(cli, "_exec_rc_port_of", lambda pid, project: 30011)
+    assert cli._editor_only_refusal(cmd, "pid:10", cli._resolve_instance_target("pid:10", "SchoolsOut")) is None
+
+
+def test_no_instance_never_triggers_the_editor_only_refusal():
+    assert cli._editor_only_refusal("pie", None, None) is None
+    assert cli._editor_only_refusal("input", "Context_2", {"role": "game"}) is None

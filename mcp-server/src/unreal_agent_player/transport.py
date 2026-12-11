@@ -95,6 +95,8 @@ def _pid_alive(pid: int) -> bool:
 SUBSYSTEM_OBJECT_PATH = "/Engine/Transient.UAPAgentSubsystem_0"
 DEFAULT_PRESET_NAME = "UAP_Preset"
 PRESET_FUNCTION_URL = "/remote/preset/{preset}/function/{func}"
+# Any non-empty value satisfies the engine's /remote/batch Passphrase lookup (see call_batch).
+BATCH_PASSPHRASE = "uap"
 
 
 def rc_for_port(port: int, timeout: float = 10.0) -> RemoteControlClient:
@@ -205,6 +207,43 @@ class RemoteControlClient:
         if vals and isinstance(vals[0], dict) and "ReturnValue" in vals[0]:
             return vals[0]["ReturnValue"]
         return body
+
+    async def call_batch(self, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """PUT /remote/batch: several preset calls applied in ONE engine frame.
+
+        `requests` are {"URL": "/remote/preset/<p>/function/<f>", "Body": {...}} dicts. The
+        Passphrase header is ALWAYS sent and never empty: the engine's WebRemoteControl.cpp
+        (~line 930) indexes a TMap by it with operator[] on /remote/batch, so a missing or empty
+        header crashes a -game client (ClickUp 17tm467bk4x). Returns the per-request responses.
+        """
+        payload = {"Requests": [
+            {"RequestId": i, "URL": r["URL"], "Verb": r.get("Verb", "PUT"), "Body": r.get("Body", {})}
+            for i, r in enumerate(requests)]}
+        try:
+            resp = await self._client.put(f"{self._base}/remote/batch", json=payload,
+                                          headers={"Passphrase": BATCH_PASSPHRASE})
+        except httpx.ConnectError as exc:
+            raise AgentError(
+                ErrorCode.UE_UNREACHABLE,
+                f"Could not reach Remote Control at {self._base}: {exc}",
+                retry_hint="start UE editor and enable Remote Control HTTP server",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise AgentError(
+                ErrorCode.UE_UNREACHABLE, f"HTTP error talking to Remote Control: {exc}"
+            ) from exc
+        if resp.status_code >= 400:
+            raise AgentError(
+                ErrorCode.UE_UNREACHABLE,
+                f"Remote Control batch returned {resp.status_code}: {resp.text[:200]}",
+                recoverable=False,
+            )
+        try:
+            body = resp.json()
+        except json.JSONDecodeError:
+            return []
+        out = body.get("Responses") if isinstance(body, dict) else body
+        return out if isinstance(out, list) else []
 
     async def exec_console(self, command: str) -> str:
         """Execute a console command through the stable preset endpoint."""
@@ -359,6 +398,9 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
         # A crossing that is caught has to be VISIBLE, or the next person to hit it has no
         # more evidence than the last one did (ClickUp 17tm466ft7z).
         self.last_rejected: list[dict[str, Any]] = []
+        # True once the REAL command (not an identity probe) was written to the editor in this
+        # call. From then on the script may have run, so it must never be sent a second time.
+        self._command_delivered = False
 
     # --- message helpers ---
 
@@ -416,6 +458,7 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
         # Per CALL, not per exchange: a crossing caught during the identity probe is still a
         # crossing the caller needs to know happened.
         self.last_rejected = []
+        self._command_delivered = False
         last_exc: AgentError | None = None
         for attempt in range(self.CONNECTION_RETRIES):
             try:
@@ -424,6 +467,13 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
                 if exc.code not in (ErrorCode.UE_CONNECTION_RESET,
                                     ErrorCode.UE_CROSSED_RESPONSE):
                     raise
+                if (self._command_delivered and exec_mode != "EvaluateStatement"
+                        and exc.code is ErrorCode.UE_CONNECTION_RESET):
+                    # The script was already handed to the editor. A retry would run it a
+                    # second time (a mesh reimport ran twice this way) and, while the editor is
+                    # still busy with the first run, discovery finds no node and reports the
+                    # misleading UE_REMOTE_EXEC_OFF [17tm467097f].
+                    raise self._may_have_run_error(f"the connection dropped: {exc.message}") from exc
                 last_exc = exc
                 if attempt < self.CONNECTION_RETRIES - 1:
                     time.sleep(self.RETRY_BACKOFF[attempt])
@@ -452,7 +502,7 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
                 self.last_target = cached
                 self._last_candidates = [cached]
                 result = self._run_on_node(mcast, dest, str(cached["node"]), code,
-                                           unattended, exec_mode)
+                                           unattended, exec_mode, real=True)
                 if result is not None:
                     return result
                 # It answered discovery but would not run anything: stop trusting the entry and
@@ -481,7 +531,8 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
                 self._forget_node()
                 raise self._no_match_error(nodes)
             self._remember_node(self.last_target)
-            result = self._run_on_node(mcast, dest, target, code, unattended, exec_mode)
+            result = self._run_on_node(mcast, dest, target, code, unattended, exec_mode,
+                                       real=True)
             if result is None:
                 raise AgentError(ErrorCode.UE_REMOTE_EXEC_OFF,
                                  "No command_result returned from the editor.")
@@ -775,7 +826,11 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
         )
 
     def _run_on_node(self, mcast: socket.socket, dest: tuple[str, int], node: str,
-                     code: str, unattended: bool, exec_mode: str) -> dict[str, Any] | None:
+                     code: str, unattended: bool, exec_mode: str,
+                     real: bool = False) -> dict[str, Any] | None:
+        """Run `code` on `node`. `real` marks the caller's own command, as opposed to an
+        identity probe: once a real command is written to the editor and nothing comes back,
+        it is never re-sent (see _may_have_run_error)."""
         cmd_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         cmd_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         cmd_server.bind(("0.0.0.0", 0))
@@ -814,10 +869,18 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
                                 f"Editor closed the command connection while sending: {exc}",
                                 retry_hint="transient; retry the call",
                             ) from exc
+                        if real:
+                            self._command_delivered = True
                         data, reject = self._read_command_result(conn, node)
                     if data is not None:
                         self.last_rejected.extend(rejected)
                         return data
+                    if reject is None and real and self._command_delivered:
+                        # Command written, no answer inside exec_timeout (or the editor closed
+                        # without one). Do NOT re-advertise: the editor would connect back when
+                        # its game thread frees up and we would send the script again.
+                        raise self._may_have_run_error(
+                            f"no result came back within {self._exec_timeout:g}s")
                     if reject is not None:
                         # Somebody else's process answered our port. Do NOT return it, and do
                         # NOT give up: the node we addressed may still be connecting back, so
@@ -842,6 +905,18 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
             except OSError:
                 pass  # best-effort teardown; never mask the real error
             cmd_server.close()
+
+    def _may_have_run_error(self, why: str) -> AgentError:
+        """The command was delivered but its result was not: it may have run, may still run."""
+        return AgentError(
+            ErrorCode.UE_EXEC_MAY_HAVE_RUN,
+            f"The command was sent to the editor but {why}. The editor is probably still busy "
+            f"on its game thread (a long script, e.g. an asset import) -- remote execution is "
+            f"NOT off, and the script may have run or may still be running. It was NOT re-sent.",
+            retry_hint="Do not retry blindly (side effects repeat). Check the editor log for the "
+                       "script's own output, then re-run only if it did not run.",
+            recoverable=False,
+        )
 
     def _crossed_response_error(self, node: str, rejected: list[dict[str, Any]]) -> AgentError:
         """The refusal for -- something answered, but it was not the process I asked."""

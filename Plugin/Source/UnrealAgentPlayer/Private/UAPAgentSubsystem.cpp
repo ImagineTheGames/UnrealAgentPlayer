@@ -37,6 +37,8 @@
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "RHIGlobals.h"
+#include "RHIStats.h"
+#include "MultiGPU.h"
 #include "RenderTimer.h"
 #include "AgentMotionController.h"
 #include "AgentUIReader.h"
@@ -173,13 +175,13 @@ void UUAPAgentSubsystem::SuppressBackgroundThrottle(bool bSuppress)
     }
 }
 
-void UUAPAgentSubsystem::OnPreBeginPIE(bool)    { SuppressBackgroundThrottle(true); }
-void UUAPAgentSubsystem::OnPostPIEStarted(bool) { SuppressBackgroundThrottle(true); CurrentPhase = EAgentPIEPhase::Playing; PIEStartTimeSeconds = FPlatformTime::Seconds(); }
+void UUAPAgentSubsystem::OnPreBeginPIE(bool)    { SuppressBackgroundThrottle(true); bPIEStarting = true; }
+void UUAPAgentSubsystem::OnPostPIEStarted(bool) { SuppressBackgroundThrottle(true); bPIEStarting = false; CurrentPhase = EAgentPIEPhase::Playing; PIEStartTimeSeconds = FPlatformTime::Seconds(); }
 void UUAPAgentSubsystem::OnPrePIEEnded(bool)    { CurrentPhase = EAgentPIEPhase::Ending; }
-void UUAPAgentSubsystem::OnEndPIE(bool)         { SuppressBackgroundThrottle(false); CurrentPhase = EAgentPIEPhase::NotPlaying; PIEStartTimeSeconds = 0.0; }
+void UUAPAgentSubsystem::OnEndPIE(bool)         { SuppressBackgroundThrottle(false); bPIEStarting = false; CurrentPhase = EAgentPIEPhase::NotPlaying; PIEStartTimeSeconds = 0.0; }
 void UUAPAgentSubsystem::OnPausePIE(bool)       { CurrentPhase = EAgentPIEPhase::Paused; }
 void UUAPAgentSubsystem::OnResumePIE(bool)      { CurrentPhase = EAgentPIEPhase::Playing; }
-void UUAPAgentSubsystem::OnCancelPIE()          { SuppressBackgroundThrottle(false); CurrentPhase = EAgentPIEPhase::NotPlaying; PIEStartTimeSeconds = 0.0; }
+void UUAPAgentSubsystem::OnCancelPIE()          { SuppressBackgroundThrottle(false); bPIEStarting = false; CurrentPhase = EAgentPIEPhase::NotPlaying; PIEStartTimeSeconds = 0.0; }
 
 EAgentPIEPhase UUAPAgentSubsystem::GetPIEPhase() const { return CurrentPhase; }
 
@@ -486,6 +488,17 @@ bool UUAPAgentSubsystem::IsPIEInProgress() const
     return GEditor ? GEditor->IsPlaySessionInProgress() : false;
 }
 
+FString UUAPAgentSubsystem::GetPIETransitionState() const
+{
+    if (!GEditor) { return TEXT("idle"); }
+    // Stopping first: an end-play queued against a live world, or PrePIEEnded fired and EndPIE
+    // not yet. The play world still exists, so IsPlayingSessionInEditor() alone would say "live".
+    if (CurrentPhase == EAgentPIEPhase::Ending || GEditor->ShouldEndPlayMap()) { return TEXT("stopping"); }
+    if (bPIEStarting || GEditor->IsPlaySessionRequestQueued()) { return TEXT("starting"); }
+    if (GEditor->IsPlayingSessionInEditor()) { return TEXT("live"); }
+    return TEXT("idle");
+}
+
 int64 UUAPAgentSubsystem::GetLogCursor() const
 {
     return LogCapture.IsValid() ? LogCapture->GetCursor() : 0;
@@ -627,6 +640,18 @@ FString UUAPAgentSubsystem::HoldAxis(FString AxisKeyName, float Value, float Sec
 {
     UAP_ACTIVITY(TEXT("input axis-hold"), AxisKeyName);
     return FAgentInput::ForEachClientJson(Client, [&]() { return FAgentInput::HoldAxisJson(AxisKeyName, Value, Seconds, SlateUser); });
+}
+
+FString UUAPAgentSubsystem::PressKeySlate(FString KeyName, FString SlateUser, FString Client)
+{
+    UAP_ACTIVITY(TEXT("input key slate"), KeyName);
+    return FAgentInput::SlateKeyForClientJson(Client, [&]() { return FAgentInput::PressKeySlateJson(KeyName, SlateUser); });
+}
+
+FString UUAPAgentSubsystem::HoldKeySlate(FString KeyName, float Seconds, FString SlateUser, FString Client)
+{
+    UAP_ACTIVITY(TEXT("input hold slate"), KeyName);
+    return FAgentInput::SlateKeyForClientJson(Client, [&]() { return FAgentInput::HoldKeySlateJson(KeyName, Seconds, SlateUser); });
 }
 
 FString UUAPAgentSubsystem::ReleaseHeldInput(FString KeyName, FString Client)
@@ -1455,6 +1480,32 @@ FString UUAPAgentSubsystem::GetStatGroupText(FString GroupName)
     if (GroupName == TEXT("draw") || GroupName == TEXT("render"))
     {
         return FString::Printf(TEXT("Draw: %.2f ms"), RenderMs);
+    }
+    if (GroupName == TEXT("rhi"))
+    {
+        // Draw calls / primitives the RHI submitted LAST frame (the engine's own counters behind
+        // `stat RHI`; GPUProfiler.cpp publishes them once per frame). Machine-readable lines.
+        // When the counters are not compiled in (Shipping, or no STATS / CSV stats) say
+        // "unavailable": a 0 there would read as "nothing was drawn".
+        const FString Rhi = GDynamicRHI ? FString(GDynamicRHI->GetName()) : FString(TEXT("none"));
+#if HAS_GPU_STATS
+        int64 Draws = 0;
+        int64 Prims = 0;
+        const uint32 NumGpus = FMath::Min<uint32>(GNumExplicitGPUsForRendering, MAX_NUM_GPUS);
+        for (uint32 Gpu = 0; Gpu < NumGpus; ++Gpu)
+        {
+            Draws += GNumDrawCallsRHI[Gpu];
+            Prims += GNumPrimitivesDrawnRHI[Gpu];
+        }
+        return FString::Printf(
+            TEXT("Draw calls: %lld\nPrimitives: %lld\nGPUs: %u\nRHI: %s\nPlatform: %s\nFrame: %llu"),
+            Draws, Prims, NumGpus, *Rhi, ANSI_TO_TCHAR(FPlatformProperties::IniPlatformName()),
+            (uint64)GFrameCounter);
+#else
+        return FString::Printf(
+            TEXT("Draw calls: unavailable\nPrimitives: unavailable\nRHI: %s\nPlatform: %s\nFrame: %llu\nReason: RHI draw counters not compiled in (HAS_GPU_STATS=0)"),
+            *Rhi, ANSI_TO_TCHAR(FPlatformProperties::IniPlatformName()), (uint64)GFrameCounter);
+#endif
     }
     return TEXT("");
 }

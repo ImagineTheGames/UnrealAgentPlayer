@@ -126,6 +126,14 @@ class ReportSession:
         real = [s for s in self.screenshots if (not s.get("missing")) and s.get("file")]
         if not real:
             return False, "no screenshot attached"
+        # A device shot (Quest / Frame) is proof when uap captured it itself: `uap device
+        # screenshot` / `report screenshot --source device:...` stamp kind=device + verified.
+        # A file attached by hand carries no source, so it still fails.
+        for sh in real:
+            src = sh.get("source") or {}
+            if (src.get("kind") == "device" and src.get("verified") is True
+                    and str(sh.get("provenance") or "").startswith("device:")):
+                return True, ""
         rp = (self.project or "").lower()
         if not rp:
             return True, ""  # report has no project to verify against; accept a real shot
@@ -137,7 +145,8 @@ class ReportSession:
         return False, (f"screenshot(s) are not verified from the editor under test "
                        f"(report project={self.project!r}, shot provenance={provs}). Capture "
                        f"with `uap screenshot <abs.png>` via THIS project's uap.ps1 (a standalone "
-                       f"game client: add `--window <Context_N|pid:N>`) -- a shot of "
+                       f"game client: add `--window <Context_N|pid:N>`; a Quest/Frame build: "
+                       f"`uap device screenshot <abs.png> --quest <serial>`) -- a shot of "
                        f"another editor (or a manual attach) is not proof.")
 
     def finish(self, status: str, summary: str) -> None:

@@ -3,11 +3,15 @@ from __future__ import annotations
 from typing import Any
 
 from unreal_agent_player.errors import ErrorCode, error_response
+from unreal_agent_player.nav_guard import nav_cdo_fn, nav_refusal_message
 
 
 async def exec_python(
     *, rc: Any, py_exec: Any, code: str, context: str = "editor",
 ) -> dict[str, Any]:
+    nav_fn = nav_cdo_fn(code)
+    if nav_fn:
+        return error_response(ErrorCode.PYTHON_RUNTIME, nav_refusal_message(nav_fn), recoverable=False)
     resp = py_exec.exec_python(code)
     out_lines: list[str] = []
     err_lines: list[str] = []

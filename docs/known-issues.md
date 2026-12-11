@@ -205,7 +205,9 @@ Guidance (docs + `uap help`): to read a DataTable, iterate rows (`row_names` + p
 never `ExportDataTableToJSONString`; treat any whole-asset `...ToJSONString` exporter as unsafe; and
 prefer asset-author tooling (`blueprint-mcp`) over runtime `exec` for inspecting assets.
 
-## 12. Tight-looping `uap exec` during PIE startup hard-crashes the editor -- GUIDANCE
+## 12. Tight-looping `uap exec` during PIE startup hard-crashes the editor -- GUARDED
+
+**Guard (17tm466kmjv):** `uap exec` / `exec-file` now ask the plugin's `GetPIETransitionState` first and wait (up to `$UAP_PIE_TRANSITION_WAIT`, default 30s, with backoff) while PIE is `starting` or `stopping`, then refuse with `PIE_TRANSITION_BUSY`. `--allow-pie-transition` overrides. An older plugin copy is inferred from `IsPIEInProgress` minus `IsInPIE` (starts only; stops need the plugin rebuild). Residual: check and exec are two calls, so a Play pressed between them still gets through. The text below is the original analysis.
 
 Observed in the wild (burned 3+ editor restarts before it was pinned): polling `uap exec` (Python
 remote-exec) in a tight loop -- e.g. the "poll `get_game_world()` until ready" recipe -- WHILE PIE
@@ -1694,3 +1696,11 @@ PNG with `ok:true, exists:true`.
 * **Symptom:** `uap rc ExecuteConsoleCommand ... --client N` (and `DEFER`) always ran in the editor/host world, whatever N was.
 * **Fix:** `ExecuteConsoleCommand(Command, Client)` runs `LocalPlayer->Exec` in client N world (`FAgentWorld::ExecConsoleOnClient`); `DEFER` is handled by its own next-tick ticker in that world. An unknown client is refused. No `--client` behaves as before.
 * **BREAKING(plugin):** `ExecuteConsoleCommand` gained a second `FString Client` parameter (editor and runtime subsystems). Old-arity callers break; re-sync the plugin and rebuild (Restart-Editor.ps1) in every project. The CLI refuses `--client` on an old plugin.
+
+## 54. RPCs called from `uap exec` Python run LOCALLY, so multiplayer results from it are false -- WARNED + `--defer` (86akjj0k8)
+
+* **Symptom:** a Server RPC called from `uap exec` Python in a listen-server or client PIE returns success but executes on the calling process and never reaches the network (`FEditorScriptExecutionGuard` sets `GAllowActorScriptExecutionInEditor`, so `GetFunctionCallspace` answers Local for every RPC). It once produced a fake multiplayer blocker that cost two days.
+* **Fix (CLI only, no plugin change):** the `--client` / auto preamble that already runs inside every `exec` now also reads the target world's NetMode (`World.get_net_mode()`, falling back to `SystemLibrary.is_dedicated_server/is_server/is_standalone`) and prints it as a marker, so there is no extra game-thread round trip. When it is not Standalone, `exec` and `exec-file` still run but put `warning` + `warning_code` (`EXEC_NET_LOCAL`) and `net_mode` in the JSON and a `!!!` line on stderr: Python runs on this process only, Server RPCs called from it execute locally, use `uap input` / `uap click` or `--defer`. `EXEC_NET_UNKNOWN` when the mode could not be read in a single world; an unreadable mode with several PIE clients counts as networked. No PIE world (editor-only script) gives no warning.
+* **`uap exec --defer "<console cmd>"`:** sends `DEFER <cmd>` through `ExecuteConsoleCommand` with the `--client` index (default 0 = host); the plugin ticker runs it on the next tick in that world, outside any Python frame, so RPCs it triggers go over the wire (e.g. `--defer "ke <actor> <func>"`). It takes a CONSOLE command, not Python: the guard is taken around every UFunction call Python makes, on any tick, so a deferred Python snippet would still run locally. Python-looking input is refused and nothing is queued.
+* **Not covered:** a `-game` standalone client selected with `--instance` has no editor Python, so exec is passed through with no NetMode and no warning. The NetMode probe is exercised against a fake `unreal` only (no editor was touched); confirm `get_net_mode` / `SystemLibrary` names on a live editor.
+* Tests: `mcp-server/tests/test_cli_exec_net_warning.py`.

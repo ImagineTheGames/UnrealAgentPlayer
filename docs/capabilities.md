@@ -76,7 +76,7 @@ The editor's multiplayer layout (`ULevelEditorPlaySettings`: `PlayNetMode`, `Pla
 
 It also **requires a plugin copy new enough to export `StartPIEMode`**. Against an older copy the CLI refuses with "sync and rebuild <project>" rather than falling back to `StartPIE`, which can only start flat PIE. Flat `uap pie start` *does* fall back to `StartPIE` automatically, since that starts the identical session -- see "CLI/plugin version skew" below.
 
-State reads, `exec`, `read-ui` and screenshots behave the same in VR Preview as in flat PIE: they address the same PIE world and game viewport. The visible difference is the render path (stereo, spectator screen) and the input device set.
+`read-ui` also lists code-built Slate text (STextBlock inside SButton etc. added with AddViewportWidgetContent): entries carry `source:"slate"` and `in_button`; the walk is bounded and de-duplicated against UMG. State reads, `exec`, `read-ui` and screenshots behave the same in VR Preview as in flat PIE: they address the same PIE world and game viewport. The visible difference is the render path (stereo, spectator screen) and the input device set.
 
 ---
 
@@ -210,6 +210,8 @@ Cursor-based capture from a ring buffer inside the plugin — the agent reads on
 ```
 uap log cursor                              # grab this BEFORE driving the condition
 uap log since <cursor> --grep "Janitor|Catch"
+uap log cursor --raw                        # bare integer, for $(...) capture
+uap log cursor | uap log since - --grep Error   # `log since` also takes the cursor JSON, or "-" for stdin
 uap log tail --lines 200 --grep "Error" --category LogUAP --verbosity Warning
 ```
 
@@ -250,6 +252,7 @@ One series at a time; a new `start` replaces the old. Windows are clamped to 60s
 | Tool | Purpose |
 | --- | --- |
 | `perf_stat` | Parse `stat unit` / `stat fps` — frame, game, draw, GPU, and render-thread milliseconds. Draw/GPU/RT come from real engine timers (`GGPUFrameTime`, `GRenderThreadTime`), not estimates. |
+| `perf_stat` stat_group `rhi` / `uap stat rhi` | RHI draw calls + primitives of the last frame (`GNumDrawCallsRHI` / `GNumPrimitivesDrawnRHI`, the counters behind `stat RHI`) with renderer, platform and frame number. `unavailable` (never 0) when the counters are not compiled in (Shipping / no stats). Also in `report diag` (`perf.draw_calls`, `perf.primitives`, `env.rhi`). |
 | `perf_trace_start` / `perf_trace_stop` | Start/stop an Unreal Insights trace. |
 
 Every frame-rate surface here (`perf_stat`, both baselines below, plus `uap report diag` and `uap sample` on the CLI) annotates its own result when the measured rate is at or below **5 fps** (`throttled: true` + a `warning`): that band is the editor's not-foreground throttle, which pins exactly 3.0 fps, and is not a measurement of the game. The warning says to focus the PIE window and re-measure, that timing already taken is void, and what to do when focus cannot be taken. It is derived from `fps` / `frame_ms`, so the HTML report shows it too. Background: trap #1 in `agent-testing/agentplayertest.md`.

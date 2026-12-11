@@ -10,12 +10,15 @@ import pathlib
 import re
 import shlex
 import sys
+import threading
 import time
 from datetime import datetime as datetime_cls
 from datetime import timezone
 
 from unreal_agent_player import coordination as _coord
+from unreal_agent_player import social_guard as _social
 from unreal_agent_player import throttle as _throttle
+from unreal_agent_player import vr_simulator as _vr_sim
 from unreal_agent_player.errors import AgentError, ErrorCode
 from unreal_agent_player.reporting import session as sess
 
@@ -165,12 +168,18 @@ def _briefen(obj):
         return {k: obj[k] for k in _LOG_BRIEF_KEYS if k in obj}
     if cmd == "lease" and sub in ("acquire", "wait"):
         out = {"ok": obj.get("ok"), "held": bool(obj.get("granted") or obj.get("held"))}
+        out["state"] = "HELD" if out["held"] else "WAITING"
+        # The caller's OWN token, from the answer's agent (never the holder's): a resume hint
+        # naming another agent would make the caller resume -- or release -- the wrong place.
+        me = obj.get("agent") or _OUT.get("agent") or ""
+        if out["held"] and obj.get("ttl_note"):
+            out["ttl_note"] = obj["ttl_note"]
         if obj.get("still_waiting"):
             out.update({"still_waiting": True,
                         "position": obj.get("position", obj.get("queue_position")),
                         "holder": (obj.get("holder") or {}).get("agent")
                         if isinstance(obj.get("holder"), dict) else obj.get("holder"),
-                        "resume": obj.get("resume")})
+                        "resume": f"uap lease wait --agent {me}" if me else obj.get("resume")})
         elif not out["held"]:
             if "queue_position" in obj or "position" in obj:
                 out["position"] = obj.get("position", obj.get("queue_position"))
@@ -288,10 +297,82 @@ def _report_note(args) -> int:
     return 0
 
 
+def _device_shot(args, platform: str, ident: str, file: str | None) -> tuple[dict, int]:
+    """Capture a device screenshot ITSELF (adb / ssh), stamp its source, refuse a blank frame,
+    attach to this agent's report. Shared by `uap device screenshot` and
+    `uap report screenshot --source device:...`."""
+    from unreal_agent_player import device_capture as dc
+    from unreal_agent_player.png_stats import png_blank_stats
+
+    body: dict = {"ok": False, "platform": platform, "device": ident}
+    s, refusal = _report_for_attach(getattr(args, "agent", None))
+    if not file:
+        if s is None:
+            body["error"] = ("no output file and no open report: pass an ABSOLUTE <file.png>, "
+                             "or `report start` first")
+            return body, 1
+        file = str(s.run_dir / f"device_{int(time.time() * 1000)}.png")
+    if not os.path.isabs(file):
+        body["error"] = f"pass an ABSOLUTE path for the image, got {file!r}"
+        return body, 1
+    try:
+        png, stamp = dc.capture(platform, ident)
+    except dc.DeviceError as exc:
+        body["error"] = f"device capture failed: {exc}"
+        return body, 1
+    os.makedirs(os.path.dirname(file) or ".", exist_ok=True)
+    with open(file, "wb") as fh:
+        fh.write(png)
+    stats = png_blank_stats(file)
+    body.update({"path": file, "exists": True, "source": dc.describe(stamp), "stamp": stamp,
+                 "provenance": dc.provenance(stamp), "blank": stats.get("blank")})
+    if stats.get("blank") is True:
+        body["error"] = (f"BLANK device capture ({stats.get('reason')}): screen off, headset asleep "
+                         f"or app not presenting. NOT attached as proof.")
+        return body, 1
+    if refusal:
+        body["report"] = refusal
+    elif s is not None:
+        rel = s.add_screenshot(file, getattr(args, "caption", "") or "",
+                               provenance=dc.provenance(stamp), source=stamp)
+        body["attached"] = rel
+        try:
+            s.add_tool_call("device screenshot", {"platform": platform, "device": ident, "file": file},
+                            ok=True, ms=0, error=None)
+        except Exception:
+            pass
+    body["ok"] = True
+    return body, 0
+
+
+def _device(args) -> int:
+    """`uap device screenshot <abs.png> --quest <serial> | --frame <host>`."""
+    if bool(args.quest) == bool(args.frame):
+        _emit({"ok": False, "error": "pass exactly one of --quest <adb serial> or --frame <ssh host>"})
+        return 2
+    plat, ident = ("quest", args.quest) if args.quest else ("frame", args.frame)
+    body, rc = _device_shot(args, plat, ident, args.file)
+    _emit(body)
+    return rc
+
+
 def _report_screenshot(args) -> int:
-    """Attach an EXISTING image file to the active report (vs the top-level `screenshot`
-    verb, which captures from the editor via RC and attaches). Useful when the image was
-    produced another way (e.g. `uap exec` HighResShot from an editor RC can't reach)."""
+    """Attach an image to the active report. With --source device:quest:<serial> (or
+    device:frame:<host>) uap CAPTURES it itself and stamps the device as the source; a plain
+    file attach carries no source and is never pass proof."""
+    if getattr(args, "source", None):
+        from unreal_agent_player import device_capture as dc
+        try:
+            plat, ident = dc.parse_source(args.source)
+        except dc.DeviceError as exc:
+            _emit({"ok": False, "error": str(exc)})
+            return 2
+        body, rc = _device_shot(args, plat, ident, args.file)
+        _emit(body)
+        return rc
+    if not args.file:
+        _emit({"ok": False, "error": "report screenshot needs <file> (or --source device:...)"})
+        return 2
     s = _require_active(getattr(args, "agent", None))
     if s is None:
         return 2
@@ -300,11 +381,42 @@ def _report_screenshot(args) -> int:
     return 0 if rel is not None else 1
 
 
-def _parse_perf(unit_text: str, fps_text: str) -> dict:
+def _parse_rhi(rhi_text: str) -> dict:
+    """Parse GetStatGroupText('rhi') into {available, draw_calls, primitives, gpus, rhi, platform,
+    frame, reason}. The counts are None (never 0) when the plugin says "unavailable", when the
+    plugin predates the group (empty text), or when a line does not parse."""
+    out: dict = {"available": False, "draw_calls": None, "primitives": None}
+    for line in (rhi_text or "").splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k, v = k.strip().lower(), v.strip()
+        if k in ("draw calls", "primitives", "gpus", "frame"):
+            key = {"draw calls": "draw_calls", "primitives": "primitives", "gpus": "gpus",
+                   "frame": "frame"}[k]
+            try:
+                out[key] = int(v)
+            except ValueError:
+                out[key] = None
+        elif k in ("rhi", "platform", "reason"):
+            out[k] = v
+    out["available"] = out["draw_calls"] is not None and out["primitives"] is not None
+    if not rhi_text:
+        out["reason"] = "plugin has no 'rhi' stat group (older plugin copy: rebuild)"
+    return out
+
+
+def _parse_perf(unit_text: str, fps_text: str, rhi_text: str = "") -> dict:
     """Parse the plugin's GetStatGroupText output into a perf dict for the report.
     unit_text is like 'Frame: 11.20 ms\\nGame: 5.10 ms\\nDraw: 3.40 ms\\nGPU: 8.90 ms';
-    fps_text is like 'FPS: 60.0'."""
+    fps_text is like 'FPS: 60.0'; rhi_text (optional) is the 'rhi' group, see _parse_rhi.
+    draw_calls / primitives are the string "unavailable" when the engine counters are not compiled
+    in, never 0; with no rhi_text at all the keys are simply absent."""
     perf: dict = {}
+    if rhi_text:
+        r = _parse_rhi(rhi_text)
+        perf["draw_calls"] = r["draw_calls"] if r["draw_calls"] is not None else "unavailable"
+        perf["primitives"] = r["primitives"] if r["primitives"] is not None else "unavailable"
     for line in (unit_text or "").splitlines():
         if ":" in line:
             k, v = line.split(":", 1)
@@ -342,7 +454,8 @@ def _report_diag(args) -> int:
         "'world': (w.get_name() if w else None),"
         "'is_in_pie': ss.is_in_pie(),"
         "'unit': ss.get_stat_group_text('unit'),"
-        "'fps': ss.get_stat_group_text('fps')})\n"
+        "'fps': ss.get_stat_group_text('fps'),"
+        "'rhi': ss.get_stat_group_text('rhi')})\n"
     )
     body: dict = {"ok": True}
     try:
@@ -366,7 +479,8 @@ def _report_diag(args) -> int:
                 "project": args.project,
                 "bridge": {"remote_exec_reachable": True},
             }
-            perf = _parse_perf(diag.get("unit", ""), diag.get("fps", ""))
+            perf = _parse_perf(diag.get("unit", ""), diag.get("fps", ""), diag.get("rhi", ""))
+            env["rhi"] = _parse_rhi(diag.get("rhi", ""))
             s.set_env(env)
             if perf:
                 s.set_perf(perf)
@@ -400,14 +514,35 @@ def _report_finish(args) -> int:
     # and a stop that did not take says so loudly instead of leaving the next agent a live session.
     pie_stopped = False
     pie_stop_error = None
+    pie_left_running = None
     if not getattr(args, "keep_pie", False):
         proj = getattr(s, "project", None) or None
+        # Shared editor: only the session's owner stops PIE (ClickUp 17tm466wp41). Same identity
+        # the lease uses -- the --agent token. Anyone else leaves it running and says so.
+        who = _agent_token(getattr(args, "agent", None)) or _coord.default_agent_id()
+        own = _coord.pie_ownership(proj, who)
+        can_stop = bool(own["owner"])
+        if not can_stop:
+            try:
+                live = _pie_in_progress(proj, degraded=False)
+            except Exception:
+                live = False       # editor gone / RC unreachable -- nothing to leave running
+            if live:
+                pie_left_running = (f"PIE left running: caller {who!r} does not own it "
+                                    f"({own['reason']}). Pass the owner's --agent token, or stop "
+                                    "it with `uap pie stop`.")
+                try:
+                    s.add_note(pie_left_running)
+                except Exception:
+                    pass
         try:
+            if not can_stop:
+                raise RuntimeError("not the PIE owner")
             res = _pie_stop(proj, _pie_stop_timeout())
             pie_stopped = bool(res.get("stopped"))
             pie_stop_error = None if pie_stopped else res.get("error")
         except Exception:
-            pass  # editor gone / RC unreachable -- nothing to stop, still render the report
+            pass  # not owner / editor gone / RC unreachable -- still render the report
         if pie_stopped:
             # A confirmed stop ends the session the machine-wide hold was for, exactly as
             # `uap pie stop` does; otherwise the other project waits out the hold's TTL.
@@ -440,6 +575,8 @@ def _report_finish(args) -> int:
            "opened": shown.get("opened", False)}
     if pie_stop_error:
         out["pie_stop_error"] = pie_stop_error
+    if pie_left_running:
+        out["pie_left_running"] = pie_left_running
     if not s.env:
         out["warning"] = ("no diagnostics in report (env empty) -- run `uap report diag` "
                           "after `report start` to capture editor version/level/PIE state")
@@ -555,6 +692,9 @@ _CLIENT_VERBS = frozenset({
     "InjectKey", "InjectMouseMove", "InjectMouseButton", "SetMousePosition", "ClickMouse",
     "InjectAxis", "InjectGamepad", "InjectXRButton", "HoldKey", "HoldAxis", "ReleaseHeldInput",
     "GetHeldInput", "DumpViewportUI", "RunInputSequence", "GetInputSequenceLog",
+    # The Slate key route [17tm467crcd]: the plugin checks that THIS client's viewport holds the
+    # Slate focus, so the selector is what makes it refuse a key that would land on a sibling.
+    "PressKeySlate", "HoldKeySlate",
     # The injected XR hands are per client too [17tm466zwx5]: a pose with no --client reaches client 0
     # ONLY (it used to reach every PIE player).
     "InjectXRControllerPose", "ClearXRControllerOverride", "SetXRAimEmulation", "GetXRControllerState",
@@ -599,7 +739,13 @@ _INSTANCE_TARGET: list = [None]
 _RUNTIME_PRESET = "UAP_RuntimePreset"
 _UAPRCPORT_RE = re.compile(r"-UAPRCPort=(\d+)", re.IGNORECASE)
 # The verbs the runtime subsystem serves, i.e. the ones a standalone client can be driven with.
-_INSTANCE_RC_CMDS = frozenset({"input", "xr", "click", "tab", "nav", "read-ui", "rc", "sample", "log", "screenshot"})
+_INSTANCE_RC_CMDS = frozenset({"input", "xr", "pawn", "actor", "click", "tab", "nav", "read-ui", "stat", "rc", "sample", "log", "screenshot",
+                                "game", "helpers", "rc-batch", "console", "net", "status", "pie", "level"})
+# Verbs that only exist on the EDITOR subsystem. They accept the global --instance flag, but a
+# standalone `-game` client cannot serve them, so a selector that resolves to one is REFUSED
+# rather than silently answered by the editor (ticket 86akjdaq0). `--instance pid:<editor>` still
+# pins that editor like every other verb.
+_EDITOR_ONLY_CMDS = frozenset({"status", "pie", "level"})
 
 
 def _resolve_instance_target(instance: str | None, project: str | None) -> dict | None:
@@ -648,6 +794,17 @@ def _resolve_instance_target(instance: str | None, project: str | None) -> dict 
             f"both are banned.", recoverable=False)
     return {"port": int(m.group(1)), "preset": _RUNTIME_PRESET, "pid": node.get("pid"),
             "role": node.get("role")}
+
+
+def _editor_only_refusal(cmd: str, instance: str | None, target: dict | None) -> AgentError | None:
+    """An AgentError when `cmd` is editor-only but --instance resolved to a standalone client."""
+    if cmd in _EDITOR_ONLY_CMDS and target is not None and target.get("role") == "game":
+        return AgentError(
+            ErrorCode.INSTANCE_NOT_FOUND,
+            f"`uap {cmd}` only exists on the editor; --instance {instance!r} is a standalone -game "
+            f"client and cannot serve it. Drop --instance (or use pid:<editor>) to target the "
+            f"editor.", recoverable=False)
+    return None
 
 
 def _standalone_instance_selected(args, target: dict | None) -> bool:
@@ -894,6 +1051,27 @@ def _status_probe(project: str | None):
         _RC_PROBE_TIMEOUT[0] = None
 
 
+def _attach_down_note(out: dict, only_if=None) -> None:
+    """Editor unreachable: say why when Restart-Editor.ps1 left it down on purpose (17tm46708ew).
+    `only_if` is a probe run after the note is found (it must say the editor is unreachable)."""
+    from unreal_agent_player import rebuild_broker as _rb
+    try:
+        note = _rb.down_note()
+    except Exception:
+        note = None
+    if note and only_if is not None and not only_if():
+        note = None
+    if note:
+        out["restart_failure_note"] = note
+
+
+def _with_down_note(message, out: dict):
+    note = out.get("restart_failure_note")
+    if not message or not note:
+        return message
+    return f"{message} | editor left DOWN by Restart-Editor.ps1, see {note['path']}"
+
+
 def _status(args) -> int:
     """Preflight. Also the ONE place the CLI/plugin skew check runs by default, because it is
     the call every documented workflow starts with -- so a project whose plugin copy is behind
@@ -912,6 +1090,7 @@ def _status(args) -> int:
     except AgentError as exc:
         out["ok"] = False
         out["error"] = str(exc)
+        _attach_down_note(out)
     # Brief mode skips the contract fetch unless asked (--contract); the default shape keeps it.
     brief = _OUT["brief"]
     if out["rc_reachable"] and (not brief or getattr(args, "contract", False)):
@@ -921,7 +1100,7 @@ def _status(args) -> int:
         c = out.get("contract")
         _emit({"ok": out["ok"], "rc_port": out["rc_port"],
                "contract_ok": (c.get("state") == "current") if isinstance(c, dict) else None,
-               "message": (out.get("error") or (c or {}).get("message")
+               "message": (_with_down_note(out.get("error"), out) or (c or {}).get("message")
                            or ("" if c else "contract not checked (pass --contract)"))})
     else:
         _emit(out)
@@ -958,6 +1137,95 @@ def _coerce(v: str):
     return v
 
 
+_STRUCT_SHORTHAND = {
+    "FVector": ("X", "Y", "Z"), "FVector3f": ("X", "Y", "Z"), "FVector3d": ("X", "Y", "Z"),
+    "FRotator": ("Pitch", "Yaw", "Roll"), "FVector2D": ("X", "Y"),
+    "FQuat": ("X", "Y", "Z", "W"), "FLinearColor": ("R", "G", "B", "A"),
+}
+
+
+def _bare_type(type_name: str | None) -> str:
+    return re.sub(r"^\s*const\s+", "", type_name or "").strip().rstrip("&*").strip()
+
+
+def _is_struct_type(type_name: str | None) -> bool:
+    """True for a declared UHT struct type: `F`-prefixed, not a scalar/string kind."""
+    if not type_name or _contract.kind_of(type_name) != "unknown":
+        return False
+    t = _bare_type(type_name)
+    return bool(re.match(r"^F[A-Z]\w*$", t))
+
+
+def _parse_ue_struct(text: str, pos: int = 0):
+    """Parse UE struct text `(X=1,Y=2,Z=3)` (nesting allowed) into (dict, next_pos)."""
+    n = len(text)
+    while pos < n and text[pos].isspace():
+        pos += 1
+    if pos >= n or text[pos] != "(":
+        raise ValueError(f"expected '(' at offset {pos}")
+    pos += 1
+    out: dict = {}
+    while True:
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos < n and text[pos] == ")":
+            return out, pos + 1
+        m = re.compile(r"\s*([A-Za-z_]\w*)\s*=\s*").match(text, pos)
+        if not m:
+            raise ValueError(f"expected Name=Value at offset {pos}")
+        key, pos = m.group(1), m.end()
+        if pos < n and text[pos] == "(":
+            val, pos = _parse_ue_struct(text, pos)
+        elif pos < n and text[pos] == '"':
+            end = text.find('"', pos + 1)
+            if end < 0:
+                raise ValueError("unterminated string")
+            val, pos = text[pos + 1:end], end + 1
+        else:
+            m2 = re.compile(r"[^,)]*").match(text, pos)
+            val, pos = _coerce(m2.group(0).strip()), m2.end()
+        out[key] = val
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos < n and text[pos] == ",":
+            pos += 1
+        elif pos < n and text[pos] == ")":
+            return out, pos + 1
+        else:
+            raise ValueError(f"expected ',' or ')' at offset {pos}")
+
+
+def _encode_struct(v: str, type_name: str | None):
+    """Encode struct text as the JSON object RemoteControl binds, or raise ValueError.
+
+    Accepts a JSON object, UE text `(X=1,Y=2,Z=3)`, or for the common math structs a
+    comma list `1,2,3`. Anything else is REFUSED so a dropped argument cannot look like success.
+    """
+    text = v.strip()
+    label = _bare_type(type_name) or "struct"
+    try:
+        if text.startswith("{"):
+            val = json.loads(text)
+        elif text.startswith("("):
+            val, end = _parse_ue_struct(text)
+            if text[end:].strip():
+                raise ValueError(f"trailing text after struct: {text[end:]!r}")
+        else:
+            fields = _STRUCT_SHORTHAND.get(label)
+            parts = [p.strip() for p in text.split(",")]
+            if not fields or len(parts) != len(fields):
+                raise ValueError("not a recognised struct form")
+            val = {f: float(p) for f, p in zip(fields, parts)}
+        if not isinstance(val, dict):
+            raise TypeError(f"needs a JSON object, got {type(val).__name__}")
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            f"cannot encode {text!r} as {label}: {exc}. Remote Control would drop it and the "
+            "struct would arrive zeroed while the call reports success, so it was NOT sent. "
+            'Use UE text (X=1,Y=2,Z=3) or a JSON object like {"X":1,"Y":2,"Z":3}.') from exc
+    return val
+
+
 def _coerce_declared(v: str, type_name: str | None):
     """Encode a key=value string as the parameter's DECLARED type actually needs.
 
@@ -979,7 +1247,14 @@ def _coerce_declared(v: str, type_name: str | None):
             return float(v), False
         except ValueError:
             return _coerce(v), True
-    # Enum / struct / no contract. The risk in this whole class is text being silently
+    # Struct (FVector, FRotator, FTransform, project structs): RemoteControl binds a struct
+    # only from a JSON OBJECT. Shell text such as `(X=1,Y=2,Z=3)` used to go out as a bare
+    # string, bind to nothing and leave the struct zeroed while the call answered ok:true
+    # (`InjectXRControllerPose Position=...` put the hand at the origin; ClickUp 17tm466fxx8).
+    # Encode it, or refuse -- never send text the encoder cannot represent.
+    if _is_struct_type(type_name) or v.lstrip().startswith(("(", "{")):
+        return _encode_struct(v, type_name), False
+    # Enum / no contract. The risk in this whole class is text being silently
     # RETYPED, so flag it only when that actually happened: `Button=FaceBottom` goes out as
     # the caller's own string and carries no risk, while `Button=3` became a number on a guess
     # and the caller deserves to know.
@@ -1025,12 +1300,140 @@ def _parse_rc_params(tokens: list[str], types: dict | None = None) -> tuple[dict
 _RC_JSON_TWINS = {"ListTestHelpers": "ListTestHelpersJson"}
 
 
+# `quit` / `exit` sent as a console command is queued by the engine and the process is still alive
+# afterwards, yet the RC call returns ok [86akc8b29]: an acknowledgement of a request that was not
+# carried out, and the way stray -game clients get left running. Refuse it and name the verb that
+# does close a client (and that the caller can then confirm by pid).
+_QUIT_CONSOLE_RE = re.compile(r"^\s*(?:quit|exit|quit_editor|quitapp)\b", re.IGNORECASE)
+
+
+def _quit_console_refusal(command: str) -> str | None:
+    """None when `command` may be sent; else why a quit-style console command is refused."""
+    if not _QUIT_CONSOLE_RE.match(command or ""):
+        return None
+    return ("refusing: a `quit`/`exit` console command through Remote Control is acknowledged "
+            "(`ok: true`) but does NOT end the process, so it reports success for work that was "
+            "never done and leaves a stray client running. To close a standalone -game client use "
+            "`uap game close --instance <pid:N|name>` (in-engine window close) and confirm the pid "
+            "is gone. The command was NOT sent.")
+
+
+def _rc_batch(args) -> int:
+    """`uap rc-batch "cmd1" "cmd2" ...`: N ExecuteConsoleCommand calls in one same-frame PUT.
+
+    The engine does not split `a | b` in a console command, so this is the way to land several
+    commands on one frame. The transport always sends a non-empty Passphrase header (a missing
+    one crashes a -game client, ClickUp 17tm467bk4x).
+    """
+    cmds = list(args.commands)
+    for c in cmds:
+        net = _quit_console_refusal(str(c)) or _net_emulation_refusal(str(c), args.project, scan=False)
+        if net:
+            _emit({"ok": False, "error": net})
+            return 1
+    target = _RC_TARGET[0]
+    port = target["port"] if target else _rc_port_for(args.project)
+    preset = target["preset"] if target else _contract.DEFAULT_PRESET
+    url = f"/remote/preset/{preset}/function/ExecuteConsoleCommand"
+    reqs = [{"URL": url, "Body": {"Parameters": _with_client(
+        "ExecuteConsoleCommand", {"Command": c}, args.project)}} for c in cmds]
+
+    async def _go():
+        rc = RemoteControlClient(port=port)
+        try:
+            return await rc.call_batch(reqs)
+        finally:
+            await rc.aclose()
+
+    try:
+        responses = asyncio.run(_go())
+    except AgentError as exc:
+        _emit(_err(exc))
+        return 1
+    codes = [r.get("ResponseCode") if isinstance(r, dict) else None for r in responses]
+    ok = len(codes) == len(cmds) and all(isinstance(c, int) and c < 400 for c in codes)
+    _emit({"ok": ok, "sent": len(cmds), "response_codes": codes, "responses": responses})
+    return 0 if ok else 1
+
+
+def _console(args) -> int:
+    """`uap console <command...> [--client N]`: send ONE console command through the plugin's
+    ExecuteConsoleCommand, the first-class spelling of `uap rc ExecuteConsoleCommand Command=...`
+    [86akfq7mb]. It does not go through Python remote-exec (no editor script guard, no game-thread
+    Python just to type a console command). It delegates to `_rc`, so every console guard `rc`
+    has applies here too. `uap rc ExecConsole` / `uap rc ExecuteConsole` / `uap rc Console`
+    (names people reach for) are redirected here instead of surfacing a raw RC 404."""
+    cmd = " ".join(args.console_cmd).strip()
+    if not cmd:
+        _emit({"ok": False, "error": "console needs a command, e.g. `uap console stat fps`"})
+        return 2
+    args.rc_func = "ExecuteConsoleCommand"
+    args.params = [json.dumps({"Command": cmd})]
+    return _rc(args)
+
+
+# Net emulation verb: `uap net lag|loss|timeout|off`. Each maps to NetEmulation.* console commands
+# sent through the same path as `uap console`, so --instance pid:N reaches a standalone -game
+# client in-engine (no OS input, no focus). `timeout` is 100% loss both ways: the client hears
+# nothing, so the engine raises its own ConnectionTimeout net failure after the driver timeout.
+_NET_VERBS = {
+    "lag": lambda v: [f"NetEmulation.PktLag {v}"],
+    "loss": lambda v: [f"NetEmulation.PktLoss {v}", f"NetEmulation.PktIncomingLoss {v}"],
+    "timeout": lambda v: ["NetEmulation.PktLoss 100", "NetEmulation.PktIncomingLoss 100"],
+    "off": lambda v: ["NetEmulation.Off"],
+}
+
+
+def _net(args) -> int:
+    """`uap net lag <ms> | loss <pct> | timeout | off [--instance pid:N]`."""
+    verb, val = args.net_verb, args.net_value
+    if verb in ("lag", "loss") and val is None:
+        _emit({"ok": False, "error": f"`uap net {verb}` needs a number ({'ms' if verb == 'lag' else 'percent 0-100'})"})
+        return 2
+    if verb == "loss" and not 0 <= val <= 100:
+        _emit({"ok": False, "error": "`uap net loss` takes a percent 0-100"})
+        return 2
+    if verb == "lag" and val < 0:
+        _emit({"ok": False, "error": "`uap net lag` takes milliseconds >= 0"})
+        return 2
+    cmds = _NET_VERBS[verb](val)
+    for c in cmds:
+        refusal = _net_emulation_refusal(c, args.project, scan=False)
+        if refusal:
+            _emit({"ok": False, "error": refusal})
+            return 1
+    results = []
+    try:
+        for c in cmds:
+            results.append({"command": c,
+                            "result": _rc_call("ExecuteConsoleCommand", {"Command": c}, args.project)})
+    except (AgentError, json.JSONDecodeError) as exc:
+        _emit(_err(exc))
+        return 1
+    errors = [r for r in results if isinstance(r["result"], str) and r["result"].startswith("ERROR")]
+    body = {"ok": not errors, "sent": results}
+    if verb == "timeout":
+        body["hint"] = "100% loss: watch `uap log` for ConnectionTimeout / NetworkFailure"
+    _emit(body)
+    return 1 if errors else 0
+
+
+_CONSOLE_ALIASES = frozenset({"execconsole", "execute_console", "executeconsole", "console",
+                              "execconsolecommand", "consolecommand"})
+
+
 def _rc(args) -> int:
     """The raw UFUNCTION passthrough -- and the one verb whose parameters arrive as untyped
     shell text, so it is where a mistyped argument gets silently dropped by RemoteControl. It
     now asks the editor for the target function's DECLARED parameter types first and encodes
     against them, instead of guessing from the text (see `_coerce` / ClickUp 86ak7kcm7)."""
     func = args.rc_func
+    if func.lower() in _CONSOLE_ALIASES:
+        _emit({"ok": False, "error": (
+            f"`{func}` is not a plugin function (Remote Control would answer 404 'Unable to "
+            "resolve the preset field'). To run a console command use `uap console <command>` "
+            "(or `uap rc ExecuteConsoleCommand Command=\"<command>\"`)." )})
+        return 2
     types = None
     if any("=" in t for t in args.params):
         live = _live_contract(args.project)
@@ -1056,7 +1459,8 @@ def _rc(args) -> int:
             return 2
 
     if func == "ExecuteConsoleCommand":
-        net = _net_emulation_refusal(str(params.get("Command", "")), args.project, scan=False)
+        net = (_quit_console_refusal(str(params.get("Command", "")))
+               or _net_emulation_refusal(str(params.get("Command", "")), args.project, scan=False))
         if net:
             _emit({"ok": False, "error": net})
             return 1
@@ -1082,12 +1486,127 @@ def _rc(args) -> int:
                      "parameter set as one JSON object instead: "
                      "uap rc " + func + " '{\"Name\": \"value\"}'"),
         }
+    if func == "InjectGamepad" and body.get("ok"):
+        # Say which route a gamepad call took. A BUTTON is Slate-routed by design and silently
+        # does nothing for gameplay unless the viewport holds Slate focus (ClickUp 86ak7xhtp).
+        from unreal_agent_player.tools.input import gamepad_route
+        su = str(params.get("SlateUser", "")).strip()
+        body.update(gamepad_route(str(params.get("Button", "")),
+                                  int(su) if su.lstrip("-").isdigit() else None))
     _capture(f"rc:{args.rc_func}", {"params": params}, body, int((time.monotonic() - t0) * 1000))
     _emit(body)
     return 0 if body["ok"] else 1
 
 
+# --- exec vs PIE start/stop -------------------------------------------------------------
+# An editor-Python call that lands while PIE is STARTING (play world being built) or STOPPING
+# (being torn down) re-enters TaskGraph and crashes the shared editor [17tm466kmjv]. The engine's
+# remote-exec channel is not ours, so the plugin cannot veto it; the CLI therefore asks the plugin
+# for the transition state first and waits it out. A human pressing Play is covered too, because
+# the state comes from the editor, not from what this CLI did. Residual: the check and the exec
+# are two calls, so a Play pressed in between still gets through (OPEN, see the PR).
+_PIE_TRANSITION_WAIT_S = 30.0
+_PIE_TRANSITION_BACKOFF = (0.25, 0.5, 1.0, 2.0)
+
+
+def _pie_transition_state(project: str | None) -> str | None:
+    """"idle" | "starting" | "live" | "stopping", or None when it cannot be asked (editor down,
+    RC unreachable: the exec then reports its own, better error -- fail OPEN, never block)."""
+    try:
+        state = _rc_call("GetPIETransitionState", {}, project)
+        if isinstance(state, str) and state:
+            return state.strip().lower()
+        return None
+    except AgentError as exc:
+        if not _is_missing_verb(exc):
+            return None
+    except Exception:
+        return None
+    # Older plugin copy: a start is queued exactly when PIE is "in progress" with no live world.
+    # (A stop in flight is invisible to this fallback; it needs the plugin rebuild.)
+    try:
+        if bool(_rc_call("IsPIEInProgress", {}, project)) and not bool(_rc_call("IsInPIE", {}, project)):
+            return "starting"
+        return "idle"
+    except Exception:
+        return None
+
+
+def _exec_pie_transition_refusal(project: str | None, wait_s: float | None = None) -> dict | None:
+    """None when exec may run; else a PIE_TRANSITION_BUSY error body after waiting wait_s."""
+    if wait_s is None:
+        try:
+            wait_s = float(os.environ.get("UAP_PIE_TRANSITION_WAIT", _PIE_TRANSITION_WAIT_S))
+        except ValueError:
+            wait_s = _PIE_TRANSITION_WAIT_S
+    deadline = time.monotonic() + max(0.0, wait_s)
+    attempt = 0
+    state = _pie_transition_state(project)
+    while state in ("starting", "stopping"):
+        if time.monotonic() >= deadline:
+            exc = AgentError(
+                ErrorCode.PIE_TRANSITION_BUSY,
+                f"refusing: PIE is {state} and still was after {wait_s:g}s. Editor Python run "
+                "during a PIE start/stop re-enters TaskGraph and crashes the shared editor. The "
+                "script was NOT run.",
+                retry_hint="Wait for PIE to finish starting/stopping (`uap pie status`), then re-run. "
+                           "Override only if you accept the crash risk: --allow-pie-transition.")
+            body = _err(exc)
+            body["pie_transition_state"] = state
+            return body
+        time.sleep(_PIE_TRANSITION_BACKOFF[min(attempt, len(_PIE_TRANSITION_BACKOFF) - 1)])
+        attempt += 1
+        state = _pie_transition_state(project)
+    return None
+
+
+_DEFER_PYTHON_RE = re.compile(r"(^|\n)\s*(import |from \w+ import |unreal\.)|\bunreal\.\w|\bprint\(")
+
+
+def _exec_defer(args) -> int:
+    """`uap exec --defer "<console cmd>"`: queue a CONSOLE command for the next game tick.
+
+    Python cannot escape FEditorScriptExecutionGuard (it is taken around every UFunction call made
+    from Python, on any tick), so a deferred Python snippet would still run its Server RPCs locally.
+    The only path that does escape it is the plugin's console DEFER ticker (FAgentWorld::
+    ExecConsoleOnClient), which runs the command in the target client's world from a core ticker,
+    outside any Python frame. So --defer takes a console command (e.g. `ke <actor> <func>`), not
+    Python, and goes through ExecuteConsoleCommand with the client's index (default 0 = host)."""
+    code = args.code
+    t0 = time.monotonic()
+    cmd = code.strip()
+    if cmd[:6].upper() == "DEFER ":
+        cmd = cmd[6:].lstrip()
+    try:
+        if not cmd:
+            raise AgentError(ErrorCode.SCHEMA_VALIDATION, "--defer needs a console command, got nothing.")
+        if _DEFER_PYTHON_RE.search(cmd):
+            raise AgentError(
+                ErrorCode.SCHEMA_VALIDATION,
+                "--defer takes a CONSOLE command (e.g. `ke <actor> <func>`), not Python: Python cannot "
+                "escape the editor script guard, so a deferred Python snippet would still run its RPCs "
+                "locally. The command was NOT queued. Use `uap input` / `uap click` for gameplay input.")
+        client = _client_tag() or "0"
+        gap = _missing_arg("ExecuteConsoleCommand", "Client", args.project)
+        if gap:
+            raise _skew_error("ExecuteConsoleCommand", args.project,
+                              "--defer needs the per-client console path (it ticks in the target world)")
+        raw = _rc_call("ExecuteConsoleCommand", {"Command": "DEFER " + cmd, "Client": client}, args.project)
+        text = raw if isinstance(raw, str) else json.dumps(raw)
+        body = {"ok": not text.startswith("ERROR"), "deferred": True, "client": client,
+                "command": cmd, "result": text}
+        if not body["ok"]:
+            body["error"] = text
+    except AgentError as exc:
+        body = _err(exc)
+    _capture("exec", {"code": code[:200], "defer": True}, body, int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body["ok"] else 1
+
+
 def _exec(args) -> int:
+    if getattr(args, "defer", False):
+        return _exec_defer(args)
     code = args.code
     t0 = time.monotonic()
     body: dict = {"ok": True}
@@ -1102,19 +1621,34 @@ def _exec(args) -> int:
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
         _emit(body)
         return 1
-    nav = _exec_nav_cdo_refusal(code)
+    nav = _exec_nav_cdo_refusal(code, args.project)
     if nav:
         body = {"ok": False, "error": nav}
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
         _emit(body)
         return 1
+    mp = _exec_matprop_loop_refusal(code)
+    if mp:
+        body = {"ok": False, "error": mp}
+        _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
+        _emit(body)
+        return 1
+    # exec-file hands over a repr()-wrapped copy when the text has ".py" in it; scan the real source.
+    orig = getattr(args, "scan_code", None) or code
+    included = _exec_included_source(orig, getattr(args, "script_path", None))
+    scan = orig + ("\n" + included if included else "")
     if getattr(args, "allow_pie_writes", False):
-        if _EXEC_PIE_WRITE_RE.search(code) and (_client_tag() or _EXEC_PIE_WORLD_RE.search(code)):
+        if _EXEC_PIE_WRITE_RE.search(scan) and (_client_tag() or _EXEC_PIE_WORLD_RE.search(scan)):
             print("!!! WARNING: --allow-pie-writes: running property/transform writes on a live PIE "
                   "world. This can crash the SHARED editor (CRASH-0BD72FF1). You own the fallout.",
                   file=sys.stderr)
     else:
-        pw = _exec_pie_write_refusal(code, _client_tag())
+        allow = _pie_write_allowlisted(getattr(args, "script_path", None))
+        if allow and _EXEC_PIE_WRITE_RE.search(scan):
+            print("note: PIE-write guard relaxed for allowlisted script "
+                  f"{getattr(args, 'script_path', '')} (attach/rebuild calls still refused)",
+                  file=sys.stderr)
+        pw = _exec_pie_write_refusal(orig, _client_tag(), allowlisted=allow, included=included)
         if pw:
             body = {"ok": False, "error": pw}
             _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
@@ -1130,6 +1664,12 @@ def _exec(args) -> int:
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
         _emit(body)
         return 1
+    if not getattr(args, "allow_pie_transition", False)             and not _standalone_instance_selected(args, None):
+        busy = _exec_pie_transition_refusal(args.project)
+        if busy:
+            _capture("exec", {"code": code[:200]}, busy, int((time.monotonic() - t0) * 1000))
+            _emit(busy)
+            return 1
     client = PythonRemoteExecClient(node_project_substr=args.project,
                                     node_instance=getattr(args, "instance", None))
     try:
@@ -1178,6 +1718,14 @@ def _exec(args) -> int:
             else:
                 if info.get("index", 0) >= 0:
                     body["client"] = info
+                # The preamble already ran inside this exec, so the NetMode costs no extra round trip.
+                nw = _xc.net_warning(info.get("net_mode"))
+                if info.get("net_mode"):
+                    body["net_mode"] = info["net_mode"]
+                if nw:
+                    body["warning_code"] = nw[0]
+                    level_warning = ((level_warning + " | ") if level_warning else "") + nw[1]
+                    print("!!! " + nw[1], file=sys.stderr)
     except AgentError as exc:
         body = _err(exc)
     # Always say WHICH process answered. The failure this exists for was an exec that landed on
@@ -1261,12 +1809,15 @@ def _exec_file(args) -> int:
     # UE's ExecuteFile mode reads the FIRST ".py" in the text as a script path, so a `# foo.py`
     # comment line made the whole file "not found" [17tm466zx66].
     from unreal_agent_player.transport import guard_py_path_trigger
+    scan_code = code
     code = guard_py_path_trigger(code)
-    return _exec(argparse.Namespace(code=code, project=args.project,
+    return _exec(argparse.Namespace(code=code, scan_code=scan_code, project=args.project,
                                     instance=getattr(args, "instance", None),
                                     unsafe_level_load=getattr(args, "unsafe_level_load", False),
                                     level_guard="warn", agent=getattr(args, "agent", None),
-                                    allow_pie_writes=getattr(args, "allow_pie_writes", False)))
+                                    script_path=args.path,
+                                    allow_pie_writes=getattr(args, "allow_pie_writes", False),
+                                    allow_pie_transition=getattr(args, "allow_pie_transition", False)))
 
 
 def _pie_net_wanted(args) -> tuple[str, int, bool] | None:
@@ -1537,7 +2088,24 @@ def _pie_stop(project: str | None, timeout: float) -> dict:
         out["restops"] = restops
     if out["stopped"]:
         _note_pie_stopped(project)       # nothing uap started is running here any more
+        sim = _vr_sim_end(project)       # the Meta XR Simulator a `--mode vr` start caused (17tm467dex0)
+        if sim:
+            out["vr_simulator"] = sim
     return out
+
+
+def _vr_sim_holders(project: str | None) -> list[str]:
+    """Agents holding a lease on this project (exclusive or shared). Raises if unreadable."""
+    state = _coord._load(project)
+    held = [state.get("exclusive")] + list(state.get("shared") or [])
+    return [str(h.get("agent")) for h in held if isinstance(h, dict) and h.get("agent")]
+
+
+def _vr_sim_end(project: str | None) -> dict:
+    try:
+        return _vr_sim.end(project, other_holders=lambda: _vr_sim_holders(project))
+    except Exception:
+        return {}
 
 
 # --- PIE start: LIVE, not merely queued ---------------------------------------------------
@@ -1579,6 +2147,43 @@ def _pie_start_timed_out(seconds: float) -> str:
     )
 
 
+# A VR pawn in PIE with no headset has its HMD at the tracking origin, so the camera sits ON THE
+# FLOOR and every screenshot / editor view shows the floor. `pie start` therefore places a standing
+# head for every PIE client once the world is live. The plugin re-applies the head each frame and
+# re-targets after possession / respawn, and drops it when the session ends, so this one call
+# lasts the whole session. A test overrides it with `uap xr pose head ...`, or stops it with
+# `uap xr clear head` / `pie start --no-head`.
+_DEFAULT_EYE_HEIGHT_CM = 170.0
+
+
+def _default_head_height(args) -> float:
+    explicit = getattr(args, "head_height", None)
+    if explicit is not None:
+        return float(explicit)
+    return _float_env("UAP_HEAD_HEIGHT", _DEFAULT_EYE_HEIGHT_CM)
+
+
+def _pie_default_head(args) -> dict:
+    """Best-effort standing head for a flat PIE session. Never fails the start: reports instead."""
+    z = _default_head_height(args)
+    info: dict = {"eye_height_cm": z}
+    try:
+        _xr_require_head_support(args.project)
+        params = {"Hand": "Head", "Position": {"X": 0.0, "Y": 0.0, "Z": z},
+                  "Orientation": {"Pitch": 0.0, "Yaw": 0.0, "Roll": 0.0}, "bTracked": True,
+                  "Client": "all"}
+        try:
+            applied = bool(_rc_call("InjectXRControllerPose", params, args.project))
+        except AgentError:
+            params.pop("Client")
+            applied = bool(_rc_call("InjectXRControllerPose", params, args.project))
+        info["applied"] = applied
+    except AgentError as exc:
+        info["applied"] = False
+        info["note"] = f"default head not placed: {exc}"
+    return info
+
+
 def _pie(args) -> int:
     """Start/stop PIE via the plugin's version-correct RC verbs, so agents never touch the raw,
     version-fragile engine subsystem.
@@ -1613,6 +2218,8 @@ def _pie(args) -> int:
             if net:
                 body["net"] = _pie_configure_net(net, args.project)
                 body["devauth_credentials"] = _devauth_credentials(net[0], net[1])
+            if (getattr(args, "mode", "flat") or "flat") == "vr":
+                _vr_sim.begin(args.project, getattr(args, "agent", None))   # pre-start tool snapshot
             body.update(_pie_start(getattr(args, "mode", "flat") or "flat", args.project))
             if net and not body.get("ok"):
                 _pie_restore_net(args.project)   # the start never happened; undo the layout
@@ -1641,6 +2248,13 @@ def _pie(args) -> int:
                     if waited["playing"]:
                         _note_pie_started(args.project, getattr(args, "agent", None),
                                           requested_at, _coord._now(), "pie start")
+                        if (getattr(args, "mode", "flat") or "flat") == "vr":
+                            sim = _vr_sim.record(args.project)
+                            if sim:
+                                body["vr_simulator_pids"] = sim   # closed again by `uap pie stop`
+                        if (getattr(args, "mode", "flat") or "flat") == "flat" \
+                                and not getattr(args, "no_head", False):
+                            body["default_head"] = _pie_default_head(args)
                     if not waited["playing"]:
                         # A start we could not confirm IS still queued -- say so here, where it is
                         # true, and never as a cheerful ok.
@@ -1682,6 +2296,62 @@ def _pie(args) -> int:
 _NEEDS_HOLD = "sustained in-engine input; a single injected event is not a hold"
 _NEEDS_SAMPLE = "per-frame property sampling; an exec round-trip cannot see a sub-second window"
 _NEEDS_LOG = "reading the editor log ring buffer through the plugin"
+# No older verb answers this: InjectKey/HoldKey enter BELOW Slate, which is the whole gap, and
+# NavigateUI only knows six keys and checks no focus. So a behind plugin is refused, never
+# silently downgraded to the viewport route [17tm467crcd].
+_NEEDS_SLATE_KEY = ("a key on the SLATE route (FSlateApplication::ProcessKeyDownEvent), the only "
+                    "one Slate input pre-processors and focused widgets' key handlers see; "
+                    "InjectKey/HoldKey enter below Slate and cannot stand in for it")
+
+
+def _slate_key_refusal(args) -> dict | None:
+    """Refuse flag combinations the Slate key route cannot honour, before any RC call.
+
+    --user without --slate: a user index only exists on the Slate layer, and the viewport route
+    would silently ignore it. --client all with --slate: Slate keeps ONE focus per user, not one
+    per world, so the same key would reach the same focused widget once per client."""
+    slate = getattr(args, "slate", False)
+    if getattr(args, "user", None) is not None and not slate:
+        return {"ok": False, "pressed": False, "route": "viewport",
+                "error": "--user picks a SLATE user, but without --slate this key takes the game-"
+                         "viewport route, which has no user and would silently ignore it. Add "
+                         "--slate (the route input pre-processors and focused widgets see)."}
+    if slate and str(_CLIENT[0] or "").strip().lower() == "all":
+        return {"ok": False, "pressed": False, "route": "slate",
+                "error": "--client all is refused on the Slate route: Slate keeps ONE focus per "
+                         "user, not one per world, so the same key would be delivered once per "
+                         "client to the SAME focused widget. Name one client (--client 0 / 1; "
+                         "`uap input clients` lists them)."}
+    return None
+
+
+def _slate_key_params(args, **extra) -> dict:
+    """KeyName (+ Seconds) + SlateUser for PressKeySlate / HoldKeySlate. SlateUser is a STRING
+    on the wire ("" = resolve), for the RemoteControl zero-init reason in known-issues #26."""
+    return {"KeyName": args.key, **extra,
+            "SlateUser": "" if args.user is None else str(args.user)}
+
+
+def _press_key_viewport(key: str, project) -> dict:
+    """`input key <Key>` WITHOUT --slate: one InjectKey down + up, the pre-existing route.
+
+    Below Slate (UGameViewportClient::InputKey): gameplay / Enhanced Input sees it, an input
+    pre-processor or a focused widget's key handler never does. The result says so, because
+    "ok" from this route is exactly what made the Slate gap look like a broken feature."""
+    down = _rc_call("InjectKey", {"KeyName": key, "bPressed": True, "bRepeat": False}, project)
+    up = _rc_call("InjectKey", {"KeyName": key, "bPressed": False, "bRepeat": False}, project) \
+        if down else False
+    body = {"key": key, "action": "press", "route": "viewport",
+            "delivered": bool(down), "up_delivered": bool(up), "pressed": bool(down),
+            "note": "viewport route (UGameViewportClient::InputKey): BELOW Slate. Gameplay / "
+                    "Enhanced Input sees it; Slate input pre-processors and focused widgets' "
+                    "OnKeyDown / OnPreviewKeyDown never do. Use --slate for those."}
+    if not down:
+        body["ok"] = False
+        body["error"] = ("the plugin did not deliver the key: not a key in this engine's FKey "
+                         "registry, or no live game viewport accepting input (start PIE). "
+                         "`uap log since` has the plugin's reason.")
+    return body
 
 
 def _hold_ledger_path(project) -> pathlib.Path:
@@ -1904,8 +2574,18 @@ def _input(args) -> int:
         return _input_sequence(args)
     t0 = time.monotonic()
     body: dict = {"ok": True, "action": sub}
+    # `input key <Key> --seconds N` is the hold form of `input key`; it IS a hold (ledger, overlap
+    # refusal, --wait), on whichever route --slate picks.
+    is_hold = sub == "hold" or (sub == "key" and getattr(args, "seconds", None) is not None)
+    if sub in ("hold", "key"):
+        refusal = _slate_key_refusal(args)
+        if refusal is not None:
+            refusal["action"] = sub
+            _capture(f"input:{sub}", {"key": args.key}, refusal, int((time.monotonic() - t0) * 1000))
+            _emit(refusal)
+            return 1
     try:
-        if sub in ("hold", "axis"):
+        if is_hold or sub == "axis":
             clash = _hold_conflict(args.key, args.project,
                                    allow=getattr(args, "overlap", False))
             if clash is not None:
@@ -1918,9 +2598,17 @@ def _input(args) -> int:
         # must not invent one: a guessed "unknown key name" (for a key that was in fact valid,
         # and had already been pressed) sent a live investigation after a validation table
         # that does not exist. Pass the plugin's own message through.
-        if sub == "hold":
+        if is_hold and getattr(args, "slate", False):
+            body.update(_rc_json("HoldKeySlate", _slate_key_params(args, Seconds=args.seconds),
+                                 args.project, needs=_NEEDS_SLATE_KEY))
+        elif is_hold:
             body.update(_rc_json("HoldKey", {"KeyName": args.key, "Seconds": args.seconds},
                                  args.project, needs=_NEEDS_HOLD))
+        elif sub == "key" and args.slate:
+            body.update(_rc_json("PressKeySlate", _slate_key_params(args), args.project,
+                                 needs=_NEEDS_SLATE_KEY))
+        elif sub == "key":
+            body.update(_press_key_viewport(args.key, args.project))
         elif sub == "axis":
             # SlateUser goes on the wire ONLY when --user was given. Two reasons: an older
             # plugin copy has no such parameter, and "" is what the plugin reads as "resolve
@@ -1942,12 +2630,22 @@ def _input(args) -> int:
             # The OpenXR path: Enhanced Input InjectInputForAction on the local player. A key
             # (hold/axis) stops at the PlayerController's key mappings; an action-driven game
             # (the VR pawn's jump stick) is only reachable this way.
-            body.update(_rc_object_json(
-                _INPUT_ACTION_OBJ, "InjectInputAction",
-                {"ActionPath": args.path, "Value": args.value,
-                 "Client": str(_CLIENT[0] or "").strip()},
-                args.project,
-                needs="driving an Enhanced Input action (uap input action); rebuild the plugin"))
+            seconds = getattr(args, "seconds", None)
+            if seconds is not None:
+                # Held mode: the plugin re-injects every engine tick for `seconds`, then injects 0.
+                body.update(_rc_object_json(
+                    _INPUT_ACTION_OBJ, "HoldInputAction",
+                    {"ActionPath": args.path, "Value": args.value, "Seconds": seconds,
+                     "Client": str(_CLIENT[0] or "").strip()},
+                    args.project,
+                    needs="holding an Enhanced Input action (uap input action --seconds); rebuild the plugin"))
+            else:
+                body.update(_rc_object_json(
+                    _INPUT_ACTION_OBJ, "InjectInputAction",
+                    {"ActionPath": args.path, "Value": args.value,
+                     "Client": str(_CLIENT[0] or "").strip()},
+                    args.project,
+                    needs="driving an Enhanced Input action (uap input action); rebuild the plugin"))
         elif sub == "release":
             if not (args.key or getattr(args, "all", False)):
                 # A bare release used to drop EVERY hold and flush every pressed key, so a caller
@@ -1963,6 +2661,14 @@ def _input(args) -> int:
             body.update(_rc_json("ReleaseHeldInput", {"KeyName": args.key or ""}, args.project,
                                  needs=_NEEDS_HOLD))
             _hold_ledger_clear(args.project, args.key or "")
+            # A grip/trigger _Axis hold is paired with a _Click key (`uap xr grip` presses both).
+            # Letting go of only the axis left the click held: the hand stayed closed [17tm4670dm4].
+            pair = None if getattr(args, "no_pair", False) else _paired_click_key(args.key or "")
+            if pair:
+                body["also_released"] = pair
+                body["also_released_result"] = _rc_json(
+                    "ReleaseHeldInput", {"KeyName": pair}, args.project, needs=_NEEDS_HOLD)
+                _hold_ledger_clear(args.project, pair)
         elif sub == "sequence-status":
             body.update(_rc_json("GetInputSequenceLog", {}, args.project, needs=_NEEDS_SEQUENCE))
         elif sub == "clients":
@@ -1978,7 +2684,7 @@ def _input(args) -> int:
         # `seconds`, which reads as "it took that long" rather than "it is still going", and
         # nothing in the answer was awaitable -- so back-to-back holds overlapped and the
         # overlap was invisible until the pawn ended up somewhere it should not be.
-        if body.get("ok") and sub in ("hold", "axis"):
+        if body.get("ok") and (is_hold or sub == "axis"):
             if getattr(args, "wait", False):
                 time.sleep(args.seconds)
                 body["waited"] = True
@@ -1997,7 +2703,7 @@ def _input(args) -> int:
     except (AgentError, json.JSONDecodeError) as exc:
         body = _err(exc)
     _capture(f"input:{sub}", {k: v for k, v in vars(args).items()
-                              if k in ("key", "value", "seconds", "user")},
+                              if k in ("key", "value", "seconds", "user", "slate")},
              body, int((time.monotonic() - t0) * 1000))
     _emit(body)
     # .get: the body is merged from the plugin's envelope, so never assume the key is there.
@@ -2013,6 +2719,7 @@ def _input(args) -> int:
 # OculusTouch_<Hand>_Grip_Axis / _Trigger_Axis, so they ride `input axis` (same ledger, same
 # overlap refusal, same --wait) under a name that says which hand.
 
+_XR_AIM_EPS = 0.001      # cm / degrees; above the plugin's IsNearlyZero (1e-4) "unset" test
 _NEEDS_XR_AIM = ("opt-in aim-pose emulation for the injected XR controllers -- without it the "
                  "'<Hand>Aim' source answers the GRIP pose, so aim == grip")
 _NEEDS_XR_STATE = "reading back what the injected XR controllers answer (grip AND aim pose)"
@@ -2022,6 +2729,15 @@ _NEEDS_XR_HEAD = ("placing the HEAD (HMD) of a PIE client, so the server's copy 
 _XR_AXES = {"grip": "Grip_Axis", "trigger": "Trigger_Axis"}
 _XR_CLICKS = {"grip": "Grip_Click", "trigger": "Trigger_Click"}
 _XR_CLICK_THRESHOLD = 0.5
+
+
+_PAIRED_AXIS_RE = re.compile(r"^(OculusTouch_(?:Left|Right)_(?:Grip|Trigger))_Axis$", re.IGNORECASE)
+
+
+def _paired_click_key(key: str) -> str | None:
+    """The `_Click` key that rides with a Touch grip/trigger `_Axis` key, else None."""
+    m = _PAIRED_AXIS_RE.match((key or "").strip())
+    return f"{m.group(1)}_Click" if m else None
 
 
 def _xr_hands(which: str) -> list[str]:
@@ -2080,6 +2796,7 @@ def _xr(args) -> int:
             ns.input_cmd = "release"
             ns.key = f"OculusTouch_{_XR_HANDS[args.hand]}_{tbl[args.control]}"
             ns.all = False
+            ns.no_pair = True          # this loop names the click itself
             rc = _input(ns) or rc
         return rc
     if sub == "reach":
@@ -2149,8 +2866,15 @@ def _xr(args) -> int:
             body["ok"] = all(cleared.values())
         elif sub == "aim":
             enabled = args.mode == "on"
-            loc = args.loc or [0.0, 0.0, 0.0]
-            rot = args.rot or [0.0, 0.0, 0.0]
+            loc = list(args.loc) if args.loc is not None else [0.0, 0.0, 0.0]
+            rot = list(args.rot) if args.rot is not None else [0.0, 0.0, 0.0]
+            # The plugin reads an all-zero delta as "unset" and applies the Quest default. A flag
+            # the caller PASSED must win, zeros included (17tm4670a3v), so an explicit all-zero
+            # delta is sent as a sub-micron epsilon the plugin does not treat as zero.
+            zero_explicit = (args.loc is not None or args.rot is not None) \
+                and not any(abs(v) > _XR_AIM_EPS for v in loc + rot)
+            if zero_explicit:
+                loc[0] = rot[0] = _XR_AIM_EPS
             if args.mode == "status":
                 body.update(_rc_json("GetXRControllerState", {}, args.project, needs=_NEEDS_XR_STATE))
             else:
@@ -2171,6 +2895,101 @@ def _xr(args) -> int:
     return 0 if body.get("ok") else 1
 
 
+def _game(args) -> int:
+    """`uap game close --instance <pid:N|name>`: close a standalone -game client's window IN-ENGINE.
+
+    The runtime plugin calls SWindow::RequestDestroyWindow on the game viewport's window (the path
+    a player's X takes) on the next game-thread tick. No OS input, no WM_CLOSE from outside, no
+    window activation. Refuses the editor (the plugin refuses it too). After it answers ok the
+    process exits on its own; poll the pid to confirm."""
+    t0 = time.monotonic()
+    body: dict = {"ok": True, "action": "game close"}
+    try:
+        sel = (getattr(args, "instance", None) or "").strip()
+        if sel.lower() in ("", "editor"):
+            body = {"ok": False, "action": "game close",
+                    "error": "game close needs --instance <pid:N|name> naming a standalone -game client "
+                             "(`uap instances` lists them); it never closes the editor"}
+        else:
+            body.update(_rc_json("CloseGameWindow", {}, args.project,
+                                 needs="in-engine window close for a -game client"))
+    except AgentError as exc:
+        body = _err(exc)
+    _capture("game:close", {"instance": getattr(args, "instance", None)}, body,
+             int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body.get("ok") else 1
+
+
+def _pawn(args) -> int:
+    """`uap pawn teleport <x> <y> <z> [--yaw D] [--player N]` / `uap pawn place <actor> --dist CM`.
+
+    Moves a PIE pawn IN-ENGINE (K2_TeleportTo on the pawn, controller rotation for yaw) from an
+    internal probe, in the PIE world of --client only. It is the PIE-safe replacement for
+    `set_actor_location` in `uap exec`, which the PIE-write guard refuses (CRASH-0BD72FF1). No
+    property is written, so no PostEditChange fires. Refuses outside a PIE world; logs to the UE log."""
+    from unreal_agent_player import pawn_move as _pm
+    t0 = time.monotonic()
+    sub = args.pawn_cmd
+    body: dict = {"ok": True, "action": f"pawn {sub}"}
+    try:
+        if sub == "teleport":
+            code = _pm.teleport_code(args.x, args.y, args.z, args.yaw, args.player)
+        else:
+            code = _pm.place_code(args.actor, args.dist, args.bearing, args.player)
+        res = _exec_probe(code, args)
+        body.update(res)
+        if str(res.get("error", "")).startswith("the editor-side probe printed nothing"):
+            body["error"] = ("no PIE world to move a pawn in (start PIE first: `uap pie start`); probe said: "
+                             + str(res["error"])[:200])
+        if not res.get("ok"):
+            body["ok"] = False
+            body.setdefault("error", "pawn move failed")
+    except (AgentError, json.JSONDecodeError) as exc:
+        body = _err(exc)
+    _capture(f"pawn:{sub}", {k: v for k, v in vars(args).items()
+                             if k in ("x", "y", "z", "yaw", "player", "actor", "dist", "bearing")},
+             body, int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body.get("ok") else 1
+
+
+def _actor(args) -> int:
+    """`uap actor teleport <name|label|class> [--x --y --z] [--yaw D] [--world server|client] [--all]`.
+
+    Moves ANY actor of the PIE world (default: the server world) IN-ENGINE with K2_TeleportTo, then
+    stops its pawn/controller movement and AI path. The PIE-safe replacement for `set_actor_location`
+    in `uap exec`, which the PIE-write guard refuses. No property write; PIE world only; logged."""
+    from unreal_agent_player import actor_move as _am
+    t0 = time.monotonic()
+    body: dict = {"ok": True, "action": "actor teleport", "actor": args.actor}
+    try:
+        if args.x is None and args.y is None and args.z is None and args.yaw is None:
+            raise AgentError(ErrorCode.SCHEMA_VALIDATION,
+                             "actor teleport wants at least one of --x --y --z --yaw", recoverable=False)
+        world = args.world
+        if world == "server":
+            _CLIENT[0] = "0"
+        elif world == "client" and not _CLIENT[0]:
+            _CLIENT[0] = "1"
+        body["world"] = world
+        res = _exec_probe(_am.teleport_code(args.actor, args.x, args.y, args.z, args.yaw, args.all), args)
+        body.update(res)
+        if str(res.get("error", "")).startswith("the editor-side probe printed nothing"):
+            body["error"] = ("no PIE world to move an actor in (start PIE first: `uap pie start`); probe said: "
+                             + str(res["error"])[:200])
+        if not res.get("ok"):
+            body["ok"] = False
+            body.setdefault("error", "actor teleport failed")
+    except (AgentError, json.JSONDecodeError) as exc:
+        body = _err(exc)
+    _capture("actor:teleport", {k: v for k, v in vars(args).items()
+                                if k in ("actor", "x", "y", "z", "yaw", "world", "all")},
+             body, int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body.get("ok") else 1
+
+
 def _exec_probe(code: str, args) -> dict:
     """Run an editor-side probe (xr_reach) in the --client world and return its JSON."""
     from unreal_agent_player import exec_client as _xc
@@ -2185,6 +3004,17 @@ def _exec_probe(code: str, args) -> dict:
     if refusal:
         return {"ok": False, "error": refusal}
     return _xrr.parse_probe(lines)
+
+
+def _reach_probe(args, offset, is_game: bool) -> dict:
+    """The reach geometry. A -game client has no editor world for the Python probe, so it is asked
+    through the runtime plugin's C++ ReachProbe (same JSON); the editor still uses xr_reach.py."""
+    from unreal_agent_player import xr_reach as _xrr
+    if is_game:
+        csv = "" if offset is None else ",".join(repr(float(v)) for v in offset)
+        return _rc_json("ReachProbe", {"Hand": args.hand, "Target": args.target, "OffsetCsv": csv},
+                        args.project, needs="runtime reach probe for a -game client")
+    return _exec_probe(_xrr.reach_code(args.hand, args.target, offset), args)
 
 
 _REACH_SETTLE_S = 0.4
@@ -2211,13 +3041,14 @@ def _xr_reach(args) -> int:
     Closed loop: probe (item grip/socket point or bounds centre, the grab sphere, the tracking
     transform), pose the controller, wait a frame or two, read the sphere back, move the pose by
     the remaining error. A following `uap xr grip` then grabs it. Returns distance hand->target."""
-    from unreal_agent_player import xr_reach as _xrr
     t0 = time.monotonic()
     body: dict = {"ok": True, "action": "xr reach", "hand": args.hand, "target": args.target}
     try:
         hand = _XR_HANDS[args.hand]
         offset = _reach_offset(args)
-        probe = _exec_probe(_xrr.reach_code(args.hand, args.target, offset), args)
+        tgt = _INSTANCE_TARGET[0]
+        is_game = bool(tgt and tgt.get("role") == "game")
+        probe = _reach_probe(args, offset, is_game)
         if not probe.get("ok"):
             body.update({"ok": False, "error": probe.get("error", "probe failed")})
         else:
@@ -2243,7 +3074,7 @@ def _xr_reach(args) -> int:
                     break
                 tried += 1
                 time.sleep(_REACH_SETTLE_S)
-                probe = _exec_probe(_xrr.reach_code(args.hand, args.target, offset), args)
+                probe = _reach_probe(args, offset, is_game)
                 if not probe.get("ok"):
                     body.update({"ok": False, "error": probe.get("error", "probe failed")})
                     break
@@ -2307,6 +3138,19 @@ _MOUSE_BUTTONS = {"left": "Left", "right": "Right", "middle": "Middle",
                   "xbutton1": "XButton1", "xbutton2": "XButton2"}
 
 
+def _mouse_standalone_refusal(args, target: dict | None) -> str | None:
+    """`input mouse move|click` takes ABSOLUTE SCREEN pixels. Against a `-game` standalone client
+    (a foreground-capable window of its own) that is the one verb whose coordinates can mean the
+    human's desktop, so it is refused there. Use `uap click <label>` or `vrmenu.dev.press`."""
+    if not _standalone_instance_selected(args, target):
+        return None
+    return ("refusing `input mouse` against a -game standalone client: it sends ABSOLUTE SCREEN "
+            "coordinates through Slate and can reach the human's real desktop (owner rule "
+            "2026-11-11, report 2026-11-24). Nothing was sent. Press menu buttons in-engine: "
+            "`uap click <label> --instance pid:<n>` or `uap rc ExecuteConsoleCommand "
+            "Command=\"vrmenu.dev.press <label>\" --instance pid:<n>`.")
+
+
 def _input_mouse(args) -> int:
     """Position and click the mouse inside a viewport that holds mouse capture.
 
@@ -2328,6 +3172,13 @@ def _input_mouse(args) -> int:
     sub = args.mouse_cmd
     t0 = time.monotonic()
     body: dict = {"ok": True, "action": f"mouse {sub}"}
+    refusal = _mouse_standalone_refusal(args, _INSTANCE_TARGET[0])
+    if refusal:
+        # Zero side effects: nothing is sent. Owner report 2026-11-24 (agents seemed to click on
+        # the real desktop during a two-client run that used this verb on -game standalones).
+        body = {"ok": False, "action": f"mouse {sub}", "clicked": False, "error": refusal}
+        _emit(body)
+        return 1
     try:
         if sub == "move":
             body.update(_rc_json("SetMousePosition", {"X": args.x, "Y": args.y},
@@ -2457,6 +3308,27 @@ def _sample(args) -> int:
     return 0 if body["ok"] else 1
 
 
+def _sample_warnings(body: dict) -> list:
+    """Reasons a series that read back `ok` may still be the WRONG answer [17tm466fv0v]. The
+    payload of a stale series is well-formed (right name, plausible count, t starting at 0), so
+    the caller needs to be told, loudly, when the series cannot be trusted as a live reading."""
+    out = []
+    if body.get("world_ended"):
+        out.append("STALE: the PIE world this series sampled has ended; these samples are from a "
+                   "previous session, not the live world. Start a new series.")
+    samples = body.get("samples") or []
+    if len(samples) >= 10:
+        vals = [json.dumps(s.get("v"), sort_keys=True) for s in samples]
+        if len(set(vals)) == 1:
+            out.append(f"CONSTANT: all {len(samples)} samples read the identical value "
+                       f"({vals[0]}). Either the property did not change or this series is stale; "
+                       "cross-check with a live read (`uap exec`) before trusting a 'did not "
+                       "move' result.")
+    if not body.get("active", True) and body.get("count", 1) == 0:
+        out.append("EMPTY: the series holds no samples.")
+    return out
+
+
 def _sample_read(args) -> int:
     t0 = time.monotonic()
     body: dict = {"ok": True}
@@ -2467,6 +3339,9 @@ def _sample_read(args) -> int:
         if body.get("ok"):
             body["stats"] = _sample_stats(body.get("samples") or [])
             body.update(_throttle.sampler_annotation(body["stats"].get("hz")))
+            warns = _sample_warnings(body)
+            if warns:
+                body["warnings"] = warns
             if args.summary:
                 body.pop("samples", None)
     except (AgentError, json.JSONDecodeError) as exc:
@@ -2632,6 +3507,32 @@ def _log_dropped(after: int, first_returned: int | None, project) -> tuple[int, 
     return max(0, oldest - after - 1), oldest
 
 
+def _parse_log_cursor(text) -> int:
+    """Accept a log cursor as a bare int, the JSON `uap log cursor` prints
+    (`{"ok": true, "cursor": 42}`), or `-` to read either form from stdin.
+
+    `uap log cursor | uap log since -` is the AGENTS.md sweep recipe; before this, `log since`
+    took only a bare int and the pipe failed (ClickUp 17tm467cj1c)."""
+    raw = str(text).strip()
+    if raw == "-":
+        raw = sys.stdin.read().strip()
+    try:
+        return int(raw)
+    except ValueError:
+        pass
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        obj = None
+    if isinstance(obj, dict):
+        obj = obj.get("cursor")
+    if isinstance(obj, int) and not isinstance(obj, bool):
+        return obj
+    raise argparse.ArgumentTypeError(
+        f"bad log cursor {raw[:60]!r}: want an integer, the JSON from `uap log cursor`, "
+        "or '-' to read one from stdin")
+
+
 def _log(args) -> int:
     """Read the editor's log through the plugin's in-process capture, so log evidence lands in
     the report instead of being tailed out-of-band with shell tools -- and so it targets the
@@ -2744,6 +3645,9 @@ def _log(args) -> int:
         body = _err(exc)
     _capture(f"log:{sub}", {"grep": getattr(args, "grep", None)}, body,
              int((time.monotonic() - t0) * 1000))
+    if sub == "cursor" and getattr(args, "raw", False) and body["ok"]:
+        print(body["cursor"])
+        return 0
     _emit(body)
     return 0 if body["ok"] else 1
 
@@ -2837,8 +3741,21 @@ def _click(args) -> int:
             body = {"ok": False, "error": f"no on-screen element matching {args.label!r}",
                     "seen": [e.get("text") for e in elements]}
         else:
+            # Checked on the SAME dump the click position comes from: a guarded social button
+            # (Accept / Accept all / Decline all / Remove / Block) goes out only for seeded rows.
+            seeded = _social.parse_seeded_ids(getattr(args, "seeded_ids", None))
+            refused = _social.refusal(elements, match.get("text"), seeded)
+            if refused:
+                body = {"ok": False, "label": args.label, "matched": match.get("text"),
+                        "clicked": False, "refused": "social-guard", "error": refused}
+                _capture("click", {"label": args.label}, body,
+                         int((time.monotonic() - t0) * 1000))
+                _emit(body)
+                return 1
             x, y = float(match["x"]), float(match["y"])
             body.update({"matched": match.get("text"), "x": x, "y": y})
+            if seeded and _social.guarded_label(match.get("text")):
+                body["seeded_ids"] = seeded
             # ClickMouse stamps the position onto the pointer events. The old chain below took
             # its click position from the OS cursor, which cannot be moved while the PIE
             # viewport holds the mouse -- so it clicked 0,0 and reported ok (ClickUp
@@ -2911,6 +3828,33 @@ def _read_ui(args) -> int:
     except AgentError as exc:
         body = _err(exc)
     _capture("read-ui", {}, body, int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body["ok"] else 1
+
+
+def _stat(args) -> int:
+    """`uap stat <group>`: one stat group from the plugin, parsed. Groups: unit, fps, gpu, draw, rhi."""
+    t0 = time.monotonic()
+    group = args.group.lower()
+    body: dict = {"ok": True, "group": group}
+    try:
+        raw = _rc_call("GetStatGroupText", {"GroupName": group}, args.project)
+        text = raw if isinstance(raw, str) else str(raw or "")
+        body["raw"] = text
+        if group == "rhi":
+            body["rhi"] = _parse_rhi(text)
+            if not text:
+                body["ok"] = False
+                body["error"] = ("empty answer: this plugin copy has no 'rhi' stat group "
+                                 "(rebuild the editor against a current uap)")
+        elif not text:
+            body["ok"] = False
+            body["error"] = f"unknown stat group {group!r} (supported: unit, fps, gpu, draw, rhi)"
+        else:
+            body["parsed"] = _parse_perf(text if group != "fps" else "", text if group == "fps" else "")
+    except AgentError as exc:
+        body = _err(exc)
+    _capture("stat", {"group": group}, body, int((time.monotonic() - t0) * 1000))
     _emit(body)
     return 0 if body["ok"] else 1
 
@@ -3357,16 +4301,135 @@ _EXEC_PIE_WRITE_RE = re.compile(
 _EXEC_PIE_WORLD_RE = re.compile(r"UEDPIE_|\bget_game_world\b|\b_uap_world\b|\bpie_world\b|\bclient_world\b")
 
 _PIE_WRITE_SAFE = ("`uap input` (in-engine input injection), `uap xr pose` (HMD/controller pose), "
-                   "or a dev console command (`uap console ...`) that the game owns")
+                   "or a dev console command (`uap rc ExecuteConsoleCommand Command=<cmd>`) that the game owns")
 
 
-def _exec_pie_write_refusal(code: str, client_tag: str = "") -> str | None:
+# Scripts that may run property/transform writes against PIE from `uap exec-file`, matched by the
+# END of their path (forward slashes, lower case). Grip View's editor half is the one entry: it writes
+# only to the VR pawn it possessed, actors it summoned itself, the match clock and the pawn's
+# movement mode, and has no set_editor_property on a scene component (the CRASH-0BD72FF1 trigger).
+# Add a project script with $UAP_PIE_WRITE_ALLOW (os.pathsep-separated path suffixes), not by
+# editing this tuple. An allowlisted script is STILL refused attach_* / rerun_construction_scripts.
+_PIE_WRITE_ALLOWLIST = ("/scripts/gripview/gv_rig.py",)
+_EXEC_PIE_ATTACH_RE = re.compile(r"\b((?:k2_)?attach_to_(?:component|actor)|rerun_construction_scripts)\s*\(")
+
+
+def _pie_write_allowlisted(path: str | None) -> bool:
+    """True when `path` (an exec-file script) ends with an allowlisted suffix."""
+    if not path:
+        return False
+    norm = os.path.abspath(path).replace("\\", "/").lower()
+    extra = [e.strip().replace("\\", "/").lower()
+             for e in os.environ.get("UAP_PIE_WRITE_ALLOW", "").split(os.pathsep) if e.strip()]
+    return any(norm.endswith(sfx) for sfx in (*_PIE_WRITE_ALLOWLIST, *extra))
+
+
+# The guard above only saw the text it was handed. A staging script that keeps the PIE marker
+# (`get_game_world`, `UEDPIE_`) in one file and the teleports (`set_actor_location`) in another,
+# joined by an import / exec(open(..)) / run_path, slipped through (verify job a7612d5d, 2026-12-07).
+# Scan the local source the script pulls in as well, so a split script is judged as one.
+_INCLUDE_IMPORT_RE = re.compile(r"^[ \t]*(?:from[ \t]+([.\w]+)[ \t]+import[ \t]+([\w, \t*]+)|import[ \t]+([\w., \t]+))",
+                                re.MULTILINE)
+_INCLUDE_PYFILE_RE = re.compile(r"""["']([^"'\r\n]+?\.py)["']""")
+_INCLUDE_IMPORT_MODULE_RE = re.compile(r"""import_module\(\s*["']([.\w]+)["']""")
+_INCLUDE_SYSPATH_RE = re.compile(r"""sys\.path\.(?:insert|append)\((?:[^,()]+,)?\s*r?["']([^"'\r\n]+)["']""")
+_INCLUDE_MAX_FILES = 24
+_INCLUDE_MAX_BYTES = 2_000_000
+
+
+def _exec_included_source(code: str, script_path: str | None = None) -> str:
+    """Source of the local .py files `code` imports or exec()s, followed recursively (bounded).
+
+    Search roots: the script's directory, the working directory and literal `sys.path.insert/append`
+    paths. Only files that exist are read; stdlib / site-packages never match, so they are skipped.
+    """
+    roots: list[str] = []
+    if script_path:
+        roots.append(os.path.dirname(os.path.abspath(script_path)))
+    roots.append(os.getcwd())
+    seen: set[str] = set()
+    chunks: list[str] = []
+    total = 0
+
+    def _find(rel: str, base: str, roots_: list[str]) -> str | None:
+        rel = rel.replace("\\", "/")
+        cands = [rel] if os.path.isabs(rel) else [os.path.join(r, rel) for r in (base, *roots_)]
+        for c in cands:
+            c = os.path.abspath(c)
+            if os.path.isfile(c):
+                return c
+        return None
+
+    def _module_files(mod: str, base: str, roots_: list[str]) -> list[str]:
+        dots = len(mod) - len(mod.lstrip("."))
+        parts = [x for x in mod.lstrip(".").split(".") if x]
+        found: list[str] = []
+        search = [base] if dots else roots_
+        for r in search:
+            if dots > 1:
+                r = os.path.normpath(os.path.join(r, *[".."] * (dots - 1)))
+            for sub in (os.path.join(r, *parts) + ".py", os.path.join(r, *parts, "__init__.py")):
+                if parts and os.path.isfile(sub):
+                    found.append(sub)
+        return found
+
+    def _walk(text: str, base: str, roots_: list[str], depth: int) -> None:
+        nonlocal total
+        if depth > 6:
+            return
+        extra = [m.group(1) for m in _INCLUDE_SYSPATH_RE.finditer(text)]
+        roots2 = [*roots_, *[e if os.path.isabs(e) else os.path.join(base, e) for e in extra]]
+        paths: list[str] = []
+        for m in _INCLUDE_IMPORT_RE.finditer(text):
+            if m.group(1):
+                mods = [m.group(1)]
+                if m.group(1).strip(".") == "":      # `from . import a, b`: the names are modules
+                    mods = [m.group(1) + n.strip() for n in m.group(2).split(",") if n.strip() != "*"]
+                else:
+                    mods += [m.group(1).rstrip(".") + "." + n.strip() for n in m.group(2).split(",")
+                             if n.strip() not in ("", "*")]
+            else:
+                mods = [x.strip().split(" as ")[0].strip() for x in m.group(3).split(",")]
+            for mod in mods:
+                if mod:
+                    paths += _module_files(mod, base, roots2)
+        for m in _INCLUDE_IMPORT_MODULE_RE.finditer(text):
+            paths += _module_files(m.group(1), base, roots2)
+        for m in _INCLUDE_PYFILE_RE.finditer(text):
+            f = _find(m.group(1), base, roots2)
+            if f:
+                paths.append(f)
+        for f in paths:
+            f = os.path.abspath(f)
+            if f in seen or len(seen) >= _INCLUDE_MAX_FILES:
+                continue
+            seen.add(f)
+            try:
+                with open(f, encoding="utf-8", errors="replace") as fh:
+                    src = fh.read()
+            except OSError:
+                continue
+            total += len(src)
+            if total > _INCLUDE_MAX_BYTES:
+                return
+            chunks.append(src)
+            _walk(src, os.path.dirname(f), roots2, depth + 1)
+
+    _walk(code or "", roots[0], roots, 0)
+    return "\n".join(chunks)
+
+
+def _exec_pie_write_refusal(code: str, client_tag: str = "", allowlisted: bool = False,
+                            included: str = "") -> str | None:
     """Refusal for Python that WRITES properties/transforms/attachments while aimed at a PIE world
-    (any --client exec, or code that resolves a UEDPIE_ world), or None. Reads (get_*) pass."""
-    m = _EXEC_PIE_WRITE_RE.search(code or "")
+    (any --client exec, or code that resolves a UEDPIE_ world), or None. Reads (get_*) pass.
+    `allowlisted` (an exec-file script on the allowlist) narrows it to attach / rebuild calls.
+    `included` is the source of local files the script imports / exec()s, scanned with it."""
+    full = (code or "") + ("\n" + included if included else "")
+    m = (_EXEC_PIE_ATTACH_RE if allowlisted else _EXEC_PIE_WRITE_RE).search(full)
     if not m:
         return None
-    if not (client_tag or _EXEC_PIE_WORLD_RE.search(code or "")):
+    if not (client_tag or _EXEC_PIE_WORLD_RE.search(full)):
         return None
     return (f"refusing: this Python calls `{m.group(1)}(` while targeting a live PIE world. A write "
             "on a PIE component fires PostEditChange -> RerunConstructionScripts on the PIE actor "
@@ -3376,27 +4439,64 @@ def _exec_pie_write_refusal(code: str, client_tag: str = "") -> str | None:
             "The script was NOT run.")
 
 
-# NavigationSystemV1 world-context statics called with no world. Python then passes the class
-# default object as the context; the CDO has no world -> ensure `!HasAnyFlags(RF_ClassDefaultObject)`
-# [NavigationSystem.h:293] -> crash report + editor incident (2026-11-23, verify job e0072e28).
-_EXEC_NAV_CDO_RE = re.compile(
-    r"\bNavigationSystemV1\s*\.\s*(?P<fn>find_path_to_(?:location|actor)_(?:a)?synchronously|"
-    r"project_point_to_navigation|get_random_(?:reachable_)?point_in_(?:navigable_)?radius|"
-    r"k2_\w+|is_navigation_being_built(?:_or_locked)?|get_navigation_system|navigation_raycast|"
-    r"get_path_(?:cost|length))\s*\(\s*(?:\)|None\b|,)")
+# ANY `NavigationSystemV1.<static>(` call from Python while PIE is live ensures, whatever the
+# arguments. Engine PlayLevel.cpp:2296: UEditorEngine::OnScriptExecutionStart calls
+# GetWorldFromContextObject on the object ProcessEvent runs on (the class default object for a static),
+# and UNavigationSystemV1::GetWorld ensures on its CDO (`!HasAnyFlags(RF_ClassDefaultObject)`,
+# NavigationSystem.h:293) -> crash report + editor incident (2026-11-23, jobs e0072e28 / 022041e5).
+# Passing a PIE world does NOT help. The no-world spelling is refused even with no PIE (always wrong).
+from unreal_agent_player.nav_guard import (
+    EXEC_NAV_ALIAS_RE as _EXEC_NAV_ALIAS_RE,
+)
+from unreal_agent_player.nav_guard import (
+    EXEC_NAV_STATIC_RE as _EXEC_NAV_STATIC_RE,
+)
+from unreal_agent_player.nav_guard import (
+    nav_refusal_message,
+)
+
+_EXEC_NAV_NOWORLD_RE = re.compile(r"\bNavigationSystemV1\s*\.\s*[A-Za-z_]\w*\s*\(\s*(?:\)|None\b|,)")
 
 
-def _exec_nav_cdo_refusal(code: str) -> str | None:
-    """Refusal for `unreal.NavigationSystemV1.<static>(` with an empty or None world context."""
-    m = _EXEC_NAV_CDO_RE.search(code or "")
+def _exec_nav_cdo_refusal(code: str, project: str | None = None) -> str | None:
+    """Refusal for `unreal.NavigationSystemV1.<static>(` while PIE is live (any arguments, also via an
+    alias / getattr), or with an empty/None world at any time. Points at `unreal.SONavDevLibrary`."""
+    m = _EXEC_NAV_STATIC_RE.search(code or "")
     if not m:
+        if not _EXEC_NAV_ALIAS_RE.search(code or ""):
+            return None
+        fn = "<alias>"
+    else:
+        fn = m.group("fn")
+    if m is None or not _EXEC_NAV_NOWORLD_RE.search(code or ""):
+        try:
+            if not _rc_call("IsInPIE", {}, project):
+                return None
+        except (AgentError, json.JSONDecodeError):
+            return None  # editor unreachable: nothing to crash, the real call will report that
+    return nav_refusal_message(fn)
+
+
+# `MaterialEditingLibrary.get_material_property_input_node` on a property the material does not expose
+# dereferences null in the native thunk: ACCESS_VIOLATION reading 0x0 in
+# `UMaterialEditingLibrary::execGetMaterialPropertyInputNode` -> SHARED EDITOR CRASH 2026-11-29 22:41
+# (UECC-Windows-DAA299E6..._0001) when an agent looped it over every MaterialProperty value.
+_EXEC_MATPROP_CALL_RE = re.compile(r"\bget_material_property_input_node\s*\(")
+_EXEC_MATPROP_LOOP_RE = re.compile(
+    r"\bfor\b[^\n:]*\bMaterialProperty\b|\bdir\s*\(\s*(?:unreal\s*\.\s*)?MaterialProperty\b"
+    r"|\bMaterialProperty\s*\.\s*__(?:members|dict)__"
+    r"|\b(?:list|tuple|set|vars)\s*\(\s*(?:unreal\s*\.\s*)?MaterialProperty\b")
+
+
+def _exec_matprop_loop_refusal(code: str) -> str | None:
+    """Refusal for `get_material_property_input_node` driven by a loop over the MaterialProperty enum."""
+    if not _EXEC_MATPROP_CALL_RE.search(code or "") or not _EXEC_MATPROP_LOOP_RE.search(code or ""):
         return None
-    return (f"refusing: `NavigationSystemV1.{m.group('fn')}(` has no world context. Python then "
-            "invokes it on the class default object, which has no world -> ensure "
-            "`!HasAnyFlags(RF_ClassDefaultObject)` [NavigationSystem.h:293] and a crash report on "
-            "the SHARED editor (2026-11-23). Pass the PIE world as the FIRST argument "
-            "(`unreal.NavigationSystemV1.find_path_to_location_synchronously(pie_world, a, b)`), "
-            "or resolve `get_navigation_system(pie_world)` first. The script was NOT run.")
+    return ("refusing: `get_material_property_input_node` inside a loop over `MaterialProperty`. A "
+            "property the material does not expose makes the native call dereference null "
+            "(ACCESS_VIOLATION in execGetMaterialPropertyInputNode) and kills the SHARED editor "
+            "(2026-11-29 22:41). Call it only for the specific properties this material is known to "
+            "use (e.g. MP_BASE_COLOR, MP_NORMAL), one explicit call each. The script was NOT run.")
 
 
 def _exec_travel_refusal(code: str) -> str | None:
@@ -3417,6 +4517,12 @@ def _net_emulation_refusal(text: str, project: str | None, *, scan: bool) -> str
     PIE/game world is live: the engine asserts in HandleInvalidWorldContext and the SHARED editor
     dies (2026-11-15). `scan` searches inside Python text; otherwise `text` is the command."""
     from unreal_agent_player.tools import console as _console
+    tgt = _RC_TARGET[0]
+    if tgt and tgt.get("role") == "game":
+        # A standalone -game client always has its game world and no editor to take down. The
+        # PIE check below asks the EDITOR (or 404s on the runtime preset): the wrong process.
+        # The runtime subsystem answers "ERROR: No active game world" if it has none.
+        return None
     rx = _console.NET_EMULATION_SCAN_RE if scan else _console._WORLD_COMMAND_RE
     if not rx.search(text or ""):
         return None
@@ -3429,7 +4535,7 @@ def _net_emulation_refusal(text: str, project: str | None, *, scan: bool) -> str
 
 
 _LEVEL_OPEN_TIMEOUT = 180.0
-_LEVEL_POLL_PROBE_TIMEOUT = 3.0
+_LEVEL_POLL_PROBE_TIMEOUT = 8.0  # 3.0 -> abandoned polls -> editor socket_send_failure Error
 
 
 def _level_open(args) -> dict:
@@ -3608,6 +4714,10 @@ PLAY-IN-EDITOR
                                   --timeout / $UAP_PIE_START_TIMEOUT) it FAILS and says the
                                   session may still be queued -- never a cheerful ok.
                                   (Version-correct; do NOT use PlayWorldEditorSubsystem.)
+                                  Flat PIE also places a standing HEAD (170 cm, every client,
+                                  kept across respawn) so a VR pawn's camera is not on the floor;
+                                  --head-height CM / $UAP_HEAD_HEIGHT, --no-head, or override with
+                                  `uap xr pose head`.
   uap pie start --no-wait         fire-and-forget: return as soon as the session is QUEUED
                                   (queued:true, confirmed:false). The world does NOT exist when it
                                   returns -- follow with `pie wait` and never end a turn on it.
@@ -3639,6 +4749,8 @@ MULTI-AGENT COORDINATION (several agents sharing one editor; see docs/agent-coor
                                             owning CL; editor_up:true = the compile preflight
                                             stopped it and nobody lost the editor).
                                             still_waiting = call again, nothing is lost.
+  uap rebuild cancel --agent <tok> [--request <id>]   withdraw a stale request; none left = no restart
+                                            (not possible once its restart is running)
   uap rebuild status                        pending requests, runner, last runs
   Editor-touching verbs auto-wait through another agent's rebuild (block then resume, not fail).
   uap lease status                          who holds the editor + why (and their --task)
@@ -3684,9 +4796,20 @@ DRIVE + OBSERVE
                                   `coercion.guessed`, those types were inferred from your text:
                                   pass them as one JSON object instead --
                                   uap rc <Func> '{"Name": "value"}'
+  uap console <command...>        run a console command in the game world (no Python); same as
+                                  `uap rc ExecuteConsoleCommand Command="<command>"`
   uap exec "<python>"             run `import unreal; ...` in the editor (escape hatch)
   uap read-ui                     dump on-screen UMG: [{text, x, y}, ...] + focused
+                                  A hit means the widget EXISTS and its own visibility is on, NOT
+                                  that it is drawn: a widget inside a Collapsed/Hidden parent can
+                                  still be listed, at the x/y it last had. Never conclude "the
+                                  panel is still showing" (or "hidden") from read-ui alone --
+                                  confirm with `uap screenshot` [17tm466fdp7]
   uap click "<label>"             click an on-screen UMG element by its visible text
+                                  (Accept / Accept all / Decline all / Remove / Block on a
+                                  friends / requests / party / crew screen is REFUSED unless
+                                  --seeded-ids <id,id> names every fake row on screen: those
+                                  buttons change a real account)
   uap tab "<TabId>"               select a CommonUI tab by id (menus are tab-driven)
   uap nav up|down|left|right|accept|back   move UI focus / activate (Slate nav path)
   uap screenshot <file>           capture composited game+UMG frame (needs live PIE)
@@ -3694,6 +4817,11 @@ DRIVE + OBSERVE
                                   capture a STANDALONE -game client's window (PrintWindow; works
                                   unfocused/paused), stamped with its process/project/context;
                                   blank frames refused; counts as pass proof for its project
+  uap device screenshot <abs.png> --quest <adb-serial> | --frame <ssh-host>
+                                  capture a HEADSET build (Quest adb screencap / Frame ssh) with
+                                  verified provenance (source=device:quest:<serial>, time,
+                                  foreground app); counts as pass proof. Same via
+                                  `uap report screenshot --source device:quest:<serial>`
   uap helpers [--grep RE] [--names]   list the project's test helpers with their arg schemas
 
 LEVEL (change the open map SAFELY -- never load_level from `uap exec`)
@@ -3719,6 +4847,12 @@ PIE WRITES FROM EXEC (refused -- CRASH-0BD72FF1, 2026-11-23)
   RerunConstructionScripts on the PIE actor and asserts the SHARED editor when items are attached.
   Use `uap input`, `uap xr pose`, or a game dev console command. Reads (get_*) are fine.
   Rare, understood case only: --allow-pie-writes (prints a loud warning to stderr).
+  Move the PIE pawn with `uap pawn teleport <x> <y> <z> [--yaw D] [--player N]` or
+  `uap pawn place <actor> --dist CM [--bearing D]` (in-engine K2_TeleportTo, PIE world only, logged).
+  Move ANY PIE actor (e.g. a janitor between floors): `uap actor teleport <name|label|class> --x --y --z
+  [--yaw D] [--world server|client] [--all]` (in-engine, stops the actor's movement + AI path, logged).
+  Allowlist: `exec-file` of Scripts/GripView/gv_rig.py (Grip View's rig) may write; more scripts via
+  $UAP_PIE_WRITE_ALLOW (path suffixes). attach_* / rerun_construction_scripts stay refused there.
 
 SUSTAINED INPUT (a single injected event CANNOT drive locomotion -- see below)
   uap input hold <Key> --seconds N     hold a digital key; returns at once, held in-engine
@@ -3975,14 +5109,15 @@ VERBS (uap help <verb>)
   report start|assert|note|screenshot|diag|finish     the verification record
   pie start|stop|wait            play-in-editor; start blocks until the world is live
   lease acquire|wait|release|status|heartbeat|machine-status|machine-release
-  rebuild request|wait|status    one shared editor restart
+  rebuild request|wait|cancel|status  one shared restart
   exec "<py>" | exec-file <p>    Python in the editor (read state; never drive RPCs from it)
                                   --client N runs it against client N's PIE world (UAP_WORLD, UAP_CLIENT;
                                   get_game_world() too); a missing client is REFUSED, never the host
   level open <map> | level current   change/read the open level; never load_level via exec
   rc <Func> k=v ...              a plugin UFUNCTION over Remote Control
   read-ui | click <text> | tab <id> | nav <dir>     on-screen UMG / CommonUI
-  screenshot <abs.png> [--window <client>]          3D + UI composite; standalone clients
+  screenshot <abs.png> [--window <client>]   3D + UI composite
+  device screenshot <png> --quest|--frame
   input hold|axis|release|status|mouse              sustained / analog / mouse input
   sample start|read|stop         per-frame property series, --name for several at once
   log cursor|tail|since          editor log ring; --grep, cursor-based sweeps
@@ -4027,10 +5162,10 @@ _HELP_SECTIONS = {
     "rebuild": ("MULTI-AGENT COORDINATION",),
     "machine": ("TWO PROJECTS",),
     "rc": ("DRIVE + OBSERVE",), "exec": ("DRIVE + OBSERVE",),
-    "exec-file": ("DRIVE + OBSERVE",), "read-ui": ("DRIVE + OBSERVE",),
+    "exec-file": ("DRIVE + OBSERVE",), "read-ui": ("DRIVE + OBSERVE",), "stat": ("DRIVE + OBSERVE",),
     "click": ("DRIVE + OBSERVE",), "tab": ("DRIVE + OBSERVE",), "nav": ("DRIVE + OBSERVE",),
     "screenshot": ("DRIVE + OBSERVE",), "helpers": ("DRIVE + OBSERVE",),
-    "viewport": ("DRIVE + OBSERVE",),
+    "viewport": ("DRIVE + OBSERVE",), "device": ("DRIVE + OBSERVE",),
     "level": ("LEVEL (",),
     "instances": ("DRIVE + OBSERVE", "FLAGS:"),
     "input": ("SUSTAINED INPUT", "MOUSE"),
@@ -4081,9 +5216,9 @@ def _help(args) -> int:
 
 
 # Editor-touching verbs auto-wait while another agent is rebuilding this editor (see main()).
-_REBUILD_GUARDED = {"status", "rc", "exec", "exec-file", "pie", "level",
-                    "read-ui", "click", "tab", "nav", "screenshot", "viewport",
-                    "input", "xr", "sample", "log", "helpers"}
+_REBUILD_GUARDED = {"status", "rc", "rc-batch", "exec", "exec-file", "pie", "level",
+                    "read-ui", "click", "tab", "nav", "stat", "screenshot", "viewport",
+                    "input", "xr", "pawn", "actor", "sample", "log", "helpers"}
 
 # ...and additionally wait out ANY other agent's exclusive lease (pie / level / rebuild).
 # `status` is deliberately exempt: it is the health probe you reach for WHILE diagnosing a
@@ -4102,7 +5237,7 @@ _LEASE_GUARDED = _REBUILD_GUARDED - {"status"}
 # behaviour change than the clash being fixed. They remain governed by the per-project lease --
 # except for the `rc` functions and `exec` Python that ARE one of these verbs by another name
 # (start / stop PIE, inject input); see `_machine_guard`.
-_MACHINE_GUARDED = {"pie", "input", "xr", "screenshot", "click", "tab", "nav", "read-ui"}
+_MACHINE_GUARDED = {"pie", "input", "xr", "pawn", "actor", "screenshot", "click", "tab", "nav", "read-ui"}
 
 # `uap rc <func>` reaches the same plugin verbs the guarded verbs use, so the functions that start
 # PIE, stop it, or inject input / need the foreground are gated exactly like `pie start`,
@@ -4112,6 +5247,7 @@ _RC_PIE_STOP = {"StopPIE", "StopPIEEx"}
 _RC_FOREGROUND = {"InjectKey", "InjectAxis", "InjectGamepad", "InjectMouseButton",
                   "InjectMouseMove", "SetMousePosition", "ClickMouse", "HoldKey", "HoldAxis",
                   "InjectXRButton", "InjectXRControllerPose", "NavigateUI", "SelectTab",
+                  "PressKeySlate", "HoldKeySlate",
                   "CaptureViewportWithUI", "CaptureLevelViewport", "DumpViewportUI"}
 
 # `uap exec` / `exec-file` stay ungated (they are the generic transport), EXCEPT for Python that
@@ -4278,11 +5414,25 @@ def _lease_inner(args) -> int:
             res["machine_refreshed"] = False
     else:  # status
         res = _coord.status(proj)
+        # A note on disk is the cheap precondition; only then pay for the RC probe, so a healthy
+        # editor never makes `lease status` slower.
+        _attach_down_note(res, only_if=lambda: _editor_unreachable_quick(proj))
         # Contention is only legible with both scopes side by side: "my project lease is free"
         # explains nothing when what is actually blocking you is the other project's PIE.
         res["machine"] = _coord.machine_status()
     _emit(res)
     return 0 if res.get("ok", True) else 1
+
+
+def _editor_unreachable_quick(project) -> bool:
+    """True when the editor's RC does not answer (reuses the quick `status` probe)."""
+    try:
+        _status_probe(project)
+        return False
+    except AgentError:
+        return True
+    except Exception:
+        return False
 
 
 def _rebuild(args) -> int:
@@ -4300,6 +5450,8 @@ def _rebuild(args) -> int:
             mb = _max_block(args)
             secs = args.seconds if args.seconds is not None else (mb if mb is not None else 110.0)
             res = _rb.wait(proj, agent=agent, seconds=secs)
+        elif cmd == "cancel":
+            res = _rb.cancel(proj, agent=agent, request_id=getattr(args, "request", "") or "")
         elif cmd == "status":
             res = _rb.status(proj)
         else:
@@ -4431,8 +5583,13 @@ def build_parser() -> argparse.ArgumentParser:
     # --project (shared parent) selects the editor these diagnostics are read from, via exec.
     rd.set_defaults(func=_report_diag)
     rsh = rep.add_parser("screenshot", parents=[common])
-    rsh.add_argument("file")
+    rsh.add_argument("file", nargs="?", default=None)
     rsh.add_argument("--caption", default="")
+    rsh.add_argument("--source", default=None, metavar="device:quest:SERIAL|device:frame:HOST",
+                     help="uap captures from that device itself (adb screencap / ssh) and stamps "
+                          "it as the source, which counts as pass proof. Only a device spec uap "
+                          "then verifies by capturing is accepted; a hand-typed source cannot "
+                          "be recorded. <file> = where to save (default: the report folder)")
     rsh.set_defaults(func=_report_screenshot)
     rf = rep.add_parser("finish", parents=[common])
     rf.add_argument("verdict", choices=["pass", "fail"])
@@ -4462,6 +5619,22 @@ def build_parser() -> argparse.ArgumentParser:
                      help="key=value pairs (e.g. Command=stat fps KeyName=E bPressed=true) "
                           "or a single JSON object")
     rcp.set_defaults(func=_rc)
+    con = sub.add_parser("console", parents=[proj],
+                         help="run one console command in the game world (no Python; "
+                              "= rc ExecuteConsoleCommand); --client N picks a PIE client")
+    con.add_argument("console_cmd", nargs="+", help="the console command, e.g. stat fps")
+    con.set_defaults(func=_console)
+    netp = sub.add_parser("net", parents=[proj],
+                          help="net emulation on the game world: lag <ms> | loss <pct> | timeout | off "
+                               "(a standalone -game client via --instance pid:N)")
+    netp.add_argument("net_verb", choices=sorted(_NET_VERBS))
+    netp.add_argument("net_value", nargs="?", type=int, default=None)
+    netp.set_defaults(func=_net)
+    rcb = sub.add_parser("rc-batch", parents=[proj],
+                         help="run several console commands in ONE engine frame "
+                              "(one Remote Control /remote/batch PUT)")
+    rcb.add_argument("commands", nargs="+", help="console commands, one per argument")
+    rcb.set_defaults(func=_rc_batch)
     inst = sub.add_parser("instances", parents=[proj],
                           help="list every Unreal process answering remote-exec discovery "
                                "(editor vs -game client), and which one verbs will target")
@@ -4475,6 +5648,16 @@ def build_parser() -> argparse.ArgumentParser:
                     help="run Python that writes properties/transforms/attachments on a live PIE "
                          "world (set_editor_property, set_actor_*, k2_set_*, attach_to_*). Refused by "
                          "default: it crashed the shared editor (0BD72FF1). Prints a loud warning.")
+    ex.add_argument("--allow-pie-transition", action="store_true", default=False,
+                    help="run even while PIE is starting/stopping. Refused by default (waits up to "
+                         "$UAP_PIE_TRANSITION_WAIT, 30s): editor Python during a PIE transition "
+                         "crashes the shared editor (TaskGraph RecursionGuard).")
+    ex.add_argument("--defer", action="store_true", default=False,
+                    help="treat CODE as a CONSOLE command (e.g. `ke <actor> <func>`) and queue it for the "
+                         "next game tick in the --client world (default client 0), OUTSIDE the Python "
+                         "script guard, so Server RPCs it triggers go over the network. Python cannot be "
+                         "deferred this way. exec warns (EXEC_NET_LOCAL) when plain Python runs in a "
+                         "non-Standalone world, because its RPCs run locally.")
     ex.set_defaults(func=_exec)
     exf = sub.add_parser("exec-file", parents=[proj])
     exf.add_argument("path")
@@ -4485,6 +5668,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="run Python that writes properties/transforms/attachments on a live PIE "
                          "world (set_editor_property, set_actor_*, k2_set_*, attach_to_*). Refused by "
                          "default: it crashed the shared editor (0BD72FF1). Prints a loud warning.")
+    exf.add_argument("--allow-pie-transition", action="store_true", default=False,
+                    help="run even while PIE is starting/stopping. Refused by default (waits up to "
+                         "$UAP_PIE_TRANSITION_WAIT, 30s): editor Python during a PIE transition "
+                         "crashes the shared editor (TaskGraph RecursionGuard).")
     exf.set_defaults(func=_exec_file)
     lv = sub.add_parser("level", help="open / read the editor level SAFELY (never load_level from Python)")
     lvs = lv.add_subparsers(dest="level_cmd", required=True)
@@ -4530,6 +5717,13 @@ def build_parser() -> argparse.ArgumentParser:
                          "$UAP_PIE_START_TIMEOUT). A normal start is 1-5s. On timeout the verb "
                          "FAILS and says the session may still be queued, rather than acking a "
                          "start that has not happened.")
+    ps.add_argument("--no-head", dest="no_head", action="store_true",
+                    help="do not place the default standing head. A VR pawn in flat PIE has no "
+                         "HMD, so its camera would sit on the floor; by default `pie start` puts "
+                         "the head at eye height (every client, kept across respawn).")
+    ps.add_argument("--head-height", dest="head_height", type=float, default=None,
+                    help="eye height of the default head, tracking-space cm "
+                         "(default 170, $UAP_HEAD_HEIGHT)")
     ps.set_defaults(func=_pie)
     pst = pie.add_parser("stop", parents=[proj])
     pst.add_argument("--timeout", type=float, default=None,
@@ -4541,10 +5735,21 @@ def build_parser() -> argparse.ArgumentParser:
     pw.add_argument("seconds", type=float, help="max seconds to wait for PIE to be live")
     pw.set_defaults(func=_pie)
 
-    ru = sub.add_parser("read-ui", parents=[proj])
+    ru = sub.add_parser("read-ui", parents=[proj],
+                        help="list on-screen text: UMG widgets plus code-built Slate (source:slate)")
     ru.set_defaults(func=_read_ui)
+    stt = sub.add_parser("stat", parents=[proj],
+                         help="read a perf stat group: unit|fps|gpu|draw|rhi (rhi = draw calls + "
+                              "primitives of the last frame; 'unavailable', never 0, if not compiled in)")
+    stt.add_argument("group", help="unit | fps | gpu | draw | rhi")
+    stt.set_defaults(func=_stat)
     cl = sub.add_parser("click", parents=[proj], help="click an on-screen UMG element by its text")
     cl.add_argument("label", help="visible text of the element to click")
+    cl.add_argument("--seeded-ids", dest="seeded_ids", default=None, metavar="ID,ID",
+                    help="REQUIRED to click Accept / Accept all / Decline all / Remove / Block on "
+                         "a social screen (friends, requests, party, crew): every fake id your "
+                         "test seeded. The click goes out only when the frame shows all of them "
+                         "and no extra row; otherwise it is refused and nothing is sent")
     cl.set_defaults(func=_click)
     tb = sub.add_parser("tab", parents=[proj], help="select a CommonUI tab by its id")
     tb.add_argument("tab_id")
@@ -4588,6 +5793,18 @@ def build_parser() -> argparse.ArgumentParser:
     _add_level_pose_args(vpp)
     vpp.set_defaults(func=_viewport)
 
+    def _add_slate_key_args(p):
+        p.add_argument("--slate", action="store_true",
+                       help="send the key through SLATE (FSlateApplication::ProcessKeyDownEvent), "
+                            "like a real keypress: Slate input pre-processors (IInputProcessor) and "
+                            "the focused widget's NativeOnPreviewKeyDown / NativeOnKeyDown see it. "
+                            "Without it the key takes the game-viewport route, BELOW Slate, which "
+                            "only gameplay / Enhanced Input sees. Refused unless the Slate user's "
+                            "focus is inside the target client's game viewport")
+        p.add_argument("--user", type=int, default=None, metavar="N",
+                       help="with --slate: stamp Slate user N (default: the user whose focus holds "
+                            "the game viewport). Refused loudly if Slate has no user N")
+
     # Sustained input. The plugin re-asserts the input every frame in-engine for the duration,
     # which is the only way to hold anything across a ~1s CLI round-trip -- and the only way to
     # drive an analog stick at all, since a real stick re-sends its value every frame.
@@ -4605,7 +5822,22 @@ def build_parser() -> argparse.ArgumentParser:
                          "axes at once). Without it a hold on a DIFFERENT key while another is "
                          "still running is refused, because back-to-back holds used to overlap "
                          "silently and the pawn kept moving after the caller thought it stopped")
+    _add_slate_key_args(ih)
     ih.set_defaults(func=_input)
+    # One key press, on either route [17tm467crcd]. Without --slate it is InjectKey down + up (the
+    # game-viewport route, below Slate); with --slate it enters FSlateApplication like a real key.
+    ik = inps.add_parser("key", parents=[proj],
+                         help="press a key once (down + up); --slate sends it through Slate so "
+                              "input pre-processors and focused widgets see it; --seconds N holds")
+    ik.add_argument("key", help="FKey name, e.g. M / Escape / Enter / SpaceBar / Gamepad_FaceButton_Bottom")
+    ik.add_argument("--seconds", type=float, default=None, metavar="N",
+                    help="HOLD instead of a single press (same as `input hold`, incl. --wait and "
+                         "--overlap); on the Slate route the hold auto-repeats at the OS cadence")
+    ik.add_argument("--wait", action="store_true", help="with --seconds: block until the hold expires")
+    ik.add_argument("--overlap", action="store_true",
+                    help="with --seconds: allow it to run alongside another hold")
+    _add_slate_key_args(ik)
+    ik.set_defaults(func=_input)
     ia = inps.add_parser("axis", parents=[proj],
                          help="drive an analog axis FKey for N seconds (VR/gamepad sticks)")
     ia.add_argument("key", help="axis FKey, e.g. OculusTouch_Left_Thumbstick_Y or Gamepad_LeftY")
@@ -4633,6 +5865,10 @@ def build_parser() -> argparse.ArgumentParser:
     iact.add_argument("value", type=float, nargs="?", default=1.0,
                       help="action value (bool actions: >0.5 = pressed). One injection lasts one "
                            "input tick; feed 0 after to release / re-arm an edge gate")
+    iact.add_argument("--seconds", type=float, default=None, metavar="S",
+                      help="HOLD the value: re-inject every engine tick in-engine for S seconds, then "
+                           "inject 0. Needed for locomotion (ControllerMovementLeft/Right): a single "
+                           "injection lasts one tick and walks 0 cm")
     iact.set_defaults(func=_input)
     ir = inps.add_parser("release", parents=[proj],
                          help="end ONE named hold early (--all: every hold + flush, recovery)")
@@ -4735,6 +5971,65 @@ def build_parser() -> argparse.ArgumentParser:
                              f"sends the _Click with the axis once it passes {_XR_CLICK_THRESHOLD})")
         xg.set_defaults(func=_xr)
 
+    # PIE pawn placement: the PIE-safe way to put the pawn next to a test object.
+    dv = sub.add_parser("device", help="screenshot a headset build (Quest over adb, Frame over ssh) "
+                                       "with verified provenance")
+    dvs = dv.add_subparsers(dest="device_cmd", required=True)
+    dvsh = dvs.add_parser("screenshot", parents=[proj],
+                          help="capture the device screen itself, stamp source=device:..., attach "
+                               "to the report; counts as pass proof")
+    dvsh.add_argument("file", help="absolute .png path to write")
+    dvsh.add_argument("--quest", default=None, metavar="SERIAL", help="adb serial (adb exec-out screencap)")
+    dvsh.add_argument("--frame", default=None, metavar="HOST",
+                      help="ssh host of the Steam Frame (grim; override with $UAP_FRAME_SHOT_CMD)")
+    dvsh.add_argument("--caption", default="")
+    dvsh.set_defaults(func=_device)
+    gm = sub.add_parser("game", help="control a standalone -game client (needs --instance)")
+    gms = gm.add_subparsers(dest="game_cmd", required=True)
+    gc = gms.add_parser("close", parents=[proj],
+                        help="close the client's window in-engine (RequestDestroyWindow, the path a "
+                             "player's X takes); no OS input, no activation")
+    gc.add_argument("--window", action="store_true", help="accepted for clarity; the window is what closes")
+    gc.set_defaults(func=_game)
+    pw = sub.add_parser("pawn", help="move the PIE pawn in-engine (teleport / place next to an actor)")
+    pws = pw.add_subparsers(dest="pawn_cmd", required=True)
+    pt = pws.add_parser("teleport", parents=[proj],
+                        help="teleport the PIE pawn to world x y z (cm); optional --yaw faces it. "
+                             "PIE world only; no property write (safe vs the exec PIE-write guard)")
+    pt.add_argument("x", type=float)
+    pt.add_argument("y", type=float)
+    pt.add_argument("z", type=float)
+    pt.add_argument("--yaw", type=float, default=None, help="world yaw in degrees (pawn + control rotation)")
+    pt.add_argument("--player", type=int, default=0, help="player controller index (default 0)")
+    pt.set_defaults(func=_pawn)
+    pp = pws.add_parser("place", parents=[proj],
+                        help="put the PIE pawn --dist cm from an actor (name/label), facing it; "
+                             "keeps the pawn's current height")
+    pp.add_argument("actor", help="actor name or label (unique match)")
+    pp.add_argument("--dist", type=float, required=True, help="horizontal distance to the actor, cm")
+    pp.add_argument("--bearing", type=float, default=180.0,
+                    help="world direction FROM the actor TO the pawn, degrees (0 = +X, 90 = +Y; default 180)")
+    pp.add_argument("--player", type=int, default=0, help="player controller index (default 0)")
+    pp.set_defaults(func=_pawn)
+
+    # Any-actor teleport: the PIE-safe way to move a janitor / prop / AI between floors.
+    ac = sub.add_parser("actor", help="move ANY PIE actor in-engine (teleport)")
+    acs = ac.add_subparsers(dest="actor_cmd", required=True)
+    at = acs.add_parser("teleport", parents=[proj],
+                        help="teleport an actor (name, label or class) of the PIE world to --x/--y/--z "
+                             "(omitted axes keep their value); stops its movement + AI path. "
+                             "No property write (safe vs the exec PIE-write guard)")
+    at.add_argument("actor", help="actor name, label or class (e.g. BP_Janitor_C); must match one actor unless --all")
+    at.add_argument("--x", type=float, default=None, help="world X, cm")
+    at.add_argument("--y", type=float, default=None, help="world Y, cm")
+    at.add_argument("--z", type=float, default=None, help="world Z, cm")
+    at.add_argument("--yaw", type=float, default=None, help="world yaw in degrees")
+    at.add_argument("--world", choices=("server", "client"), default="server",
+                    help="server = the listen-server world (PIE client 0, default); client = --client N's "
+                         "world (default 1)")
+    at.add_argument("--all", action="store_true", default=False, help="move every actor that matches")
+    at.set_defaults(func=_actor)
+
     # Mouse position inside a CAPTURED viewport. Not a hold -- a position, which is a different
     # problem: while PIE holds the mouse the pointer cannot be moved at all (Win32 SetCursorPos
     # and FSlateApplication::SetCursorPos are both inert), so the plugin stamps the position
@@ -4818,13 +6113,16 @@ def build_parser() -> argparse.ArgumentParser:
                         choices=["Fatal", "Error", "Warning", "Display", "Log",
                                  "Verbose", "VeryVerbose"],
                         help="minimum verbosity to include (default Log)")
-        lp.add_argument("--since", type=int, default=0,
-                        help="cursor from a previous call (required for `log since`)")
+        lp.add_argument("--since", type=_parse_log_cursor, default=0,
+                        help="cursor from a previous call (required for `log since`); also "
+                             "accepts the JSON `log cursor` prints, or '-' for stdin")
         if name == "since":
             # Positional form too -- `uap log since 42` is what the docs show and what reads
             # naturally; only accepting --since made the documented incantation an error.
-            lp.add_argument("cursor", type=int, nargs="?", default=None,
-                            help="cursor from `uap log cursor` (same as --since)")
+            lp.add_argument("cursor", type=_parse_log_cursor, nargs="?", default=None,
+                            help="cursor from `uap log cursor`: a bare integer, that command's "
+                                 "JSON output, or '-' to read either from stdin "
+                                 "(same as --since)")
         if name == "tail":
             # Same trap, other verb: `uap log tail 400` died with "unrecognized arguments: 400"
             # and required `--lines 400`. `since` already accepted its positional; this did not,
@@ -4832,9 +6130,11 @@ def build_parser() -> argparse.ArgumentParser:
             lp.add_argument("count", type=int, nargs="?", default=None,
                             help="how many lines (same as --lines)")
         lp.set_defaults(func=_log)
-    lgs.add_parser("cursor", parents=[proj],
-                   help="current log cursor -- grab one BEFORE driving the condition"
-                   ).set_defaults(func=_log)
+    lc = lgs.add_parser("cursor", parents=[proj],
+                        help="current log cursor -- grab one BEFORE driving the condition")
+    lc.add_argument("--raw", action="store_true",
+                    help="print only the bare integer (for `$(uap log cursor --raw)`)")
+    lc.set_defaults(func=_log)
 
     hp = sub.add_parser("helpers", parents=[proj],
                         help="list the project's test helpers (names + arg schemas)")
@@ -4927,6 +6227,12 @@ def build_parser() -> argparse.ArgumentParser:
                      help="max seconds to block this call (default --max-block, $UAP_MAX_BLOCK, "
                           "else 110). still_waiting = call again; nothing is lost.")
     rbw.set_defaults(func=_rebuild)
+    rbc = rbs.add_parser("cancel", parents=[proj],
+                         help="withdraw your pending rebuild request(s) from the next batch; no "
+                              "request left = no restart")
+    rbc.add_argument("--request", default="", help="only this request id (default: all of "
+                                                    "--agent's pending requests)")
+    rbc.set_defaults(func=_rebuild)
     rbs.add_parser("status", parents=[proj],
                    help="pending requests, the runner, the last runs").set_defaults(func=_rebuild)
     rbv = rbs.add_parser("serve", parents=[proj],
@@ -5009,6 +6315,18 @@ def _batch_run_step(args) -> int:
     return _run_parsed(args)
 
 
+BATCH_STEP_TIMEOUT_DEFAULT = 60.0
+
+
+def _batch_step_timeout() -> float:
+    """Per-step wall limit in seconds: $UAP_BATCH_STEP_TIMEOUT, default 60."""
+    try:
+        val = float(os.environ.get("UAP_BATCH_STEP_TIMEOUT", ""))
+        return val if val > 0 else BATCH_STEP_TIMEOUT_DEFAULT
+    except ValueError:
+        return BATCH_STEP_TIMEOUT_DEFAULT
+
+
 def _batch(args) -> int:
     parser = build_parser()
     try:
@@ -5033,19 +6351,41 @@ def _batch(args) -> int:
             argv = [*argv, "--agent", args.agent]
         if "--task" not in argv and getattr(args, "task_label", None):
             argv = [*argv, "--task", args.task_label]
+        for flag in ("--instance", "--client"):
+            val = getattr(args, flag[2:], None)
+            if val and flag not in argv:
+                argv = [*argv, flag, str(val)]
         for flag in ("--brief", "--full"):
             if getattr(args, flag[2:], False) and flag not in argv:
                 argv = [*argv, flag]
         step: dict = {"step": i + 1, "argv": argv}
         buf = io.StringIO()
-        try:
-            with contextlib.redirect_stdout(buf):
-                code = _batch_run_step(parser.parse_args(_glue_negative_vectors(list(argv))))
-        except SystemExit as exc:            # argparse refused the step's own arguments
-            code = int(exc.code or 2)
-        except Exception as exc:             # a bad step must not kill the whole batch
-            code = 1
-            step["error"] = str(exc)
+        box: dict = {}
+
+        def _work(argv=argv, box=box):
+            try:
+                box["code"] = _batch_run_step(parser.parse_args(_glue_negative_vectors(list(argv))))
+            except SystemExit as exc:        # argparse refused the step's own arguments
+                box["code"] = int(exc.code or 2)
+            except Exception as exc:         # a bad step must not kill the whole batch
+                box["code"] = 1
+                box["error"] = str(exc)
+
+        # stdout is redirected here in the main thread (process-global), the step runs in a
+        # daemon thread so a step stuck on a lease wait cannot hang the whole batch.
+        with contextlib.redirect_stdout(buf):
+            worker = threading.Thread(target=_work, daemon=True)
+            worker.start()
+            worker.join(_batch_step_timeout())
+        if worker.is_alive():
+            code = 124
+            step["error"] = (f"step {i + 1} ({' '.join(argv)}) timed out after "
+                             f"{_batch_step_timeout():g}s (UAP_BATCH_STEP_TIMEOUT); "
+                             "it likely waited on an editor lease or an unreachable target")
+        else:
+            code = box.get("code", 1)
+            if "error" in box:
+                step["error"] = box["error"]
         out = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
         step["exit_code"] = code
         step["seconds"] = round(time.monotonic() - t0, 2)
@@ -5317,6 +6657,13 @@ def main(argv: list[str] | None = None) -> int:
     t_start = time.time()
     m0 = time.monotonic()
     _TIMING["guard_ms"] = 0.0
+    # Windows consoles/pipes default to cp1252; Unreal logs carry non-ASCII text and printing
+    # it raised UnicodeEncodeError/OSError. Never crash on output encoding.
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     out = _CountingOut(sys.stdout)
     sys.stdout = out
     args = None
@@ -5346,6 +6693,10 @@ def _run_parsed(args) -> int:
             _INSTANCE_TARGET[0] = _resolve_instance_target(args.instance, getattr(args, "project", None))
         except AgentError as exc:
             _emit(_err(exc))
+            return 1
+        refusal = _editor_only_refusal(cmd, args.instance, _INSTANCE_TARGET[0])
+        if refusal is not None:
+            _emit(_err(refusal))
             return 1
     project = getattr(args, "project", "") or _env_project()
     # `screenshot --window` captures a standalone game client from the OS side. It touches no

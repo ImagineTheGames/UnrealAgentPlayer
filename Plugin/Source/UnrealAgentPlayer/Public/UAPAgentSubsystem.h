@@ -91,6 +91,15 @@ public:
     UFUNCTION(BlueprintCallable, Category="Agent|PIE")
     bool IsPIEInProgress() const;
 
+    // The PIE TRANSITION state, for the CLI's exec guard: "idle" | "starting" | "live" | "stopping".
+    // "starting" = a start is queued OR PreBeginPIE has fired and PostPIEStarted has not;
+    // "stopping" = an end-play is queued OR PrePIEEnded has fired and EndPIE has not. An editor
+    // Python call (`uap exec`) that lands in either transition re-enters TaskGraph and crashes
+    // the shared editor [17tm466kmjv], so `uap exec` refuses with PIE_TRANSITION_BUSY and retries.
+    // Cheap, read-only, touches no world.
+    UFUNCTION(BlueprintCallable, Category="Agent|PIE")
+    FString GetPIETransitionState() const;
+
     UFUNCTION(BlueprintCallable, Category="Agent|Log")
     int64 GetLogCursor() const;
 
@@ -175,6 +184,24 @@ public:
     // {"ok":true,"key":..,"released":N,"was_held":bool,"forced":bool,"down_before":bool}
     UFUNCTION(BlueprintCallable, Category="Agent|Input")
     FString ReleaseHeldInput(FString KeyName, FString Client);
+
+    // SLATE KEY ROUTE [17tm467crcd]. InjectKey/HoldKey enter at UGameViewportClient::InputKey,
+    // BELOW Slate, so an input pre-processor (IInputProcessor::HandleKeyDownEvent) and a focused
+    // widget's NativeOnPreviewKeyDown / NativeOnKeyDown never see them. These enter at
+    // FSlateApplication::ProcessKeyDownEvent / ProcessKeyUpEvent, where a real key does. SlateUser
+    // as on InjectAxis ("" = resolve). REFUSED (nothing sent) when that user's focus is not inside
+    // the target client's game viewport (it would land on an editor widget or a sibling client),
+    // and for Client "all". Key events only, no character event (no text-box typing).
+    // PressKeySlate = down + up in one call; HoldKeySlate = down, OS-cadence repeats, up after
+    // Seconds -- in the hold registry, so GetHeldInput / ReleaseHeldInput cover it and the KeyUp
+    // is sent on every exit including PIE ending.
+    // {"ok":true,"key","action","route":"slate","user_index","handled","up_handled","focus","pressed":true}
+    // {"ok":false,"key","error","pressed":false}
+    UFUNCTION(BlueprintCallable, Category="Agent|Input")
+    FString PressKeySlate(FString KeyName, FString SlateUser, FString Client);
+
+    UFUNCTION(BlueprintCallable, Category="Agent|Input")
+    FString HoldKeySlate(FString KeyName, float Seconds, FString SlateUser, FString Client);
 
     // JSON: {"ok":true,"held":[{key, analog, value, remaining_seconds, down}]}. `down` is
     // engine ground truth; if it disagrees with the registry, use ReleaseHeldInput("").
@@ -339,6 +366,8 @@ private:
     bool bPriorThrottleSetting = true;
 
     EAgentPIEPhase CurrentPhase = EAgentPIEPhase::NotPlaying;
+    // True from PreBeginPIE until PostPIEStarted / EndPIE / CancelPIE (see GetPIETransitionState).
+    bool bPIEStarting = false;
     double PIEStartTimeSeconds = 0.0;
 
     FDelegateHandle HPreBeginPIE;

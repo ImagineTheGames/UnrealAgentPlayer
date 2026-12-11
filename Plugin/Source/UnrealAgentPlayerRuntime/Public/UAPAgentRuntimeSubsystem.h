@@ -28,6 +28,15 @@ public:
     // value arrives zero-initialised, and "" is the only value that survives that as "default".
     // In-engine only - it never raises, focuses or sends OS input to a window. [17tm466z4a6]
     // ListClients JSON: {"ok":true,"clients":[{client, world, net_mode, default, accepts_input, window_title, pawn}]}
+    // Close a standalone `-game` client's top-level window IN-ENGINE, the path a player's X takes:
+    // SWindow::RequestDestroyWindow on the game viewport's window, run from a game-thread ticker on
+    // the NEXT tick (so the RemoteControl reply is sent before the process starts to exit).
+    // JSON {"ok","window_title","scheduled"}. Refuses inside the editor (`uap pie stop` ends PIE;
+    // closing the editor's own window is not a test verb). No OS input, no WM_CLOSE, no focus.
+    UFUNCTION(BlueprintCallable, Category="Agent|Status") FString CloseGameWindow();
+    // Runtime twin of the editor-Python reach probe (`uap xr reach`): item point, hand grab sphere and the
+    // tracking-space delta, read from this process's game world so a -game client can answer. JSON, see UAPReachProbe.h.
+    UFUNCTION(BlueprintCallable, Category="Agent|XR") FString ReachProbe(FString Hand, FString Target, FString OffsetCsv);
     UFUNCTION(BlueprintCallable, Category="Agent|Input") FString ListClients();
     UFUNCTION(BlueprintCallable, Category="Agent|Input") bool InjectKey(FString KeyName, bool bPressed, bool bRepeat, FString Client);
     UFUNCTION(BlueprintCallable, Category="Agent|Input") bool InjectMouseMove(float X, float Y, bool bAbsolute, FString Client);
@@ -61,6 +70,20 @@ public:
     UFUNCTION(BlueprintCallable, Category="Agent|Input") FString HoldAxis(FString AxisKeyName, float Value, float Seconds, FString SlateUser, FString Client);
     UFUNCTION(BlueprintCallable, Category="Agent|Input") FString ReleaseHeldInput(FString KeyName, FString Client);
     UFUNCTION(BlueprintCallable, Category="Agent|Input") FString GetHeldInput(FString Client);
+    // SLATE KEY ROUTE [17tm467crcd]. InjectKey/HoldKey enter at UGameViewportClient::InputKey,
+    // BELOW Slate, so an input pre-processor (IInputProcessor::HandleKeyDownEvent) and a focused
+    // widget's NativeOnPreviewKeyDown / NativeOnKeyDown never see them. These enter at
+    // FSlateApplication::ProcessKeyDownEvent / ProcessKeyUpEvent, where a real key does. SlateUser
+    // as on InjectAxis ("" = resolve). REFUSED (nothing sent) when that user's focus is not inside
+    // the target client's game viewport (it would land on an editor widget or a sibling client),
+    // and for Client "all". Key events only, no character event (no text-box typing).
+    // PressKeySlate = down + up in one call; HoldKeySlate = down, OS-cadence repeats, up after
+    // Seconds -- in the hold registry, so GetHeldInput / ReleaseHeldInput cover it and the KeyUp
+    // is sent on every exit including PIE ending.
+    // {"ok":true,"key","action","route":"slate","user_index","handled","up_handled","focus","pressed":true}
+    // {"ok":false,"key","error","pressed":false}
+    UFUNCTION(BlueprintCallable, Category="Agent|Input") FString PressKeySlate(FString KeyName, FString SlateUser, FString Client);
+    UFUNCTION(BlueprintCallable, Category="Agent|Input") FString HoldKeySlate(FString KeyName, float Seconds, FString SlateUser, FString Client);
     // Timed input script: the whole thing in ONE call, played in-engine against world time, so the
     // CLI round trip (0.2-0.6 s of jitter on `HoldKey`) cannot move a step [17tm466zqax].
     // ScriptJson {"steps":[{"kind":"hold"|"axis","key","value","start","end"}]} (seconds after 0);

@@ -222,6 +222,9 @@ def describe_source(src: dict[str, Any] | None) -> str:
         return ""
     if src.get("kind") == "editor":
         return f"editor | {src.get('project') or '?'}"
+    if src.get("kind") == "device":
+        from unreal_agent_player.device_capture import describe
+        return describe(src)
     who = (f"client {src['context']}" if src.get("context")
            else ("game client" if src.get("game_client") else "window"))
     exe = os.path.basename((src.get("exe") or "").replace("/", "\\").split("\\")[-1])

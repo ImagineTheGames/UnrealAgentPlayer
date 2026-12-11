@@ -11,6 +11,7 @@
 #include "GameFramework/PlayerInput.h"
 #include "Widgets/SViewport.h"
 #include "Widgets/SWindow.h"
+#include "Types/ReflectionMetadata.h"
 #include "Layout/WidgetPath.h"
 #include "Engine/Engine.h"
 #include "InputKeyEventArgs.h"
@@ -415,6 +416,31 @@ bool FAgentInput::InjectAxisSlate(FKey Key, float Value, int32 UserIndex)
     return true;
 }
 
+bool FAgentInput::InjectKeySlate(FKey Key, bool bPressed, bool bRepeat, int32 UserIndex, bool& OutHandled)
+{
+    OutHandled = false;
+    if (!Key.IsValid() || UserIndex < 0 || !FSlateApplication::IsInitialized()) { return false; }
+    FSlateApplication& App = FSlateApplication::Get();
+    // ProcessKey*Event calls GetOrCreateUser: an index nobody owns would CREATE a user that no
+    // handler listens on and the event would vanish there. Never create one from here -- this is
+    // also what keeps a release sent after the user went away (PIE ended) a harmless no-op.
+    if (!App.GetUser(UserIndex).IsValid()) { return false; }
+
+    // Real key and character codes, so a handler reading GetKeyCode()/GetCharacter() sees what a
+    // physical key would carry (0/0 for keys with no platform code, e.g. gamepad buttons).
+    const uint32* KeyCodePtr = nullptr;
+    const uint32* CharCodePtr = nullptr;
+    FInputKeyManager::Get().GetCodesFromKey(Key, KeyCodePtr, CharCodePtr);
+    const uint32 KeyCode  = KeyCodePtr  ? *KeyCodePtr  : 0;
+    const uint32 CharCode = CharCodePtr ? *CharCodePtr : 0;
+
+    const FKeyEvent Evt(Key, App.GetModifierKeys(), (uint32)UserIndex, bPressed && bRepeat, CharCode, KeyCode);
+    // Slate's own answer: true when an input pre-processor or a widget on the focus path
+    // consumed it. Unlike the viewport route's bit (#22) this one means what it says.
+    OutHandled = bPressed ? App.ProcessKeyDownEvent(Evt) : App.ProcessKeyUpEvent(Evt);
+    return true;
+}
+
 
 // The agent cursor. See the long note in AgentInput.h: under viewport capture this remembered
 // position is the ONLY thing that decides where an injected pointer event lands, because the
@@ -551,8 +577,29 @@ bool FAgentInput::InjectMouseButtonAt(EAgentMouseButton Btn, bool bPressed, FVec
             }
         }
     }
-    if (bPressed) { return App.ProcessMouseButtonDownEvent(nullptr, Evt); }
-    return App.ProcessMouseButtonUpEvent(Evt);
+    // NEVER App.ProcessMouseButtonDownEvent / UpEvent here (owner report 2026-11-24, agents seemed
+    // to click the real desktop): the engine route re-hit-tests every top-level window, calls
+    // PlatformApplication->SetCapture and, on an ACTIVE app, lets the reply lock/warp the OS
+    // cursor. Route along an explicit Slate path instead; no OS call, no window activation.
+    // A held pointer capture keeps its captor (an in-progress drag, a button's own up).
+    const TSharedPtr<FSlateUser> RouteUser = App.GetUser(User);
+    if (RouteUser.IsValid() && RouteUser->HasCapture(Evt.GetPointerIndex()))
+    {
+        const TArray<FWidgetPath> Captors = RouteUser->GetCaptorPaths();
+        if (Captors.Num() > 0 && Captors[0].IsValid())
+        {
+            const FReply Reply = bPressed ? App.RoutePointerDownEvent(Captors[0], Evt)
+                                          : App.RoutePointerUpEvent(Captors[0], Evt);
+            return Reply.IsEventHandled();
+        }
+    }
+    const FWidgetPath Path = App.LocateWindowUnderMouse(
+        ScreenPos, App.GetInteractiveTopLevelWindows(), /*bIgnoreEnabledStatus*/ false, User);
+    if (!Path.IsValid()) { return false; }
+    const FReply Reply = bPressed ? App.RoutePointerDownEvent(Path, Evt)
+                                  : App.RoutePointerUpEvent(Path, Evt);
+    if (bPressed) { UAPGrantCaptureWhileInactive(App, Reply, Path, Evt); }
+    return Reply.IsEventHandled();
 }
 
 FString FAgentInput::DescribeWidgetsAt(FVector2D ScreenPos, int32 UserIndex)
@@ -640,6 +687,10 @@ namespace
         // Held on the entry so the release at the end goes back out the SAME way it went in:
         // recentring an analog axis on the other route leaves the first one latched.
         int32  SlateUserIndex = INDEX_NONE;
+        // Digital key on the Slate route only: when the next auto-repeat KeyDown is due. A real
+        // keyboard repeats at the OS cadence, not per frame; per-frame repeats would run a held
+        // arrow key through a menu at frame rate [17tm467crcd].
+        double NextRepeatRealTime = 0.0;
         // The client (game world) this hold belongs to. A hold is re-asserted EVERY FRAME from a
         // core ticker, long after the call that started it returned, so the world it targets has
         // to be remembered here and made current again on each tick. Weak: a PIE world torn
@@ -649,6 +700,25 @@ namespace
 
     TArray<FUAPHeldInput> GHeldInputs;
     FTSTicker::FDelegateHandle GHoldTicker;
+
+    // Windows' default keyboard auto-repeat: 500 ms before the first repeat, then ~30 per second
+    // (Control Panel delay 1 / speed 31). What a held physical key sends into Slate.
+    constexpr double UAPSlateRepeatDelay = 0.5;
+    constexpr double UAPSlateRepeatInterval = 1.0 / 30.0;
+
+    /** A digital key held on the Slate route (as opposed to an analog Slate hold or a viewport hold). */
+    bool UAPIsSlateKeyHold(const FUAPHeldInput& H)
+    {
+        return !H.bAnalog && H.SlateUserIndex != INDEX_NONE;
+    }
+
+    /** Slate KeyUp for a Slate key hold. Needs no world: Slate outlives PIE, so this still lands
+        after the hold's client is gone, and it is a no-op if the user itself has gone. */
+    void UAPSlateKeyUp(const FUAPHeldInput& H)
+    {
+        bool bHandled = false;
+        FAgentInput::InjectKeySlate(H.Key, /*bPressed*/ false, /*bRepeat*/ false, H.SlateUserIndex, bHandled);
+    }
 
     void UAPHoldInject(const FUAPHeldInput& H, float Value)
     {
@@ -667,6 +737,7 @@ namespace
         // Go back out through the SAME client the hold went in on.
         FAgentWorld::FScope Scope(H.World.Get());
         if (H.bAnalog) { UAPHoldInject(H, 0.f); }
+        else if (H.bStarted && H.SlateUserIndex != INDEX_NONE) { UAPSlateKeyUp(H); }
         else if (H.bStarted) { FAgentInput::InjectKey(H.Key, /*bPressed*/ false, /*bRepeat*/ false); }
     }
 
@@ -680,14 +751,23 @@ namespace
             // or its viewport no longer takes input: nothing can be held there. Forget it
             // rather than spinning forever re-injecting into nothing.
             UWorld* HeldWorld = H.World.Get();
+            const bool bSlateKey = UAPIsSlateKeyHold(H);
             if (!HeldWorld)
             {
+                // A Slate key is still DOWN as far as Slate's handlers know (a pre-processor that
+                // tracks held keys, a focused widget). Slate outlives PIE, so let go of it there.
+                if (bSlateKey && H.bStarted) { UAPSlateKeyUp(H); }
                 GHeldInputs.RemoveAt(i);
                 continue;
             }
             FAgentWorld::FScope Scope(HeldWorld);
-            if (!FAgentInput::HasLiveViewport())
+            // The Slate route does not go through the viewport's IgnoreInput gate, so it only
+            // needs the client's viewport to still exist.
+            const bool bAlive = bSlateKey ? FAgentWorld::GetActiveGameViewport() != nullptr
+                                          : FAgentInput::HasLiveViewport();
+            if (!bAlive)
             {
+                if (bSlateKey && H.bStarted) { UAPSlateKeyUp(H); }
                 GHeldInputs.RemoveAt(i);
                 continue;
             }
@@ -700,6 +780,15 @@ namespace
             if (H.bAnalog)
             {
                 UAPHoldInject(H, H.Value);
+            }
+            else if (bSlateKey)
+            {
+                if (Now >= H.NextRepeatRealTime)
+                {
+                    bool bHandled = false;
+                    FAgentInput::InjectKeySlate(H.Key, /*bPressed*/ true, /*bRepeat*/ true, H.SlateUserIndex, bHandled);
+                    H.NextRepeatRealTime = Now + UAPSlateRepeatInterval;
+                }
             }
             else
             {
@@ -1290,10 +1379,13 @@ bool FAgentInput::HoldKey(FKey Key, float Seconds)
     // and will release it, so a press can never escape the registry's knowledge -- the exact
     // failure that left a key stuck down while `input status` reported nothing held.
     FUAPHeldInput& H = UAPFindOrAddHold(Key);
+    // The same key already held on the SLATE route: let go of it there first, or re-purposing the
+    // entry would leave Slate with a KeyDown that never gets its KeyUp.
+    if (UAPIsSlateKeyHold(H) && H.bStarted) { UAPSlateKeyUp(H); }
     H.bAnalog = false;
     H.Value = 1.f;
     H.bStarted = true;
-    H.SlateUserIndex = INDEX_NONE;   // digital keys go out the viewport route only
+    H.SlateUserIndex = INDEX_NONE;   // the viewport route; Slate key holds are HoldKeySlate
     H.EndRealTime = FPlatformTime::Seconds() + Seconds;
     UAPEnsureHoldTicker();
 
@@ -1319,13 +1411,21 @@ bool FAgentInput::HoldAxis(FKey Key, float Value, float Seconds, int32 SlateUser
     H.EndRealTime = FPlatformTime::Seconds() + Seconds;
     UAPEnsureHoldTicker();
 
-    const bool bInjected = (SlateUserIndex != INDEX_NONE)
-        ? InjectAxisSlate(Key, Value, SlateUserIndex)
-        : InjectAxisKey(Key, Value);
-    if (!bInjected)
+    // NO immediate inject here. InputAxis ACCUMULATES within a frame (FKeyState raw value adds
+    // each Delta until the PlayerController consumes it), and the hold ticker injects the same
+    // value every frame. Injecting here too delivered 2x on the first frame (0.58 -> 1.16, and
+    // a grip axis read as a press) [17tm4679azq]. The ticker runs once per frame before the
+    // world tick, so the first frame still carries exactly Value. Validate the route now so a
+    // bad Slate user is still refused up front.
+    if (SlateUserIndex != INDEX_NONE)
     {
-        ReleaseHeld(Key);
-        return false;
+        FString UserError;
+        if (ResolveSlateUserIndex(SlateUserIndex, UserError) == INDEX_NONE)
+        {
+            UE_LOG(LogUAPRuntime, Error, TEXT("HoldAxis (%s): %s"), *Key.ToString(), *UserError);
+            ReleaseHeld(Key);
+            return false;
+        }
     }
     return true;
 }
@@ -1397,6 +1497,212 @@ FString FAgentInput::HoldAxisJson(const FString& AxisKeyName, float Value, float
     return UAPJson(O);
 }
 
+// --- Slate KEY route [17tm467crcd] -----------------------------------------------------
+// See AgentInput.h. InjectKey's viewport route is below FSlateApplication, so pre-processors and
+// focus-routed widget handlers never saw an injected key; these enter where a real key does.
+
+namespace
+{
+    /** "SObjectWidget WBP_Menu [MenuRoot]" -- the focused widget, readable for a UMG widget too. */
+    FString UAPDescribeFocus(const TSharedPtr<FSlateUser>& User)
+    {
+        const TSharedPtr<SWidget> Focused = User.IsValid() ? User->GetFocusedWidget() : nullptr;
+        if (!Focused.IsValid()) { return TEXT("(nothing)"); }
+        return FString::Printf(TEXT("%s %s"), *Focused->GetTypeAsString(),
+                               *FReflectionMetaData::GetWidgetDebugInfo(Focused.Get()));
+    }
+
+    /**
+     * Everything a Slate key call must establish BEFORE it sends anything, so a refusal has zero
+     * side effects ("pressed":false): a real digital key, a game to send it to, a Slate user, and
+     * that user's FOCUS PATH running through the target client's game viewport.
+     *
+     * The last one is the guard this route needs and the viewport route never did. A Slate key
+     * goes to whatever holds the user's focus. With no game focused that is an EDITOR widget --
+     * Delete in the outliner deletes actors -- and with several PIE clients in one process it is
+     * whichever sibling client last took focus: Slate keeps one focus per user, not one per world.
+     * Sending anyway would report ok while the key landed somewhere the caller never named.
+     */
+    bool UAPValidateSlateKey(const FString& KeyName, const FString& SlateUser, FKey& OutKey,
+                             int32& OutUser, FString& OutFocus, FString& OutError)
+    {
+        OutKey = FKey(*KeyName);
+        if (KeyName.IsEmpty() || !OutKey.IsValid())
+        {
+            OutError = FString::Printf(
+                TEXT("no key named '%s' in this engine's FKey registry. Use the exact FKey name ")
+                TEXT("(e.g. M, Escape, Enter, SpaceBar, LeftShift, Gamepad_FaceButton_Bottom)."), *KeyName);
+            return false;
+        }
+        if (OutKey.IsAnalog())
+        {
+            OutError = FString::Printf(
+                TEXT("'%s' is an analog axis; a Slate KEY event cannot carry a value. Use ")
+                TEXT("`uap input axis %s <v> --user N`, which is the Slate route for an axis."),
+                *KeyName, *KeyName);
+            return false;
+        }
+        if (OutKey.IsMouseButton())
+        {
+            OutError = FString::Printf(
+                TEXT("'%s' is a mouse button. Slate routes a click by POSITION, not by focus, so a ")
+                TEXT("key event for it reaches nothing a click would. Use `uap input mouse click`."), *KeyName);
+            return false;
+        }
+        if (!FSlateApplication::IsInitialized())
+        {
+            OutError = TEXT("Slate is not initialised in this process (headless?), so there is no ")
+                       TEXT("Slate route at all. Run against a live editor / PIE session or a -game client.");
+            return false;
+        }
+        UGameViewportClient* GV = FAgentWorld::GetActiveGameViewport();
+        const TSharedPtr<SViewport> ViewportWidget = GV ? GV->GetGameViewportWidget() : nullptr;
+        if (!ViewportWidget.IsValid())
+        {
+            OutError = TEXT("no game viewport (no PIE session / game world). Refused, not sent: ")
+                       TEXT("with no game running a Slate key goes to whatever EDITOR widget holds ")
+                       TEXT("focus. Start PIE first (uap pie start).");
+            return false;
+        }
+
+        if (!FAgentInput::ResolveSlateUserParam(SlateUser, OutUser, OutError)) { return false; }
+        if (OutUser == INDEX_NONE)
+        {
+            // "" means auto here, not "viewport route": this verb IS the Slate route.
+            OutUser = FAgentInput::ResolveSlateUserIndex(INDEX_NONE, OutError);
+            if (OutUser == INDEX_NONE) { return false; }
+        }
+
+        const TSharedPtr<FSlateUser> User = FSlateApplication::Get().GetUser(OutUser);
+        OutFocus = UAPDescribeFocus(User);
+        const TSharedPtr<const SWidget> ViewportConst = ViewportWidget;
+        if (!User.IsValid() || !User->IsWidgetInFocusPath(ViewportConst))
+        {
+            OutError = FString::Printf(
+                TEXT("Slate user %d's focus is on %s, which is NOT inside this client's game ")
+                TEXT("viewport, so a Slate key would be delivered THERE -- to an editor panel or a ")
+                TEXT("sibling PIE client -- and still report ok. Input pre-processors would see it, ")
+                TEXT("focus handlers in this game would not. Nothing was sent. Do not retry without ")
+                TEXT("--slate expecting the same result: the viewport route never reaches a ")
+                TEXT("pre-processor or a focused widget at all. Give this client's game focus ")
+                TEXT("in-engine (`uap input mouse click` inside its view, or open the UI you are ")
+                TEXT("testing, which takes focus), check `uap read-ui`, and re-run. Registered Slate ")
+                TEXT("users: %s."),
+                OutUser, *OutFocus, *FAgentInput::DescribeSlateUsers());
+            return false;
+        }
+        return true;
+    }
+}
+
+FString FAgentInput::PressKeySlateJson(const FString& KeyName, const FString& SlateUser)
+{
+    FKey Key;
+    int32 User = INDEX_NONE;
+    FString Focus, Error;
+    if (!UAPValidateSlateKey(KeyName, SlateUser, Key, User, Focus, Error)) { return UAPRefuse(KeyName, Error); }
+
+    // Down and up in the SAME call, so a press can never leave a key down behind it (#22).
+    bool bDownHandled = false;
+    if (!InjectKeySlate(Key, /*bPressed*/ true, /*bRepeat*/ false, User, bDownHandled))
+    {
+        return UAPRefuse(KeyName, TEXT("Slate refused the key down (its user went away between ")
+                                  TEXT("validation and injection); nothing is held"));
+    }
+    bool bUpHandled = false;
+    InjectKeySlate(Key, /*bPressed*/ false, /*bRepeat*/ false, User, bUpHandled);
+
+    TSharedRef<FJsonObject> O = MakeShared<FJsonObject>();
+    O->SetBoolField(TEXT("ok"), true);
+    O->SetStringField(TEXT("key"), Key.ToString());
+    O->SetStringField(TEXT("action"), TEXT("press"));
+    O->SetStringField(TEXT("route"), TEXT("slate"));
+    O->SetNumberField(TEXT("user_index"), User);
+    // Slate's own return values: a pre-processor or a focused widget CONSUMED it. false is not a
+    // delivery failure -- an unconsumed key still ran the whole chain (and reached a focused
+    // game viewport, if one is on the path).
+    O->SetBoolField(TEXT("handled"), bDownHandled);
+    O->SetBoolField(TEXT("up_handled"), bUpHandled);
+    O->SetStringField(TEXT("focus"), Focus);
+    O->SetBoolField(TEXT("char_event"), false);
+    O->SetBoolField(TEXT("pressed"), true);
+    return UAPJson(O);
+}
+
+bool FAgentInput::HoldKeySlate(FKey Key, float Seconds, int32 SlateUserIndex)
+{
+    if (!Key.IsValid() || Seconds <= 0.f || SlateUserIndex < 0) { return false; }
+
+    FUAPHeldInput& H = UAPFindOrAddHold(Key);
+    const bool bAlreadyDownHere = UAPIsSlateKeyHold(H) && H.bStarted && H.SlateUserIndex == SlateUserIndex;
+    // Held on the OTHER route (viewport) or as another user: let go of that first, or the entry is
+    // re-purposed under a key that is still down where it was.
+    if (H.bStarted && !bAlreadyDownHere) { UAPReleaseOne(H); }
+
+    // Register BEFORE pressing (#22): from here on the ticker owns the key and sends the KeyUp.
+    H.bAnalog = false;
+    H.Value = 1.f;
+    H.SlateUserIndex = SlateUserIndex;
+    H.EndRealTime = FPlatformTime::Seconds() + Seconds;
+    UAPEnsureHoldTicker();
+
+    if (bAlreadyDownHere) { return true; }   // a re-hold extends it; a second KeyDown would be a new press
+    H.bStarted = true;
+    H.NextRepeatRealTime = FPlatformTime::Seconds() + UAPSlateRepeatDelay;
+    bool bHandled = false;
+    if (!InjectKeySlate(Key, /*bPressed*/ true, /*bRepeat*/ false, SlateUserIndex, bHandled))
+    {
+        H.bStarted = false;   // nothing went down, so there is nothing to release
+        ReleaseHeld(Key);
+        return false;
+    }
+    return true;
+}
+
+FString FAgentInput::HoldKeySlateJson(const FString& KeyName, float Seconds, const FString& SlateUser)
+{
+    if (Seconds <= 0.f)
+    {
+        return UAPRefuse(KeyName, FString::Printf(TEXT("Seconds must be > 0 (got %f)"), Seconds));
+    }
+    FKey Key;
+    int32 User = INDEX_NONE;
+    FString Focus, Error;
+    if (!UAPValidateSlateKey(KeyName, SlateUser, Key, User, Focus, Error)) { return UAPRefuse(KeyName, Error); }
+
+    if (!HoldKeySlate(Key, Seconds, User))
+    {
+        return UAPRefuse(KeyName, TEXT("Slate refused the key down (its user went away between ")
+                                  TEXT("validation and injection); nothing is held"));
+    }
+
+    TSharedRef<FJsonObject> O = MakeShared<FJsonObject>();
+    O->SetBoolField(TEXT("ok"), true);
+    O->SetStringField(TEXT("key"), Key.ToString());
+    O->SetStringField(TEXT("action"), TEXT("hold"));
+    O->SetNumberField(TEXT("seconds"), Seconds);
+    O->SetStringField(TEXT("route"), TEXT("slate"));
+    O->SetNumberField(TEXT("user_index"), User);
+    O->SetStringField(TEXT("focus"), Focus);
+    O->SetNumberField(TEXT("repeat_delay_seconds"), UAPSlateRepeatDelay);
+    O->SetNumberField(TEXT("repeat_interval_seconds"), UAPSlateRepeatInterval);
+    O->SetBoolField(TEXT("char_event"), false);
+    O->SetBoolField(TEXT("pressed"), true);
+    return UAPJson(O);
+}
+
+FString FAgentInput::SlateKeyForClientJson(const FString& Client, TFunctionRef<FString()> Fn)
+{
+    if (Client.TrimStartAndEnd().Equals(TEXT("all"), ESearchCase::IgnoreCase))
+    {
+        return UAPRefuse(FString(), TEXT("--client all is refused on the Slate route: Slate keeps ONE ")
+            TEXT("focus per user, not one per world, so the same key would be delivered once per ")
+            TEXT("client to the SAME focused widget. Name one client (--client 0 / 1; `uap input ")
+            TEXT("clients` lists them); the call checks that client's viewport holds the focus."));
+    }
+    return ForEachClientJson(Client, Fn);
+}
+
 int32 FAgentInput::ReleaseHeld(FKey Key)
 {
     // Inside a client scope, release only that client's holds. With no scope, release them all:
@@ -1409,8 +1715,21 @@ int32 FAgentInput::ReleaseHeld(FKey Key)
     {
         if (Key.IsValid() && GHeldInputs[i].Key != Key) { continue; }
         if (Only && GHeldInputs[i].World.Get() != Only) { continue; }
-        UAPReleaseOne(GHeldInputs[i]);
-        GHeldInputs.RemoveAt(i);
+        if (GHeldInputs[i].bAnalog)
+        {
+            // Do NOT inject the 0 here. If the hold ticker already injected Value this frame,
+            // InputAxis ACCUMULATES: Value + 0 = Value, the entry is gone, nothing injects
+            // again and the axis stays latched at Value [17tm4679bq9]. Expire the entry instead:
+            // the ticker (the only axis injection path) sends exactly 0 next frame, then stops.
+            GHeldInputs[i].Value = 0.f;
+            GHeldInputs[i].EndRealTime = 0.0;
+            UAPEnsureHoldTicker();
+        }
+        else
+        {
+            UAPReleaseOne(GHeldInputs[i]);
+            GHeldInputs.RemoveAt(i);
+        }
         ++Count;
     }
     return Count;
@@ -1546,6 +1865,14 @@ void FAgentInput::ShutdownHolds()
     {
         FTSTicker::RemoveTicker(GSeqTicker);
         GSeqTicker.Reset();
+    }
+    // A Slate key still down gets its KeyUp while Slate is still up (module shutdown order).
+    if (FSlateApplication::IsInitialized())
+    {
+        for (const FUAPHeldInput& H : GHeldInputs)
+        {
+            if (UAPIsSlateKeyHold(H) && H.bStarted) { UAPSlateKeyUp(H); }
+        }
     }
     GHeldInputs.Reset();
     if (GHoldTicker.IsValid())

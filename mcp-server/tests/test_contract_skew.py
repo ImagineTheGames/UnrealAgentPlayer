@@ -339,3 +339,31 @@ def test_axis_without_user_never_consults_the_contract(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_live_contract",
                         lambda project=None: pytest.fail("no contract lookup without --user"))
     assert cli.main(["input", "axis", "Gamepad_LeftX", "1.0"]) == 0
+
+
+# --- `uap rc`: struct arguments (ClickUp 17tm466fxx8) ---------------------------------------
+
+def test_struct_args_encode_to_json_objects():
+    assert cli._coerce_declared("(X=1,Y=2.5,Z=-3)", "FVector") == ({"X": 1, "Y": 2.5, "Z": -3}, False)
+    assert cli._coerce_declared("1,2,3", "const FVector&") == ({"X": 1.0, "Y": 2.0, "Z": 3.0}, False)
+    assert cli._coerce_declared("(Pitch=0,Yaw=90,Roll=0)", "FRotator")[0] == {
+        "Pitch": 0, "Yaw": 90, "Roll": 0}
+    nested = cli._coerce_declared("(Rotation=(X=0,Y=0,Z=0,W=1),Translation=(X=1,Y=2,Z=3))",
+                                  "FTransform")[0]
+    assert nested["Translation"] == {"X": 1, "Y": 2, "Z": 3} and nested["Rotation"]["W"] == 1
+    assert cli._coerce_declared('{"X":1,"Y":2,"Z":3}', "FVector")[0] == {"X": 1, "Y": 2, "Z": 3}
+
+
+def test_struct_arg_encoder_cannot_represent_is_refused():
+    import pytest
+    for bad in ("banana", "1,2", "(X=1,Y=2"):
+        with pytest.raises(ValueError, match="NOT sent"):
+            cli._coerce_declared(bad, "FVector")
+
+
+def test_rc_struct_param_parses_with_declared_types():
+    params, guessed = cli._parse_rc_params(
+        ["Hand=Right", "Position=(X=1,Y=2,Z=3)", "bTracked=true"],
+        {"Hand": "EControllerHand", "Position": "FVector", "bTracked": "bool"})
+    assert params["Position"] == {"X": 1, "Y": 2, "Z": 3} and guessed == []
+    assert params["Hand"] == "Right" and params["bTracked"] is True
