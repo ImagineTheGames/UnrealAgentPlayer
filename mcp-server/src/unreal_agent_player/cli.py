@@ -168,12 +168,18 @@ def _briefen(obj):
         return {k: obj[k] for k in _LOG_BRIEF_KEYS if k in obj}
     if cmd == "lease" and sub in ("acquire", "wait"):
         out = {"ok": obj.get("ok"), "held": bool(obj.get("granted") or obj.get("held"))}
+        out["state"] = "HELD" if out["held"] else "WAITING"
+        # The caller's OWN token, from the answer's agent (never the holder's): a resume hint
+        # naming another agent would make the caller resume -- or release -- the wrong place.
+        me = obj.get("agent") or _OUT.get("agent") or ""
+        if out["held"] and obj.get("ttl_note"):
+            out["ttl_note"] = obj["ttl_note"]
         if obj.get("still_waiting"):
             out.update({"still_waiting": True,
                         "position": obj.get("position", obj.get("queue_position")),
                         "holder": (obj.get("holder") or {}).get("agent")
                         if isinstance(obj.get("holder"), dict) else obj.get("holder"),
-                        "resume": obj.get("resume")})
+                        "resume": f"uap lease wait --agent {me}" if me else obj.get("resume")})
         elif not out["held"]:
             if "queue_position" in obj or "position" in obj:
                 out["position"] = obj.get("position", obj.get("queue_position"))
