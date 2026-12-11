@@ -90,6 +90,26 @@ _GAMEPAD_BUTTONS = {
 }
 
 
+_GAMEPAD_STICKS = {"LeftStickX", "LeftStickY", "RightStickX", "RightStickY"}
+
+GAMEPAD_BUTTON_ROUTE_NOTE = (
+    "gamepad BUTTONS take the Slate route by design (a face/DPad press is also how UMG focus "
+    "navigation is driven), so this press reaches gameplay / Enhanced Input only while the PIE "
+    "viewport holds Slate focus. For gameplay input use `uap input hold <GamepadKey>` "
+    "(e.g. Gamepad_RightTriggerAxis, Gamepad_FaceButton_Bottom: viewport route), or "
+    "`uap input action <InputAction path> <value>` to drive the Enhanced Input action directly. "
+    "Sticks and keyboard keys already take the viewport route."
+)
+
+
+def gamepad_route(button: str, slate_user: int | None = None) -> dict[str, Any]:
+    """Which route an InjectGamepad call took, and for a button the way to reach gameplay.
+    Sticks go through InjectAxis (viewport unless a Slate user is given); buttons always Slate."""
+    if button in _GAMEPAD_STICKS:
+        return {"route": "slate" if slate_user is not None else "viewport"}
+    return {"route": "slate", "note": GAMEPAD_BUTTON_ROUTE_NOTE}
+
+
 async def input_gamepad(
     *, rc: RemoteControlClient, py_exec: Any,
     button: str, pressed: bool, analog: float = 1.0, slate_user: int | None = None,
@@ -104,7 +124,7 @@ async def input_gamepad(
     if slate_user is not None:
         params["SlateUser"] = str(slate_user)   # see input_axis
     await _call(rc, "InjectGamepad", params, _object_path)
-    return {"ok": True}
+    return {"ok": True, **gamepad_route(button, slate_user)}
 
 
 async def input_xr_button(

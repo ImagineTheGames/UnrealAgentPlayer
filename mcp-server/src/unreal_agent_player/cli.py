@@ -1486,6 +1486,13 @@ def _rc(args) -> int:
                      "parameter set as one JSON object instead: "
                      "uap rc " + func + " '{\"Name\": \"value\"}'"),
         }
+    if func == "InjectGamepad" and body.get("ok"):
+        # Say which route a gamepad call took. A BUTTON is Slate-routed by design and silently
+        # does nothing for gameplay unless the viewport holds Slate focus (ClickUp 86ak7xhtp).
+        from unreal_agent_player.tools.input import gamepad_route
+        su = str(params.get("SlateUser", "")).strip()
+        body.update(gamepad_route(str(params.get("Button", "")),
+                                  int(su) if su.lstrip("-").isdigit() else None))
     _capture(f"rc:{args.rc_func}", {"params": params}, body, int((time.monotonic() - t0) * 1000))
     _emit(body)
     return 0 if body["ok"] else 1
