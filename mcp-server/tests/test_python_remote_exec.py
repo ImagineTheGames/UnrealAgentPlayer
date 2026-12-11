@@ -118,6 +118,7 @@ class _FakeEditor:
         self.commands: list[tuple[str, str, str]] = []
         self.project = project
         self.serve = serve
+        self.real_delay = 0.0     # holds back only the caller's own command, not identity probes
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._th = threading.Thread(target=self._run, daemon=True)
@@ -215,6 +216,8 @@ class _FakeEditor:
             self.commands.append((exec_mode, command, out))
             if self.delay:
                 time.sleep(self.delay)
+            if self.real_delay and "UAPNODE" not in command:
+                time.sleep(self.real_delay)
             conn.sendall(self._enc("command_result", dest=requester, data={
                 "success": success, "result": result, "command": command,
                 "output": [{"type": "Info", "output": out}] if out else []}))
@@ -388,3 +391,39 @@ def test_a_node_whose_quiet_probe_fails_is_still_discovered_by_the_logged_one(mo
     modes = [mode for mode, cmd, _out in fake.commands if "UAPNODE" in cmd]
     assert modes[0] == "EvaluateStatement"         # quiet first...
     assert "ExecuteFile" in modes                  # ...logged only as the fallback
+
+
+@pytest.mark.skipif(not _multicast_available(), reason="multicast port unavailable")
+def test_a_long_script_that_outlives_exec_timeout_is_never_resent():
+    """ClickUp 17tm467097f: a script delivered to a busy editor ran, the client gave up on the
+    result, re-advertised, re-sent it (a mesh reimport ran twice) and finally reported
+    UE_REMOTE_EXEC_OFF. Now: one run, and an error that says it may have run."""
+    client = _new_client(discovery_timeout=3.0, exec_timeout=1.0, node_project_substr="Fake")
+    with _FakeEditor("slow-node", {client._node_id}, echo=True) as ed:
+        client.exec_python("print('warm')")
+        ed.real_delay = 3.0                               # now the "reimport": longer than exec_timeout
+        with pytest.raises(AgentError) as err:
+            client.exec_python("print('LONG-IMPORT')")
+        time.sleep(0.5)
+    assert err.value.code is ErrorCode.UE_EXEC_MAY_HAVE_RUN
+    assert err.value.code is not ErrorCode.UE_REMOTE_EXEC_OFF
+    assert "NOT off" in err.value.message and "NOT re-sent" in err.value.message
+    ran = [c for _m, c, _o in ed.commands if "LONG-IMPORT" in c]
+    assert len(ran) == 1, f"script was sent {len(ran)} times"
+
+
+def test_a_reset_after_the_script_was_delivered_is_not_retried(monkeypatch):
+    client = PythonRemoteExecClient()
+    calls = {"n": 0}
+
+    def delivered_then_reset(code, *, unattended, exec_mode):
+        calls["n"] += 1
+        client._command_delivered = True
+        raise AgentError(ErrorCode.UE_CONNECTION_RESET, "reset")
+
+    monkeypatch.setattr(client, "_exec_python_once", delivered_then_reset)
+    monkeypatch.setattr(client, "RETRY_BACKOFF", (0.0, 0.0))
+    with pytest.raises(AgentError) as err:
+        client.exec_python("print('x')")
+    assert err.value.code is ErrorCode.UE_EXEC_MAY_HAVE_RUN
+    assert calls["n"] == 1
