@@ -279,9 +279,11 @@ def project_root() -> pathlib.Path | None:
     return None
 
 
-def rebuild_command() -> list[str] | str:
+def rebuild_command(agent: str = "", reason: str = "") -> list[str] | str:
     """The command a batch runs. $UAP_REBUILD_COMMAND (one command line) wins; otherwise the
-    project's Restart-Editor.ps1 next to $UAP_UPROJECT. Raises NoRebuildCommand when neither."""
+    project's Restart-Editor.ps1 next to $UAP_UPROJECT. Raises NoRebuildCommand when neither.
+    agent / reason (who asked, for which task) are passed to Restart-Editor.ps1 as -Agent / -Reason
+    so its owner alert and audit log name the requester; the env-var command is left untouched."""
     env = os.environ.get("UAP_REBUILD_COMMAND", "").strip()
     if env:
         return env
@@ -289,8 +291,13 @@ def rebuild_command() -> list[str] | str:
     if root is not None:
         script = root / "Restart-Editor.ps1"
         if script.is_file():
-            return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                    str(script), "-LeaseWaitSeconds", str(LEASE_WAIT_SECONDS)]
+            cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                   str(script), "-LeaseWaitSeconds", str(LEASE_WAIT_SECONDS)]
+            if agent:
+                cmd += ["-Agent", agent]
+            if reason:
+                cmd += ["-Reason", reason]
+            return cmd
     raise NoRebuildCommand(
         "no rebuild command: run uap through the project's uap.ps1 (it pins $UAP_UPROJECT, and "
         "the broker runs Restart-Editor.ps1 next to it) or set $UAP_REBUILD_COMMAND.")
@@ -686,7 +693,10 @@ def serve(project: str | None, *, window: float | None = None, retry: float | No
                     nap = max(0.05, min(poll, nxt - now))
                 else:
                     try:
-                        cmd = rebuild_command()
+                        cmd = rebuild_command(
+                            agent=", ".join(sorted({str(q.get("agent")) for q in pend if q.get("agent")})),
+                            reason=_coord.sanitize_label("; ".join(
+                                str(q.get("task") or q.get("agent")) for q in pend)))
                     except NoRebuildCommand as exc:
                         cmd, err = None, str(exc)
                     run_id = f"{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}-" \

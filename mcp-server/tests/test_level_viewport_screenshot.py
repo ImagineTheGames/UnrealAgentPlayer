@@ -140,6 +140,7 @@ def test_older_plugin_is_named_as_skew_not_silently_replaced(monkeypatch, tmp_pa
 
 def test_relative_path_is_made_absolute_for_the_engine(monkeypatch, tmp_path, capsys):
     seen = _plugin(monkeypatch, tmp_path, in_pie=False)
+    monkeypatch.setattr(cli, "_editor_project_dir", lambda project: None)   # editor dir unknown -> cwd fallback
     monkeypatch.chdir(tmp_path)
     os.makedirs(tmp_path / "Saved", exist_ok=True)
     assert cli.main(["screenshot", os.path.join("Saved", "rel.png")]) == 0
