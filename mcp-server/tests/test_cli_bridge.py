@@ -119,3 +119,73 @@ def test_exec_file_with_py_comment_first_line_sends_no_path_trigger(tmp_path, mo
     g: dict = {}
     exec(captured["code"], g)  # noqa: S102
     assert g["answer"] == 42
+
+
+# --- 17tm46708ew: status shows why the editor is down -------------------------------------------
+
+def _down_project(tmp_path, monkeypatch, note_text="Restart-Editor.ps1 BUILD FAILED. Foo.cpp(12): error C2664\n  opened in: CL 5170\n"):
+    root = tmp_path / "Proj"
+    (root / "Saved" / "Logs").mkdir(parents=True)
+    if note_text is not None:
+        (root / "Saved" / "Logs" / "RestartEditor-LastFailure.txt").write_text(note_text, encoding="utf-8")
+    monkeypatch.setenv("UAP_UPROJECT", str(root / "Proj.uproject"))
+    monkeypatch.setenv("UAP_RC_PORT", "30010")
+
+    def boom(func, params, project=None):
+        from unreal_agent_player.errors import AgentError, ErrorCode
+        raise AgentError(ErrorCode.UE_UNREACHABLE, "down")
+    monkeypatch.setattr(cli, "_rc_call", boom)
+    return root
+
+
+def test_status_down_shows_the_restart_failure_note(tmp_path, monkeypatch, capsys):
+    _down_project(tmp_path, monkeypatch)
+    assert cli.main(["status"]) == 1
+    import json
+    body = json.loads(capsys.readouterr().out)
+    note = body["restart_failure_note"]
+    assert note["path"].endswith("RestartEditor-LastFailure.txt")
+    assert "Foo.cpp(12): error C2664" in note["excerpt"] and "CL 5170" in note["excerpt"]
+    assert note["age_s"] >= 0
+
+
+def test_status_brief_down_names_the_note(tmp_path, monkeypatch, capsys):
+    _down_project(tmp_path, monkeypatch)
+    assert cli.main(["status", "--brief"]) == 1
+    import json
+    body = json.loads(capsys.readouterr().out)
+    assert "RestartEditor-LastFailure.txt" in body["message"]
+
+
+def test_status_down_without_a_note_is_unchanged(tmp_path, monkeypatch, capsys):
+    _down_project(tmp_path, monkeypatch, note_text=None)
+    assert cli.main(["status"]) == 1
+    out = capsys.readouterr().out
+    assert "restart_failure_note" not in out
+
+
+def test_status_up_ignores_an_old_note(tmp_path, monkeypatch, capsys):
+    _down_project(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, "_rc_call", lambda func, params, project=None: "1.0")
+    monkeypatch.setattr(cli, "_contract_report", lambda project=None: {"state": "current"})
+    assert cli.main(["status"]) == 0
+    assert "restart_failure_note" not in capsys.readouterr().out
+
+
+def test_lease_status_down_shows_the_note(tmp_path, monkeypatch, capsys):
+    import json
+    monkeypatch.setenv("UAP_REPORTS_DIR", str(tmp_path / "reports"))
+    _down_project(tmp_path, monkeypatch)
+    assert cli.main(["lease", "status", "--project", "demo"]) == 0
+    body = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert "CL 5170" in body["restart_failure_note"]["excerpt"]
+
+
+def test_lease_status_up_has_no_note(tmp_path, monkeypatch, capsys):
+    import json
+    monkeypatch.setenv("UAP_REPORTS_DIR", str(tmp_path / "reports"))
+    _down_project(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, "_rc_call", lambda func, params, project=None: "1.0")
+    assert cli.main(["lease", "status", "--project", "demo"]) == 0
+    body = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert "restart_failure_note" not in body

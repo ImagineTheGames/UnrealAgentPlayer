@@ -168,12 +168,18 @@ def _briefen(obj):
         return {k: obj[k] for k in _LOG_BRIEF_KEYS if k in obj}
     if cmd == "lease" and sub in ("acquire", "wait"):
         out = {"ok": obj.get("ok"), "held": bool(obj.get("granted") or obj.get("held"))}
+        out["state"] = "HELD" if out["held"] else "WAITING"
+        # The caller's OWN token, from the answer's agent (never the holder's): a resume hint
+        # naming another agent would make the caller resume -- or release -- the wrong place.
+        me = obj.get("agent") or _OUT.get("agent") or ""
+        if out["held"] and obj.get("ttl_note"):
+            out["ttl_note"] = obj["ttl_note"]
         if obj.get("still_waiting"):
             out.update({"still_waiting": True,
                         "position": obj.get("position", obj.get("queue_position")),
                         "holder": (obj.get("holder") or {}).get("agent")
                         if isinstance(obj.get("holder"), dict) else obj.get("holder"),
-                        "resume": obj.get("resume")})
+                        "resume": f"uap lease wait --agent {me}" if me else obj.get("resume")})
         elif not out["held"]:
             if "queue_position" in obj or "position" in obj:
                 out["position"] = obj.get("position", obj.get("queue_position"))
@@ -1022,6 +1028,27 @@ def _status_probe(project: str | None):
         _RC_PROBE_TIMEOUT[0] = None
 
 
+def _attach_down_note(out: dict, only_if=None) -> None:
+    """Editor unreachable: say why when Restart-Editor.ps1 left it down on purpose (17tm46708ew).
+    `only_if` is a probe run after the note is found (it must say the editor is unreachable)."""
+    from unreal_agent_player import rebuild_broker as _rb
+    try:
+        note = _rb.down_note()
+    except Exception:
+        note = None
+    if note and only_if is not None and not only_if():
+        note = None
+    if note:
+        out["restart_failure_note"] = note
+
+
+def _with_down_note(message, out: dict):
+    note = out.get("restart_failure_note")
+    if not message or not note:
+        return message
+    return f"{message} | editor left DOWN by Restart-Editor.ps1, see {note['path']}"
+
+
 def _status(args) -> int:
     """Preflight. Also the ONE place the CLI/plugin skew check runs by default, because it is
     the call every documented workflow starts with -- so a project whose plugin copy is behind
@@ -1040,6 +1067,7 @@ def _status(args) -> int:
     except AgentError as exc:
         out["ok"] = False
         out["error"] = str(exc)
+        _attach_down_note(out)
     # Brief mode skips the contract fetch unless asked (--contract); the default shape keeps it.
     brief = _OUT["brief"]
     if out["rc_reachable"] and (not brief or getattr(args, "contract", False)):
@@ -1049,7 +1077,7 @@ def _status(args) -> int:
         c = out.get("contract")
         _emit({"ok": out["ok"], "rc_port": out["rc_port"],
                "contract_ok": (c.get("state") == "current") if isinstance(c, dict) else None,
-               "message": (out.get("error") or (c or {}).get("message")
+               "message": (_with_down_note(out.get("error"), out) or (c or {}).get("message")
                            or ("" if c else "contract not checked (pass --contract)"))})
     else:
         _emit(out)
@@ -4614,6 +4642,8 @@ MULTI-AGENT COORDINATION (several agents sharing one editor; see docs/agent-coor
                                             owning CL; editor_up:true = the compile preflight
                                             stopped it and nobody lost the editor).
                                             still_waiting = call again, nothing is lost.
+  uap rebuild cancel --agent <tok> [--request <id>]   withdraw a stale request; none left = no restart
+                                            (not possible once its restart is running)
   uap rebuild status                        pending requests, runner, last runs
   Editor-touching verbs auto-wait through another agent's rebuild (block then resume, not fail).
   uap lease status                          who holds the editor + why (and their --task)
@@ -4972,7 +5002,7 @@ VERBS (uap help <verb>)
   report start|assert|note|screenshot|diag|finish     the verification record
   pie start|stop|wait            play-in-editor; start blocks until the world is live
   lease acquire|wait|release|status|heartbeat|machine-status|machine-release
-  rebuild request|wait|status    one shared editor restart
+  rebuild request|wait|cancel|status  one shared restart
   exec "<py>" | exec-file <p>    Python in the editor (read state; never drive RPCs from it)
                                   --client N runs it against client N's PIE world (UAP_WORLD, UAP_CLIENT;
                                   get_game_world() too); a missing client is REFUSED, never the host
@@ -5277,11 +5307,25 @@ def _lease_inner(args) -> int:
             res["machine_refreshed"] = False
     else:  # status
         res = _coord.status(proj)
+        # A note on disk is the cheap precondition; only then pay for the RC probe, so a healthy
+        # editor never makes `lease status` slower.
+        _attach_down_note(res, only_if=lambda: _editor_unreachable_quick(proj))
         # Contention is only legible with both scopes side by side: "my project lease is free"
         # explains nothing when what is actually blocking you is the other project's PIE.
         res["machine"] = _coord.machine_status()
     _emit(res)
     return 0 if res.get("ok", True) else 1
+
+
+def _editor_unreachable_quick(project) -> bool:
+    """True when the editor's RC does not answer (reuses the quick `status` probe)."""
+    try:
+        _status_probe(project)
+        return False
+    except AgentError:
+        return True
+    except Exception:
+        return False
 
 
 def _rebuild(args) -> int:
@@ -5299,6 +5343,8 @@ def _rebuild(args) -> int:
             mb = _max_block(args)
             secs = args.seconds if args.seconds is not None else (mb if mb is not None else 110.0)
             res = _rb.wait(proj, agent=agent, seconds=secs)
+        elif cmd == "cancel":
+            res = _rb.cancel(proj, agent=agent, request_id=getattr(args, "request", "") or "")
         elif cmd == "status":
             res = _rb.status(proj)
         else:
@@ -6063,6 +6109,12 @@ def build_parser() -> argparse.ArgumentParser:
                      help="max seconds to block this call (default --max-block, $UAP_MAX_BLOCK, "
                           "else 110). still_waiting = call again; nothing is lost.")
     rbw.set_defaults(func=_rebuild)
+    rbc = rbs.add_parser("cancel", parents=[proj],
+                         help="withdraw your pending rebuild request(s) from the next batch; no "
+                              "request left = no restart")
+    rbc.add_argument("--request", default="", help="only this request id (default: all of "
+                                                    "--agent's pending requests)")
+    rbc.set_defaults(func=_rebuild)
     rbs.add_parser("status", parents=[proj],
                    help="pending requests, the runner, the last runs").set_defaults(func=_rebuild)
     rbv = rbs.add_parser("serve", parents=[proj],

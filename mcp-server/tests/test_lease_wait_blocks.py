@@ -89,7 +89,7 @@ def test_progress_line_is_opt_in_via_env(capsys, monkeypatch):
     _hold()
     co.acquire("demo", "exclusive", reason="pie", agent="B", wait=0.3)
     err = capsys.readouterr().err
-    assert "B waiting" in err and "held by A" in err and "position 1/1" in err
+    assert "WAITING (not held) agent=B" in err and "held by A" in err and "position 1/1" in err
 
 
 def test_progress_flag_on_the_cli(capsys, monkeypatch):
@@ -112,3 +112,41 @@ def test_cli_lease_wait_accepts_wait_alias(capsys):
     assert time.time() - t0 >= 0.45
     assert rc == 1
     assert '"still_waiting": true' in capsys.readouterr().out
+
+
+def test_waiting_answer_names_callers_token_never_the_holders():
+    """A waiting caller is WAITING, and its resume hint carries ITS token, not the holder's."""
+    _hold("dx-batch")
+    r = co.acquire("demo", "exclusive", reason="pie", agent="melee-pie", wait=5, max_block=0.1)
+    assert r["state"] == "WAITING" and not r["held"]
+    assert r["holder"]["agent"] == "dx-batch"
+    assert r["resume"] == "uap lease wait --agent melee-pie"
+    assert "dx-batch" not in r["resume"]
+
+
+def test_brief_waiting_is_not_held_and_resume_is_callers(capsys, monkeypatch):
+    _hold("dx-batch")
+    monkeypatch.setenv("UAP_OUTPUT", "brief")
+    main(["lease", "acquire", "exclusive", "--reason", "pie", "--agent", "melee-pie",
+          "--project", "demo", "--wait", "5", "--max-block", "0.1"])
+    out = capsys.readouterr().out
+    assert '"state":"WAITING"' in out and '"held":false' in out
+    assert "uap lease wait --agent melee-pie" in out
+    assert "wait --agent dx-batch" not in out
+
+
+def test_grant_states_hold_ttl_and_how_to_keep_it():
+    r = co.acquire("demo", "exclusive", reason="pie", agent="melee-pie", pid=0, wait=0)
+    assert r["granted"] and r["state"] == "HELD"
+    assert r["ttl_seconds"] == 600
+    assert "10 min" in r["ttl_note"] and "LAST uap call" in r["ttl_note"]
+    assert "lease heartbeat --agent melee-pie" in r["ttl_note"]
+
+
+def test_progress_line_says_waiting_not_held_for_the_caller(capsys, monkeypatch):
+    _hold("dx-batch")
+    monkeypatch.setattr(co, "_POSITION_NOTE_EVERY", 0.0)
+    main(["lease", "acquire", "exclusive", "--reason", "pie", "--agent", "melee-pie",
+          "--project", "demo", "--wait", "0.3", "--progress"])
+    err = capsys.readouterr().err
+    assert "WAITING (not held) agent=melee-pie" in err and "held by dx-batch" in err
