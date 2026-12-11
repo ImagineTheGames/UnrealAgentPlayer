@@ -613,7 +613,7 @@ namespace
         Editor->TeardownPlaySession(*Found);
         if (Found->PendingNetGame && Found->PendingNetGame->NetDriver)
         {
-            if (Found->PendingNetGame->NetDriver->ServerConnection) { Editor->CancelPending(*Found); }
+            if (Found->PendingNetGame->NetDriver->ServerConnection) { Editor->CancelPending(World); }
             else { Editor->DestroyNamedNetDriver(Found->PendingNetGame, Found->PendingNetGame->NetDriver->NetDriverName); }
         }
         Editor->ShutdownWorldNetDriver(World);
