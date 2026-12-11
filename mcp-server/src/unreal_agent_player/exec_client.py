@@ -22,9 +22,8 @@ as a script path) -- `build_client_code` runs `guard_py_path_trigger` on the res
 
 from __future__ import annotations
 
-import re
-
 import inspect
+import re
 
 from unreal_agent_player.client_world import pick_client_worlds
 from unreal_agent_player.exec_callbacks import guard_source
