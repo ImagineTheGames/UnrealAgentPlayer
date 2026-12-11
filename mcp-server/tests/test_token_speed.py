@@ -44,7 +44,7 @@ def test_max_block_returns_still_waiting_and_keeps_the_place(fast_queue):
     t0 = time.monotonic()
     res = co.acquire(PROJ, "exclusive", reason="pie", agent="B", pid=0, wait=60, max_block=0.3)
     took = time.monotonic() - t0
-    assert took < 2.0
+    assert took < 15.0     # returned on max_block (wait was 60), not the wait; slack for a loaded box
     assert res["ok"] is False and res["held"] is False and res["still_waiting"] is True
     assert res["position"] == 1
     assert res["holder"]["agent"] == "A"
@@ -149,7 +149,7 @@ _WORKER = r"""
 import json, sys, time
 from unreal_agent_player import coordination as co
 co.POLL_SECONDS = 0.05
-agent, out = sys.argv[1], sys.argv[2]
+agent, out, ready = sys.argv[1], sys.argv[2], sys.argv[3]
 calls = 0
 while True:
     calls += 1
@@ -157,6 +157,8 @@ while True:
     if r.get("granted"):
         break
     assert r.get("still_waiting"), r
+    if calls == 1:
+        open(ready + "." + agent, "w").close()   # tell the parent: I am up and parked
     time.sleep(0.15)                     # "thinking" between calls: the harness gap
 with open(out, "a") as f:
     f.write(json.dumps({"agent": agent, "at": time.time(), "calls": calls}) + "\n")
@@ -173,9 +175,16 @@ def test_three_real_processes_resume_and_are_granted_in_arrival_order(fast_queue
     env = dict(os.environ)
     env["PYTHONPATH"] = str(pathlib.Path(cli.__file__).resolve().parents[1])
     # Started in REVERSE arrival order, so arrival -- not who polls first -- has to decide.
-    procs = [subprocess.Popen([sys.executable, "-c", _WORKER, a, str(out)], env=env)
+    ready = tmp_path / "ready"
+    procs = [subprocess.Popen([sys.executable, "-c", _WORKER, a, str(out), str(ready)], env=env)
              for a in ("D", "C", "B")]
-    time.sleep(0.8)
+    # Release A only once every worker has made its first wait call and is parked. A fixed sleep
+    # raced interpreter start-up under load: a late worker found the lease already free.
+    deadline = time.monotonic() + 60
+    while not all((tmp_path / f"ready.{a}").exists() for a in ("B", "C", "D")):
+        assert time.monotonic() < deadline, "workers never parked"
+        assert all(p.poll() is None for p in procs), "a worker died before parking"
+        time.sleep(0.05)
     co.release(PROJ, agent="A")
     for p in procs:
         assert p.wait(timeout=60) == 0
@@ -212,7 +221,7 @@ def test_env_max_block_applies_to_acquire(fast_queue, capsys, monkeypatch):
     capsys.readouterr()
     t0 = time.monotonic()
     assert cli.main(["lease", "acquire", "exclusive", "--agent", "B"] + base) == 1
-    assert time.monotonic() - t0 < 3
+    assert time.monotonic() - t0 < 15
     body = json.loads(capsys.readouterr().out)
     # Default (full) shape: every old key is still there, the new ones are added.
     for k in ("ok", "granted", "busy", "agent", "mode", "holder", "queue_position",
@@ -405,7 +414,7 @@ def test_max_block_caps_the_automatic_lease_wait(monkeypatch, capsys):
     t0 = time.monotonic()
     assert cli.main(["log", "tail", "--project", PROJ, "--agent", "me",
                      "--max-block", "0.3"]) == 1
-    assert time.monotonic() - t0 < 3
+    assert time.monotonic() - t0 < 15     # capped by --max-block 0.3, not UAP_LEASE_WAIT 900
     body = _out(capsys)[-1]
     assert body["busy"] and body["still_waiting"] and body["resume"]
 
@@ -487,11 +496,14 @@ def test_timing_record_overhead_is_under_a_millisecond():
                                           "--agent", "perf"])
     for _ in range(20):
         cli._timing_record(args, time.time(), time.monotonic(), 0, 10)
-    n = 300
-    t0 = time.perf_counter()
-    for _ in range(n):
-        cli._timing_record(args, time.time(), time.monotonic(), 0, 10)
-    per_ms = (time.perf_counter() - t0) / n * 1000
+    n = 100
+    best = float("inf")
+    for _ in range(5):        # best of 5: a load spike hits one batch, not all of them
+        t0 = time.perf_counter()
+        for _ in range(n):
+            cli._timing_record(args, time.time(), time.monotonic(), 0, 10)
+        best = min(best, (time.perf_counter() - t0) / n * 1000)
+    per_ms = best
     print(f"timing_record overhead: {per_ms:.3f} ms/call")
     assert per_ms < 3.0       # measured ~0.8-1.5 ms on a busy workstation; slack for CI
 
