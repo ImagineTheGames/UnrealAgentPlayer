@@ -1217,6 +1217,14 @@ def _turn_ok(state: dict, mode: str, agent: str) -> bool:
     return True                 # not queued at all (fail-open)
 
 
+def _ttl_note(agent: str, ttl: int) -> str:
+    """The hold TTL, stated in the acquire answer so a grant never lapses unannounced."""
+    return (f"HELD by {agent}: the hold expires {int(ttl)}s ({round(int(ttl) / 60)} min) after "
+            f"this token's LAST uap call. Reading screenshots or waiting without a uap call "
+            f"counts as idle: run `uap lease heartbeat --agent {agent}` (or any uap call with "
+            f"--agent {agent}) before then.")
+
+
 def _ttl_for(reason: str, ttl: int | None) -> int:
     if ttl:
         return int(ttl)
@@ -1256,7 +1264,9 @@ def _note_waiting(agent: str, holder, position: int, queue_len: int, ahead: list
     where = f"position {position}/{queue_len}" if position else "not yet queued"
     behind = f", behind {', '.join(ahead)}" if ahead else ""
     try:
-        print(f"uap lease: {agent} waiting {round(waited)}s - held by {who}, {where}{behind}",
+        # WAITING, never HELD: the lease belongs to `who`; `agent` (the caller) holds nothing yet.
+        print(f"uap lease: WAITING (not held) agent={agent} {round(waited)}s - lease is held by "
+              f"{who}, {where}{behind}",
               file=sys.stderr, flush=True)
     except Exception:
         pass
@@ -1378,7 +1388,9 @@ def acquire(project: str | None, mode: str, *, reason: str = "", agent: str | No
                        "requested_by": rec["requested_by"],
                        "generation": state.get("generation", 0),
                        "queued_seconds": round(_now() - started, 1),
-                       "queue_length": len(state.get("waiters", []))}
+                       "queue_length": len(state.get("waiters", [])),
+                       "state": "HELD", "ttl_seconds": int(ttl),
+                       "ttl_note": _ttl_note(agent, ttl)}
                 if parking:
                     res["held"] = True
                     res["still_waiting"] = False
@@ -1400,7 +1412,8 @@ def acquire(project: str | None, mode: str, *, reason: str = "", agent: str | No
         if parking and _now() >= block_deadline and (resume or _now() < deadline):
             # Harness-safe return: still queued, place kept (parked_until was set above).
             res = {"ok": False, "granted": False, "held": False, "still_waiting": True,
-                   "busy": True, "agent": agent, "mode": mode, "holder": holder,
+                   "state": "WAITING", "busy": True, "agent": agent, "mode": mode,
+                   "holder": holder,
                    "position": position, "queue_position": position,
                    "queue_length": queue_len, "queue_ahead": ahead,
                    "waited_seconds": round(_now() - started, 1),
@@ -1437,8 +1450,8 @@ def acquire(project: str | None, mode: str, *, reason: str = "", agent: str | No
                 _save(project, state)
             finally:
                 _release_filelock(project)
-            res = {"ok": False, "granted": False, "busy": True, "agent": agent,
-                   "mode": mode, "holder": holder,
+            res = {"ok": False, "granted": False, "state": "WAITING", "busy": True,
+                   "agent": agent, "mode": mode, "holder": holder,
                    "waited_seconds": round(max(0.0, wait), 1),
                    "queue_position": position, "queue_length": queue_len,
                    "queue_ahead": ahead,
