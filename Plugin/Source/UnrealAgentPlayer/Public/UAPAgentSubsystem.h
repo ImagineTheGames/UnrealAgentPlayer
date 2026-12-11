@@ -170,6 +170,24 @@ public:
     UFUNCTION(BlueprintCallable, Category="Agent|Input")
     FString ReleaseHeldInput(FString KeyName, FString Client);
 
+    // SLATE KEY ROUTE [17tm467crcd]. InjectKey/HoldKey enter at UGameViewportClient::InputKey,
+    // BELOW Slate, so an input pre-processor (IInputProcessor::HandleKeyDownEvent) and a focused
+    // widget's NativeOnPreviewKeyDown / NativeOnKeyDown never see them. These enter at
+    // FSlateApplication::ProcessKeyDownEvent / ProcessKeyUpEvent, where a real key does. SlateUser
+    // as on InjectAxis ("" = resolve). REFUSED (nothing sent) when that user's focus is not inside
+    // the target client's game viewport (it would land on an editor widget or a sibling client),
+    // and for Client "all". Key events only, no character event (no text-box typing).
+    // PressKeySlate = down + up in one call; HoldKeySlate = down, OS-cadence repeats, up after
+    // Seconds -- in the hold registry, so GetHeldInput / ReleaseHeldInput cover it and the KeyUp
+    // is sent on every exit including PIE ending.
+    // {"ok":true,"key","action","route":"slate","user_index","handled","up_handled","focus","pressed":true}
+    // {"ok":false,"key","error","pressed":false}
+    UFUNCTION(BlueprintCallable, Category="Agent|Input")
+    FString PressKeySlate(FString KeyName, FString SlateUser, FString Client);
+
+    UFUNCTION(BlueprintCallable, Category="Agent|Input")
+    FString HoldKeySlate(FString KeyName, float Seconds, FString SlateUser, FString Client);
+
     // JSON: {"ok":true,"held":[{key, analog, value, remaining_seconds, down}]}. `down` is
     // engine ground truth; if it disagrees with the registry, use ReleaseHeldInput("").
     UFUNCTION(BlueprintCallable, Category="Agent|Input")
