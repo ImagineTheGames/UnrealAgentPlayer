@@ -196,7 +196,7 @@ def test_cli_acquire_max_block_and_wait_brief(fast_queue, capsys):
     body = json.loads(raw)
     assert body == {"ok": False, "held": False, "still_waiting": True, "position": 1,
                     "holder": "A", "resume": "uap lease wait --agent B", "mode": "exclusive",
-                    "busy": True}
+                    "busy": True, "state": "WAITING"}
     assert len(raw) < 300 and "\n" not in raw
     assert cli.main(["lease", "release", "--agent", "A", "--force", "--brief"] + base) == 0
     assert json.loads(capsys.readouterr().out) == {"ok": True, "released": True}
