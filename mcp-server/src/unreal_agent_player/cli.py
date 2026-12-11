@@ -2528,6 +2528,14 @@ def _input(args) -> int:
             body.update(_rc_json("ReleaseHeldInput", {"KeyName": args.key or ""}, args.project,
                                  needs=_NEEDS_HOLD))
             _hold_ledger_clear(args.project, args.key or "")
+            # A grip/trigger _Axis hold is paired with a _Click key (`uap xr grip` presses both).
+            # Letting go of only the axis left the click held: the hand stayed closed [17tm4670dm4].
+            pair = None if getattr(args, "no_pair", False) else _paired_click_key(args.key or "")
+            if pair:
+                body["also_released"] = pair
+                body["also_released_result"] = _rc_json(
+                    "ReleaseHeldInput", {"KeyName": pair}, args.project, needs=_NEEDS_HOLD)
+                _hold_ledger_clear(args.project, pair)
         elif sub == "sequence-status":
             body.update(_rc_json("GetInputSequenceLog", {}, args.project, needs=_NEEDS_SEQUENCE))
         elif sub == "clients":
@@ -2590,6 +2598,15 @@ _XR_CLICKS = {"grip": "Grip_Click", "trigger": "Trigger_Click"}
 _XR_CLICK_THRESHOLD = 0.5
 
 
+_PAIRED_AXIS_RE = re.compile(r"^(OculusTouch_(?:Left|Right)_(?:Grip|Trigger))_Axis$", re.IGNORECASE)
+
+
+def _paired_click_key(key: str) -> str | None:
+    """The `_Click` key that rides with a Touch grip/trigger `_Axis` key, else None."""
+    m = _PAIRED_AXIS_RE.match((key or "").strip())
+    return f"{m.group(1)}_Click" if m else None
+
+
 def _xr_hands(which: str) -> list[str]:
     if which == "both":
         return ["Left", "Right"]          # the two controllers; the head is its own target
@@ -2646,6 +2663,7 @@ def _xr(args) -> int:
             ns.input_cmd = "release"
             ns.key = f"OculusTouch_{_XR_HANDS[args.hand]}_{tbl[args.control]}"
             ns.all = False
+            ns.no_pair = True          # this loop names the click itself
             rc = _input(ns) or rc
         return rc
     if sub == "reach":
