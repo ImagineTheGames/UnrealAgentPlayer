@@ -1022,6 +1022,27 @@ def _status_probe(project: str | None):
         _RC_PROBE_TIMEOUT[0] = None
 
 
+def _attach_down_note(out: dict, only_if=None) -> None:
+    """Editor unreachable: say why when Restart-Editor.ps1 left it down on purpose (17tm46708ew).
+    `only_if` is a probe run after the note is found (it must say the editor is unreachable)."""
+    from unreal_agent_player import rebuild_broker as _rb
+    try:
+        note = _rb.down_note()
+    except Exception:
+        note = None
+    if note and only_if is not None and not only_if():
+        note = None
+    if note:
+        out["restart_failure_note"] = note
+
+
+def _with_down_note(message, out: dict):
+    note = out.get("restart_failure_note")
+    if not message or not note:
+        return message
+    return f"{message} | editor left DOWN by Restart-Editor.ps1, see {note['path']}"
+
+
 def _status(args) -> int:
     """Preflight. Also the ONE place the CLI/plugin skew check runs by default, because it is
     the call every documented workflow starts with -- so a project whose plugin copy is behind
@@ -1040,6 +1061,7 @@ def _status(args) -> int:
     except AgentError as exc:
         out["ok"] = False
         out["error"] = str(exc)
+        _attach_down_note(out)
     # Brief mode skips the contract fetch unless asked (--contract); the default shape keeps it.
     brief = _OUT["brief"]
     if out["rc_reachable"] and (not brief or getattr(args, "contract", False)):
@@ -1049,7 +1071,7 @@ def _status(args) -> int:
         c = out.get("contract")
         _emit({"ok": out["ok"], "rc_port": out["rc_port"],
                "contract_ok": (c.get("state") == "current") if isinstance(c, dict) else None,
-               "message": (out.get("error") or (c or {}).get("message")
+               "message": (_with_down_note(out.get("error"), out) or (c or {}).get("message")
                            or ("" if c else "contract not checked (pass --contract)"))})
     else:
         _emit(out)
@@ -5259,11 +5281,25 @@ def _lease_inner(args) -> int:
             res["machine_refreshed"] = False
     else:  # status
         res = _coord.status(proj)
+        # A note on disk is the cheap precondition; only then pay for the RC probe, so a healthy
+        # editor never makes `lease status` slower.
+        _attach_down_note(res, only_if=lambda: _editor_unreachable_quick(proj))
         # Contention is only legible with both scopes side by side: "my project lease is free"
         # explains nothing when what is actually blocking you is the other project's PIE.
         res["machine"] = _coord.machine_status()
     _emit(res)
     return 0 if res.get("ok", True) else 1
+
+
+def _editor_unreachable_quick(project) -> bool:
+    """True when the editor's RC does not answer (reuses the quick `status` probe)."""
+    try:
+        _status_probe(project)
+        return False
+    except AgentError:
+        return True
+    except Exception:
+        return False
 
 
 def _rebuild(args) -> int:

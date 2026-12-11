@@ -547,6 +547,21 @@ def _classify(code: int) -> tuple[str, dict]:
     return "failed", {"editor_up": None, "error": f"restart exited {code}"}
 
 
+def down_note() -> dict | None:
+    """The note Restart-Editor.ps1 left when it exited 1/5 and left the editor DOWN on purpose
+    (Saved/Logs/RestartEditor-LastFailure.txt): path, age and the first lines (file:line and the
+    owning CL). None when there is no project root pinned or no note. The caller shows it only
+    while the editor is unreachable -- a note from an old failure is stale once the editor is up."""
+    p = failure_note_paths().get("down")
+    if p is None:
+        return None
+    try:
+        age = max(0, round(_now() - p.stat().st_mtime))
+    except OSError:
+        return None
+    return {"path": str(p), "age_s": age, "excerpt": _excerpt(p)}
+
+
 def _excerpt(path) -> str:
     try:
         lines = pathlib.Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
