@@ -133,8 +133,7 @@ def test_report_finish_exclusive_lease_holder_stops_pie(tmp_path, monkeypatch, c
     monkeypatch.setenv("UAP_REPORTS_DIR", str(tmp_path))
     import json
 
-    from unreal_agent_player import cli
-    from unreal_agent_player import coordination
+    from unreal_agent_player import cli, coordination
     calls = []
     live = {"on": True}
 
