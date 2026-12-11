@@ -2573,6 +2573,7 @@ def _input(args) -> int:
 # OculusTouch_<Hand>_Grip_Axis / _Trigger_Axis, so they ride `input axis` (same ledger, same
 # overlap refusal, same --wait) under a name that says which hand.
 
+_XR_AIM_EPS = 0.001      # cm / degrees; above the plugin's IsNearlyZero (1e-4) "unset" test
 _NEEDS_XR_AIM = ("opt-in aim-pose emulation for the injected XR controllers -- without it the "
                  "'<Hand>Aim' source answers the GRIP pose, so aim == grip")
 _NEEDS_XR_STATE = "reading back what the injected XR controllers answer (grip AND aim pose)"
@@ -2709,8 +2710,15 @@ def _xr(args) -> int:
             body["ok"] = all(cleared.values())
         elif sub == "aim":
             enabled = args.mode == "on"
-            loc = args.loc or [0.0, 0.0, 0.0]
-            rot = args.rot or [0.0, 0.0, 0.0]
+            loc = list(args.loc) if args.loc is not None else [0.0, 0.0, 0.0]
+            rot = list(args.rot) if args.rot is not None else [0.0, 0.0, 0.0]
+            # The plugin reads an all-zero delta as "unset" and applies the Quest default. A flag
+            # the caller PASSED must win, zeros included (17tm4670a3v), so an explicit all-zero
+            # delta is sent as a sub-micron epsilon the plugin does not treat as zero.
+            zero_explicit = (args.loc is not None or args.rot is not None) \
+                and not any(abs(v) > _XR_AIM_EPS for v in loc + rot)
+            if zero_explicit:
+                loc[0] = rot[0] = _XR_AIM_EPS
             if args.mode == "status":
                 body.update(_rc_json("GetXRControllerState", {}, args.project, needs=_NEEDS_XR_STATE))
             else:
