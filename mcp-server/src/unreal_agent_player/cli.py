@@ -711,7 +711,7 @@ _RUNTIME_PRESET = "UAP_RuntimePreset"
 _UAPRCPORT_RE = re.compile(r"-UAPRCPort=(\d+)", re.IGNORECASE)
 # The verbs the runtime subsystem serves, i.e. the ones a standalone client can be driven with.
 _INSTANCE_RC_CMDS = frozenset({"input", "xr", "pawn", "actor", "click", "tab", "nav", "read-ui", "stat", "rc", "sample", "log", "screenshot",
-                                "game", "helpers", "rc-batch", "status", "pie", "level"})
+                                "game", "helpers", "rc-batch", "console", "net", "status", "pie", "level"})
 # Verbs that only exist on the EDITOR subsystem. They accept the global --instance flag, but a
 # standalone `-game` client cannot serve them, so a selector that resolves to one is REFUSED
 # rather than silently answered by the editor (ticket 86akjdaq0). `--instance pid:<editor>` still
@@ -1319,6 +1319,52 @@ def _console(args) -> int:
     args.rc_func = "ExecuteConsoleCommand"
     args.params = [json.dumps({"Command": cmd})]
     return _rc(args)
+
+
+# Net emulation verb: `uap net lag|loss|timeout|off`. Each maps to NetEmulation.* console commands
+# sent through the same path as `uap console`, so --instance pid:N reaches a standalone -game
+# client in-engine (no OS input, no focus). `timeout` is 100% loss both ways: the client hears
+# nothing, so the engine raises its own ConnectionTimeout net failure after the driver timeout.
+_NET_VERBS = {
+    "lag": lambda v: [f"NetEmulation.PktLag {v}"],
+    "loss": lambda v: [f"NetEmulation.PktLoss {v}", f"NetEmulation.PktIncomingLoss {v}"],
+    "timeout": lambda v: ["NetEmulation.PktLoss 100", "NetEmulation.PktIncomingLoss 100"],
+    "off": lambda v: ["NetEmulation.Off"],
+}
+
+
+def _net(args) -> int:
+    """`uap net lag <ms> | loss <pct> | timeout | off [--instance pid:N]`."""
+    verb, val = args.net_verb, args.net_value
+    if verb in ("lag", "loss") and val is None:
+        _emit({"ok": False, "error": f"`uap net {verb}` needs a number ({'ms' if verb == 'lag' else 'percent 0-100'})"})
+        return 2
+    if verb == "loss" and not 0 <= val <= 100:
+        _emit({"ok": False, "error": "`uap net loss` takes a percent 0-100"})
+        return 2
+    if verb == "lag" and val < 0:
+        _emit({"ok": False, "error": "`uap net lag` takes milliseconds >= 0"})
+        return 2
+    cmds = _NET_VERBS[verb](val)
+    for c in cmds:
+        refusal = _net_emulation_refusal(c, args.project, scan=False)
+        if refusal:
+            _emit({"ok": False, "error": refusal})
+            return 1
+    results = []
+    try:
+        for c in cmds:
+            results.append({"command": c,
+                            "result": _rc_call("ExecuteConsoleCommand", {"Command": c}, args.project)})
+    except (AgentError, json.JSONDecodeError) as exc:
+        _emit(_err(exc))
+        return 1
+    errors = [r for r in results if isinstance(r["result"], str) and r["result"].startswith("ERROR")]
+    body = {"ok": not errors, "sent": results}
+    if verb == "timeout":
+        body["hint"] = "100% loss: watch `uap log` for ConnectionTimeout / NetworkFailure"
+    _emit(body)
+    return 1 if errors else 0
 
 
 _CONSOLE_ALIASES = frozenset({"execconsole", "execute_console", "executeconsole", "console",
@@ -4209,6 +4255,12 @@ def _net_emulation_refusal(text: str, project: str | None, *, scan: bool) -> str
     PIE/game world is live: the engine asserts in HandleInvalidWorldContext and the SHARED editor
     dies (2026-11-15). `scan` searches inside Python text; otherwise `text` is the command."""
     from unreal_agent_player.tools import console as _console
+    tgt = _RC_TARGET[0]
+    if tgt and tgt.get("role") == "game":
+        # A standalone -game client always has its game world and no editor to take down. The
+        # PIE check below asks the EDITOR (or 404s on the runtime preset): the wrong process.
+        # The runtime subsystem answers "ERROR: No active game world" if it has none.
+        return None
     rx = _console.NET_EMULATION_SCAN_RE if scan else _console._WORLD_COMMAND_RE
     if not rx.search(text or ""):
         return None
@@ -5290,6 +5342,12 @@ def build_parser() -> argparse.ArgumentParser:
                               "= rc ExecuteConsoleCommand); --client N picks a PIE client")
     con.add_argument("console_cmd", nargs="+", help="the console command, e.g. stat fps")
     con.set_defaults(func=_console)
+    netp = sub.add_parser("net", parents=[proj],
+                          help="net emulation on the game world: lag <ms> | loss <pct> | timeout | off "
+                               "(a standalone -game client via --instance pid:N)")
+    netp.add_argument("net_verb", choices=sorted(_NET_VERBS))
+    netp.add_argument("net_value", nargs="?", type=int, default=None)
+    netp.set_defaults(func=_net)
     rcb = sub.add_parser("rc-batch", parents=[proj],
                          help="run several console commands in ONE engine frame "
                               "(one Remote Control /remote/batch PUT)")
