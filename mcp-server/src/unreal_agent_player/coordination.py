@@ -2186,6 +2186,39 @@ def note_pie_started(project: str | None, *, agent: str, requested_at: float,
         _release_filelock(project)
 
 
+def pie_ownership(project: str | None, agent: str | None) -> dict:
+    """Does `agent` own the PIE session in `project`? Owner = holds the exclusive lease, or is
+    the agent that started the recorded uap PIE session (`pie_session.agent`).
+
+    Returns {"owner": bool, "reason": str, "holder": str | None}. Fails CLOSED: when the lease
+    state cannot be read, owner is False -- a caller that cannot prove it owns the session must
+    not stop it (ClickUp 17tm466wp41).
+    """
+    who = (agent or "").strip()
+    evicted = None
+    try:
+        _acquire_filelock(project)
+        try:
+            state, evicted = _refresh(project)
+            _save(project, state)
+        finally:
+            _release_filelock(project)
+            _after_eviction(project, evicted)
+    except Exception as exc:
+        return {"owner": False, "holder": None,
+                "reason": f"lease state unreadable ({type(exc).__name__}); ownership unproven"}
+    ex = state.get("exclusive") or {}
+    sess = state.get("pie_session") or {}
+    if who and str(ex.get("agent", "")) == who:
+        return {"owner": True, "reason": "holds the exclusive lease", "holder": who}
+    if who and str(sess.get("agent", "")) == who:
+        return {"owner": True, "reason": "started the PIE session", "holder": who}
+    holder = ex.get("agent") or sess.get("agent") or None
+    return {"owner": False, "holder": holder,
+            "reason": (f"PIE belongs to {holder!r}" if holder else
+                       "no lease or uap-started PIE session records this caller as owner")}
+
+
 def note_pie_stopped(project: str | None) -> None:
     """A confirmed stop: nothing uap started is running in `project` any more."""
     _acquire_filelock(project)
