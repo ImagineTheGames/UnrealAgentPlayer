@@ -514,14 +514,35 @@ def _report_finish(args) -> int:
     # and a stop that did not take says so loudly instead of leaving the next agent a live session.
     pie_stopped = False
     pie_stop_error = None
+    pie_left_running = None
     if not getattr(args, "keep_pie", False):
         proj = getattr(s, "project", None) or None
+        # Shared editor: only the session's owner stops PIE (ClickUp 17tm466wp41). Same identity
+        # the lease uses -- the --agent token. Anyone else leaves it running and says so.
+        who = _agent_token(getattr(args, "agent", None)) or _coord.default_agent_id()
+        own = _coord.pie_ownership(proj, who)
+        can_stop = bool(own["owner"])
+        if not can_stop:
+            try:
+                live = _pie_in_progress(proj, degraded=False)
+            except Exception:
+                live = False       # editor gone / RC unreachable -- nothing to leave running
+            if live:
+                pie_left_running = (f"PIE left running: caller {who!r} does not own it "
+                                    f"({own['reason']}). Pass the owner's --agent token, or stop "
+                                    "it with `uap pie stop`.")
+                try:
+                    s.add_note(pie_left_running)
+                except Exception:
+                    pass
         try:
+            if not can_stop:
+                raise RuntimeError("not the PIE owner")
             res = _pie_stop(proj, _pie_stop_timeout())
             pie_stopped = bool(res.get("stopped"))
             pie_stop_error = None if pie_stopped else res.get("error")
         except Exception:
-            pass  # editor gone / RC unreachable -- nothing to stop, still render the report
+            pass  # not owner / editor gone / RC unreachable -- still render the report
         if pie_stopped:
             # A confirmed stop ends the session the machine-wide hold was for, exactly as
             # `uap pie stop` does; otherwise the other project waits out the hold's TTL.
@@ -554,6 +575,8 @@ def _report_finish(args) -> int:
            "opened": shown.get("opened", False)}
     if pie_stop_error:
         out["pie_stop_error"] = pie_stop_error
+    if pie_left_running:
+        out["pie_left_running"] = pie_left_running
     if not s.env:
         out["warning"] = ("no diagnostics in report (env empty) -- run `uap report diag` "
                           "after `report start` to capture editor version/level/PIE state")
