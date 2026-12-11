@@ -1575,18 +1575,22 @@ def _exec(args) -> int:
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
         _emit(body)
         return 1
+    # exec-file hands over a repr()-wrapped copy when the text has ".py" in it; scan the real source.
+    orig = getattr(args, "scan_code", None) or code
+    included = _exec_included_source(orig, getattr(args, "script_path", None))
+    scan = orig + ("\n" + included if included else "")
     if getattr(args, "allow_pie_writes", False):
-        if _EXEC_PIE_WRITE_RE.search(code) and (_client_tag() or _EXEC_PIE_WORLD_RE.search(code)):
+        if _EXEC_PIE_WRITE_RE.search(scan) and (_client_tag() or _EXEC_PIE_WORLD_RE.search(scan)):
             print("!!! WARNING: --allow-pie-writes: running property/transform writes on a live PIE "
                   "world. This can crash the SHARED editor (CRASH-0BD72FF1). You own the fallout.",
                   file=sys.stderr)
     else:
         allow = _pie_write_allowlisted(getattr(args, "script_path", None))
-        if allow and _EXEC_PIE_WRITE_RE.search(code):
+        if allow and _EXEC_PIE_WRITE_RE.search(scan):
             print("note: PIE-write guard relaxed for allowlisted script "
                   f"{getattr(args, 'script_path', '')} (attach/rebuild calls still refused)",
                   file=sys.stderr)
-        pw = _exec_pie_write_refusal(code, _client_tag(), allowlisted=allow)
+        pw = _exec_pie_write_refusal(orig, _client_tag(), allowlisted=allow, included=included)
         if pw:
             body = {"ok": False, "error": pw}
             _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
@@ -1747,8 +1751,9 @@ def _exec_file(args) -> int:
     # UE's ExecuteFile mode reads the FIRST ".py" in the text as a script path, so a `# foo.py`
     # comment line made the whole file "not found" [17tm466zx66].
     from unreal_agent_player.transport import guard_py_path_trigger
+    scan_code = code
     code = guard_py_path_trigger(code)
-    return _exec(argparse.Namespace(code=code, project=args.project,
+    return _exec(argparse.Namespace(code=code, scan_code=scan_code, project=args.project,
                                     instance=getattr(args, "instance", None),
                                     unsafe_level_load=getattr(args, "unsafe_level_load", False),
                                     level_guard="warn", agent=getattr(args, "agent", None),
@@ -4160,14 +4165,112 @@ def _pie_write_allowlisted(path: str | None) -> bool:
     return any(norm.endswith(sfx) for sfx in (*_PIE_WRITE_ALLOWLIST, *extra))
 
 
-def _exec_pie_write_refusal(code: str, client_tag: str = "", allowlisted: bool = False) -> str | None:
+# The guard above only saw the text it was handed. A staging script that keeps the PIE marker
+# (`get_game_world`, `UEDPIE_`) in one file and the teleports (`set_actor_location`) in another,
+# joined by an import / exec(open(..)) / run_path, slipped through (verify job a7612d5d, 2026-12-07).
+# Scan the local source the script pulls in as well, so a split script is judged as one.
+_INCLUDE_IMPORT_RE = re.compile(r"^[ \t]*(?:from[ \t]+([.\w]+)[ \t]+import[ \t]+([\w, \t*]+)|import[ \t]+([\w., \t]+))",
+                                re.MULTILINE)
+_INCLUDE_PYFILE_RE = re.compile(r"""["']([^"'\r\n]+?\.py)["']""")
+_INCLUDE_IMPORT_MODULE_RE = re.compile(r"""import_module\(\s*["']([.\w]+)["']""")
+_INCLUDE_SYSPATH_RE = re.compile(r"""sys\.path\.(?:insert|append)\((?:[^,()]+,)?\s*r?["']([^"'\r\n]+)["']""")
+_INCLUDE_MAX_FILES = 24
+_INCLUDE_MAX_BYTES = 2_000_000
+
+
+def _exec_included_source(code: str, script_path: str | None = None) -> str:
+    """Source of the local .py files `code` imports or exec()s, followed recursively (bounded).
+
+    Search roots: the script's directory, the working directory and literal `sys.path.insert/append`
+    paths. Only files that exist are read; stdlib / site-packages never match, so they are skipped.
+    """
+    roots: list[str] = []
+    if script_path:
+        roots.append(os.path.dirname(os.path.abspath(script_path)))
+    roots.append(os.getcwd())
+    seen: set[str] = set()
+    chunks: list[str] = []
+    total = 0
+
+    def _find(rel: str, base: str, roots_: list[str]) -> str | None:
+        rel = rel.replace("\\", "/")
+        cands = [rel] if os.path.isabs(rel) else [os.path.join(r, rel) for r in (base, *roots_)]
+        for c in cands:
+            c = os.path.abspath(c)
+            if os.path.isfile(c):
+                return c
+        return None
+
+    def _module_files(mod: str, base: str, roots_: list[str]) -> list[str]:
+        dots = len(mod) - len(mod.lstrip("."))
+        parts = [x for x in mod.lstrip(".").split(".") if x]
+        found: list[str] = []
+        search = [base] if dots else roots_
+        for r in search:
+            if dots > 1:
+                r = os.path.normpath(os.path.join(r, *[".."] * (dots - 1)))
+            for sub in (os.path.join(r, *parts) + ".py", os.path.join(r, *parts, "__init__.py")):
+                if parts and os.path.isfile(sub):
+                    found.append(sub)
+        return found
+
+    def _walk(text: str, base: str, roots_: list[str], depth: int) -> None:
+        nonlocal total
+        if depth > 6:
+            return
+        extra = [m.group(1) for m in _INCLUDE_SYSPATH_RE.finditer(text)]
+        roots2 = [*roots_, *[e if os.path.isabs(e) else os.path.join(base, e) for e in extra]]
+        paths: list[str] = []
+        for m in _INCLUDE_IMPORT_RE.finditer(text):
+            if m.group(1):
+                mods = [m.group(1)]
+                if m.group(1).strip(".") == "":      # `from . import a, b`: the names are modules
+                    mods = [m.group(1) + n.strip() for n in m.group(2).split(",") if n.strip() != "*"]
+                else:
+                    mods += [m.group(1).rstrip(".") + "." + n.strip() for n in m.group(2).split(",")
+                             if n.strip() not in ("", "*")]
+            else:
+                mods = [x.strip().split(" as ")[0].strip() for x in m.group(3).split(",")]
+            for mod in mods:
+                if mod:
+                    paths += _module_files(mod, base, roots2)
+        for m in _INCLUDE_IMPORT_MODULE_RE.finditer(text):
+            paths += _module_files(m.group(1), base, roots2)
+        for m in _INCLUDE_PYFILE_RE.finditer(text):
+            f = _find(m.group(1), base, roots2)
+            if f:
+                paths.append(f)
+        for f in paths:
+            f = os.path.abspath(f)
+            if f in seen or len(seen) >= _INCLUDE_MAX_FILES:
+                continue
+            seen.add(f)
+            try:
+                with open(f, encoding="utf-8", errors="replace") as fh:
+                    src = fh.read()
+            except OSError:
+                continue
+            total += len(src)
+            if total > _INCLUDE_MAX_BYTES:
+                return
+            chunks.append(src)
+            _walk(src, os.path.dirname(f), roots2, depth + 1)
+
+    _walk(code or "", roots[0], roots, 0)
+    return "\n".join(chunks)
+
+
+def _exec_pie_write_refusal(code: str, client_tag: str = "", allowlisted: bool = False,
+                            included: str = "") -> str | None:
     """Refusal for Python that WRITES properties/transforms/attachments while aimed at a PIE world
     (any --client exec, or code that resolves a UEDPIE_ world), or None. Reads (get_*) pass.
-    `allowlisted` (an exec-file script on the allowlist) narrows it to attach / rebuild calls."""
-    m = (_EXEC_PIE_ATTACH_RE if allowlisted else _EXEC_PIE_WRITE_RE).search(code or "")
+    `allowlisted` (an exec-file script on the allowlist) narrows it to attach / rebuild calls.
+    `included` is the source of local files the script imports / exec()s, scanned with it."""
+    full = (code or "") + ("\n" + included if included else "")
+    m = (_EXEC_PIE_ATTACH_RE if allowlisted else _EXEC_PIE_WRITE_RE).search(full)
     if not m:
         return None
-    if not (client_tag or _EXEC_PIE_WORLD_RE.search(code or "")):
+    if not (client_tag or _EXEC_PIE_WORLD_RE.search(full)):
         return None
     return (f"refusing: this Python calls `{m.group(1)}(` while targeting a live PIE world. A write "
             "on a PIE component fires PostEditChange -> RerunConstructionScripts on the PIE actor "
