@@ -4094,6 +4094,34 @@ def _refuse_blank_frame(body: dict, file: str, allow_blank: bool) -> dict:
     return body
 
 
+def _editor_project_dir(project: str | None) -> str | None:
+    """The project directory of the editor matching `project` (via exec), or None."""
+    code = "import unreal\n_uap_out = unreal.Paths.project_dir()\n"
+    try:
+        d = PythonRemoteExecClient(node_project_substr=(project or "")).eval_quiet(code)
+    except AgentError:
+        return None
+    return d.strip() if isinstance(d, str) and d.strip() else None
+
+
+def _screenshot_out_path(file: str, project: str | None, agent: str | None) -> str:
+    """Absolute path the screenshot is written to.
+
+    An absolute `file` is returned unchanged. A RELATIVE one lands in
+    `<project>/Saved/AgentWork/shots/<agent>/<file>` so loose PNGs stop piling up in the project
+    root (stray-files rule, ClickUp 17tm467dk6t). If the editor's project dir cannot be read, the
+    old behaviour (relative to this process's cwd) is kept."""
+    if os.path.isabs(file):
+        return os.path.abspath(file)
+    pdir = _editor_project_dir(project)
+    if not pdir:
+        return os.path.abspath(file)
+    who = re.sub(r"[^A-Za-z0-9._-]", "_", _agent_token(agent)) or "shared"
+    out = os.path.abspath(os.path.join(pdir, "Saved", "AgentWork", "shots", who, file))
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    return out
+
+
 def _screenshot(args) -> int:
     if getattr(args, "window", None):
         return _window_screenshot(args)
@@ -4102,7 +4130,7 @@ def _screenshot(args) -> int:
         # The ENGINE writes this file relative to ITS working directory, while this process polls
         # relative to ITS OWN: a relative path is checked in the wrong place and reads as "no
         # frame rendered" (ClickUp 17tm466ft2k, Prom report). Always hand the engine an absolute path.
-        args.file = os.path.abspath(args.file)
+        args.file = _screenshot_out_path(args.file, args.project, getattr(args, "agent", None))
         head_info = None
         if getattr(args, "head_at", None) or getattr(args, "head", False):
             head_info = _screenshot_head(args)
