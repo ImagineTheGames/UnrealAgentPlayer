@@ -53,7 +53,7 @@ def _client(monkeypatch, answering, counters, **kwargs):
         counters["probe"] += 1
         return dict(by_node[n])
 
-    def run(_m, _d, node, *_a):
+    def run(_m, _d, node, *_a, **_kw):
         counters["run"] += 1
         counters["ran_on"].append(node)
         return dict(RESULT)
