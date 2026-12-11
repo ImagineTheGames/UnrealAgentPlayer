@@ -570,6 +570,7 @@ agent's code as for six, so agents now ASK for a restart and one restart serves 
 
     uap rebuild request --agent <tok> --task "<ticket> <title>" [--reason "..."]   # returns at once
     uap rebuild wait --agent <tok> [--seconds N]    # result of a rebuild that STARTED after the request
+    uap rebuild cancel --agent <tok> [--request <id>]  # withdraw a stale request; none left = no restart
     uap rebuild status                              # pending, runner, last runs
 
 - **Requests** live in `<reports>/.leases/<project>.rebuild.json` under their own O_EXCL lock.

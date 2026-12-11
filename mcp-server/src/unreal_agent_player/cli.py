@@ -4485,6 +4485,8 @@ MULTI-AGENT COORDINATION (several agents sharing one editor; see docs/agent-coor
                                             owning CL; editor_up:true = the compile preflight
                                             stopped it and nobody lost the editor).
                                             still_waiting = call again, nothing is lost.
+  uap rebuild cancel --agent <tok> [--request <id>]   withdraw a stale request; none left = no restart
+                                            (not possible once its restart is running)
   uap rebuild status                        pending requests, runner, last runs
   Editor-touching verbs auto-wait through another agent's rebuild (block then resume, not fail).
   uap lease status                          who holds the editor + why (and their --task)
@@ -4843,7 +4845,7 @@ VERBS (uap help <verb>)
   report start|assert|note|screenshot|diag|finish     the verification record
   pie start|stop|wait            play-in-editor; start blocks until the world is live
   lease acquire|wait|release|status|heartbeat|machine-status|machine-release
-  rebuild request|wait|status    one shared editor restart
+  rebuild request|wait|cancel|status  one shared editor restart
   exec "<py>" | exec-file <p>    Python in the editor (read state; never drive RPCs from it)
                                   --client N runs it against client N's PIE world (UAP_WORLD, UAP_CLIENT;
                                   get_game_world() too); a missing client is REFUSED, never the host
@@ -5170,6 +5172,8 @@ def _rebuild(args) -> int:
             mb = _max_block(args)
             secs = args.seconds if args.seconds is not None else (mb if mb is not None else 110.0)
             res = _rb.wait(proj, agent=agent, seconds=secs)
+        elif cmd == "cancel":
+            res = _rb.cancel(proj, agent=agent, request_id=getattr(args, "request", "") or "")
         elif cmd == "status":
             res = _rb.status(proj)
         else:
@@ -5934,6 +5938,12 @@ def build_parser() -> argparse.ArgumentParser:
                      help="max seconds to block this call (default --max-block, $UAP_MAX_BLOCK, "
                           "else 110). still_waiting = call again; nothing is lost.")
     rbw.set_defaults(func=_rebuild)
+    rbc = rbs.add_parser("cancel", parents=[proj],
+                         help="withdraw your pending rebuild request(s) from the next batch; no "
+                              "request left = no restart")
+    rbc.add_argument("--request", default="", help="only this request id (default: all of "
+                                                    "--agent's pending requests)")
+    rbc.set_defaults(func=_rebuild)
     rbs.add_parser("status", parents=[proj],
                    help="pending requests, the runner, the last runs").set_defaults(func=_rebuild)
     rbv = rbs.add_parser("serve", parents=[proj],
