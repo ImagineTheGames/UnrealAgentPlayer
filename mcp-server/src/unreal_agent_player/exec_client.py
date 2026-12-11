@@ -24,6 +24,9 @@ from __future__ import annotations
 
 import re
 
+import inspect
+
+from unreal_agent_player.client_world import pick_client_worlds
 from unreal_agent_player.exec_callbacks import guard_source
 from unreal_agent_player.transport import guard_py_path_trigger
 
@@ -45,6 +48,8 @@ import unreal as _uap_u
 
 __UAP_GUARD__
 
+__UAP_PICK__
+
 
 def _uap_cleanup():
     # Remote exec keeps module globals between calls, and a Python wrapper of a UWorld in them
@@ -62,7 +67,7 @@ _uap_err = None
 _uap_world = None
 _uap_found = {}
 _uap_dups = []
-_uap_cands = {}
+_uap_cands = []
 # The live play world's map name. PIE worlds leaked from EARLIER sessions (a World Memory Leak the
 # editor has not collected) keep their UEDPIE_<N>_ package prefix; ObjectIterator order is
 # arbitrary, so "first wins" answered a dead L_DevTest while the real PIE ran another map
@@ -74,6 +79,18 @@ try:
 except Exception:
     _uap_live_name = None
 _uap_live = None
+
+
+def _uap_has_ctx(_w):
+    """True when _w has a game instance, i.e. it is a WorldContext's play world; False for a
+    streamed sublevel's package world (UEDPIE_1_L_AI under L_DevTest: no game instance, no game
+    state, no pawns, time 0); None when the probe is unavailable (old unreal build)."""
+    try:
+        return _uap_u.GameplayStatics.get_game_instance(_w) is not None
+    except Exception:
+        return None
+
+
 for _uap_w in _uap_u.ObjectIterator(_uap_u.World):
     try:
         _uap_names = _uap_w.get_name() + "|" + _uap_w.get_outer().get_name()
@@ -81,16 +98,10 @@ for _uap_w in _uap_u.ObjectIterator(_uap_u.World):
         continue
     _uap_m = _uap_re.search(r"UEDPIE_(\d+)_", _uap_names)
     if _uap_m:
-        _uap_cands.setdefault(int(_uap_m.group(1)), []).append(_uap_w)
-for _uap_i, _uap_l in _uap_cands.items():
-    _uap_pick = _uap_l[0]
-    for _uap_c in _uap_l:
-        if _uap_live_name is not None and _uap_c.get_name() == _uap_live_name:
-            _uap_pick = _uap_c
-            break
-    _uap_found[_uap_i] = _uap_pick
-    # A stale PIE world of the same index must not silently replace the live one: report it.
-    _uap_dups.extend([_uap_i] * (len(_uap_l) - 1))
+        _uap_cands.append({"index": int(_uap_m.group(1)), "name": _uap_w.get_name(),
+                           "ctx": _uap_has_ctx(_uap_w), "world": _uap_w})
+_uap_found, _uap_dups, _uap_ignored = _uap_pick(_uap_cands, _uap_live_name)
+_uap_cands = None
 if _uap_auto and not _uap_found:
     # No PIE running: an editor-only script. Nothing to select, run it as written.
     _uap_world = None
@@ -103,8 +114,10 @@ elif not _uap_found:
 else:
     _uap_err = ("there is no client %d. Running the script against a different client than the "
                 "one named is the silent wrong answer this refusal exists to stop. Clients right "
-                "now: %s." % (_uap_sel, ", ".join(
-                    "%d (%s)" % (_k, _uap_found[_k].get_outer().get_name()) for _k in sorted(_uap_found))))
+                "now: %s.%s" % (_uap_sel, ", ".join(
+                    "%d (%s)" % (_k, _uap_found[_k].get_outer().get_name()) for _k in sorted(_uap_found)),
+                    (" Streamed sublevel worlds with no game instance were ignored for client(s) %s."
+                     % sorted(_uap_ignored)) if _uap_ignored else ""))
 
 def _uap_net_mode(_w):
     """Standalone / ListenServer / DedicatedServer / Client, or Unknown. Runs in the SAME exec as the
@@ -201,7 +214,8 @@ def build_client_code(code: str, selector: str, owner: str = "") -> str:
     answered, which in a multi-client PIE was the wrong one (CRASH-64FF6CF8)."""
     idx = -1 if str(selector).strip().lower() == AUTO else client_index(selector)
     # Guard first: the user's code is substituted LAST so a marker inside it is never rewritten.
-    text = (_PREAMBLE.replace("__UAP_GUARD__", guard_source(owner))
+    pick = inspect.getsource(pick_client_worlds).replace("def pick_client_worlds(", "def _uap_pick(", 1)
+    text = (_PREAMBLE.replace("__UAP_GUARD__", guard_source(owner)).replace("__UAP_PICK__", pick)
             .replace("__UAP_SEL__", str(idx)).replace("__UAP_USER__", repr(code)))
     return guard_py_path_trigger(text)
 

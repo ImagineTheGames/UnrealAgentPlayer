@@ -325,3 +325,88 @@ def test_stale_leaked_world_listed_first_does_not_win(monkeypatch):
             exec(compile(xc.build_client_code("print('W', id(UAP_WORLD))", sel), "<t>", "exec"), g)
         assert f"W {id(want)}" in buf.getvalue(), sel
         assert "UEDPIE_0_Map_PhantomJanitor" in buf.getvalue() or sel == "1"
+
+
+# --- the streamed sublevel world is never a client's game world [17tm4671m6n] ---------------------
+
+class _CtxWorld(_World):
+    """A world with a flag for 'owned by a WorldContext (has a game instance)'."""
+
+    def __init__(self, name, pkg, ctx):
+        super().__init__(name, pkg)
+        self.ctx = ctx
+
+
+def _fake_with_ctx(worlds, live):
+    fake = _fake_unreal({0: live})
+    fake.ObjectIterator = lambda cls: iter(worlds)
+
+    class _GS:
+        @staticmethod
+        def get_game_instance(w):
+            if not getattr(w, "ctx", True):
+                return None
+            return object()
+
+    fake.GameplayStatics = _GS
+    return fake
+
+
+def _run_with(fake, code, sel, monkeypatch):
+    monkeypatch.setitem(sys.modules, "unreal", fake)
+    buf = io.StringIO()
+    g: dict = {}
+    with contextlib.redirect_stdout(buf):
+        exec(compile(xc.build_client_code(code, sel), "<t>", "exec"), g)
+    return buf.getvalue()
+
+
+def test_streamed_sublevel_world_is_not_picked_even_when_listed_first(monkeypatch):
+    """The ticket: client 1 resolved UEDPIE_1_L_AI (no game instance) instead of L_DevTest."""
+    ai1 = _CtxWorld("L_AI", "/Game/L_AI/UEDPIE_1_L_AI", False)
+    ai0 = _CtxWorld("L_AI", "/Game/L_AI/UEDPIE_0_L_AI", False)
+    dev0 = _CtxWorld("L_DevTest", "/Game/L/UEDPIE_0_L_DevTest", True)
+    dev1 = _CtxWorld("L_DevTest", "/Game/L/UEDPIE_1_L_DevTest", True)
+    for sel, want, pkg in (("0", dev0, "UEDPIE_0_L_DevTest"), ("1", dev1, "UEDPIE_1_L_DevTest")):
+        out = _run_with(_fake_with_ctx([ai1, ai0, dev1, dev0], dev0), "print('W', id(UAP_WORLD))", sel, monkeypatch)
+        assert f"W {id(want)}" in out, sel
+        assert pkg in out
+
+
+def test_sublevel_wins_even_when_its_name_matches_the_live_world_name_check_is_context_first(monkeypatch):
+    """Context ownership outranks the live-name preference: a sublevel sharing the live name loses."""
+    sub = _CtxWorld("L_DevTest", "/Game/L/UEDPIE_1_L_DevTest", False)
+    real = _CtxWorld("L_DevTest", "/Game/L/UEDPIE_1_L_DevTest", True)
+    dev0 = _CtxWorld("L_DevTest", "/Game/L/UEDPIE_0_L_DevTest", True)
+    out = _run_with(_fake_with_ctx([sub, real, dev0], dev0), "print('W', id(UAP_WORLD))", "1", monkeypatch)
+    assert f"W {id(real)}" in out
+
+
+def test_client_that_exists_only_as_a_sublevel_is_refused_and_says_why(monkeypatch):
+    dev0 = _CtxWorld("L_DevTest", "/Game/L/UEDPIE_0_L_DevTest", True)
+    ai1 = _CtxWorld("L_AI", "/Game/L_AI/UEDPIE_1_L_AI", False)
+    out = _run_with(_fake_with_ctx([dev0, ai1], dev0), "print('RAN')", "1", monkeypatch)
+    assert "RAN" not in out
+    assert "REFUSED" in out and "no client 1" in out
+    assert "no game instance" in out
+
+
+def test_probe_unavailable_keeps_the_name_based_pick(monkeypatch):
+    """No GameplayStatics (old unreal): ctx unknown, behaviour as before, not a refusal."""
+    out = _run("print('W', UAP_CLIENT)", "1", _two_clients(), monkeypatch)[0]
+    assert "W 1" in out
+
+
+def test_pick_client_worlds_pure_logic():
+    from unreal_agent_player.client_world import pick_client_worlds as pick
+
+    def c(i, n, ctx, w):
+        return {"index": i, "name": n, "ctx": ctx, "world": w}
+
+    found, dups, ignored = pick(
+        [c(1, "L_AI", False, "ai"), c(1, "L_DevTest", True, "dev"), c(1, "Old", None, "unk")], None)
+    assert found == {1: "dev"} and dups == [] and ignored == {1: 1}, "known ctx beats unknown"
+    found, dups, ignored = pick([c(0, "Old", True, "old"), c(0, "Live", True, "live")], "Live")
+    assert found == {0: "live"} and dups == [0]
+    found, _, ignored = pick([c(2, "L_AI", False, "ai")], "L_DevTest")
+    assert found == {} and ignored == {2: 1}
