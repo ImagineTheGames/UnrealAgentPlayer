@@ -46,7 +46,26 @@ def _wire(monkeypatch):
 def test_two_hand_hold_releasing_one_key_sends_only_that_key(monkeypatch, capsys):
     calls = _wire(monkeypatch)
     assert cli.main(["input", "release", "OculusTouch_Left_Trigger_Axis"]) == 0
-    assert calls == [("ReleaseHeldInput", {"KeyName": "OculusTouch_Left_Trigger_Axis"})]
+    # An _Axis key drags its paired _Click with it (17tm4670dm4); nothing else is sent.
+    assert calls == [("ReleaseHeldInput", {"KeyName": "OculusTouch_Left_Trigger_Axis"}),
+                     ("ReleaseHeldInput", {"KeyName": "OculusTouch_Left_Trigger_Click"})]
+
+
+def test_releasing_a_grip_axis_also_releases_its_click(monkeypatch, capsys):
+    """17tm4670dm4: the axis alone left the _Click key held, so the hand stayed closed."""
+    calls = _wire(monkeypatch)
+    assert cli.main(["input", "release", "OculusTouch_Right_Grip_Axis"]) == 0
+    assert [c[1]["KeyName"] for c in calls] == ["OculusTouch_Right_Grip_Axis",
+                                                "OculusTouch_Right_Grip_Click"]
+    assert _out(capsys)["also_released"] == "OculusTouch_Right_Grip_Click"
+
+
+def test_releasing_a_click_or_other_key_sends_only_that_key(monkeypatch, capsys):
+    calls = _wire(monkeypatch)
+    assert cli.main(["input", "release", "OculusTouch_Right_Grip_Click"]) == 0
+    assert cli.main(["input", "release", "OculusTouch_Right_Thumbstick_Y"]) == 0
+    assert [c[1]["KeyName"] for c in calls] == ["OculusTouch_Right_Grip_Click",
+                                                "OculusTouch_Right_Thumbstick_Y"]
 
 
 def test_bare_release_is_refused_and_sends_nothing(monkeypatch, capsys):
