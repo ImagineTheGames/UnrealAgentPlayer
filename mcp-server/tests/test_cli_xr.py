@@ -106,6 +106,19 @@ def test_aim_on_without_delta_sends_zero_meaning_quest_default(monkeypatch, caps
     assert params["GripToAimRotation"] == {"Pitch": 0.0, "Yaw": 0.0, "Roll": 0.0}
 
 
+def test_aim_with_explicit_zero_delta_is_not_the_quest_default(monkeypatch, capsys):
+    # 17tm4670a3v: `--loc 0 0 0 --rot 0 0 0` must mean "aim == grip", not "unset".
+    for extra in (["--loc", "0", "0", "0", "--rot", "0", "0", "0"], ["--rot", "0", "0", "0"],
+                  ["--loc", "0", "0", "0"]):
+        calls = _wire(monkeypatch)
+        _run(["xr", "aim", "on", *extra], capsys)
+        params = calls[-1][1]
+        loc, rot = params["GripToAimLocation"], params["GripToAimRotation"]
+        vals = [loc["X"], loc["Y"], loc["Z"], rot["Pitch"], rot["Yaw"], rot["Roll"]]
+        assert max(abs(v) for v in vals) >= 1e-3, extra   # plugin treats < 1e-4 as unset
+        assert max(abs(v) for v in vals) <= 1e-3, extra   # and it is still effectively zero
+
+
 def test_aim_with_explicit_delta(monkeypatch, capsys):
     calls = _wire(monkeypatch)
     _run(["xr", "aim", "on", "--loc", "7", "0", "-6", "--rot", "-55", "0", "0"], capsys)

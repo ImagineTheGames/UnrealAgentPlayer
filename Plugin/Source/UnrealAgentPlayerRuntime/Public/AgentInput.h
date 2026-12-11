@@ -136,6 +136,54 @@ public:
     /** One analog sample stamped for a Slate user, entering the pre-processor chain. */
     static bool InjectAxisSlate(FKey Key, float Value, int32 UserIndex);
 
+    // --- Slate KEY route [17tm467crcd] ------------------------------------------------
+    // InjectKey enters at UGameViewportClient::InputKey, BELOW FSlateApplication, so a Slate
+    // input pre-processor (IInputProcessor::HandleKeyDownEvent) and every focus-routed widget
+    // handler (OnPreviewKeyDown / OnKeyDown, i.e. UMG NativeOnPreviewKeyDown / NativeOnKeyDown)
+    // never see an injected key. These enter at FSlateApplication::ProcessKeyDownEvent /
+    // ProcessKeyUpEvent instead -- the call a real keypress makes -- so the key runs the whole
+    // chain: pre-processors, then tunnel + bubble along the user's focus path, and only then
+    // (if a focused SViewport is on that path) down into the game viewport.
+    //
+    // KEY events only, no FCharacterEvent: typing into an editable text box is NOT covered.
+    // Modifiers are whatever the OS reports (App.GetModifierKeys()); a Slate-injected Shift
+    // does not set the modifier state of later events.
+    //
+    // Refuses (nothing pressed) when the resolved Slate user's focus path does not contain the
+    // TARGET game viewport: the key would otherwise go to whatever editor widget holds focus
+    // (Delete in the outliner deletes actors), or, with several PIE clients, to a SIBLING
+    // client -- Slate has one focus per user, not one per world.
+
+    /**
+     * One Slate key event for an explicit user (no resolution, no focus check: callers validate
+     * first). OutHandled = Slate's own return value (a pre-processor or a widget consumed it).
+     * Fills KeyCode / CharacterCode from FInputKeyManager so handlers that read them see real values.
+     */
+    static bool InjectKeySlate(FKey Key, bool bPressed, bool bRepeat, int32 UserIndex, bool& OutHandled);
+
+    /**
+     * Press + release one key through Slate, as the resolved user. JSON:
+     * {"ok":true,"key","action":"press","route":"slate","user_index","handled","up_handled",
+     *  "focus","pressed":true} | {"ok":false,"key","error","pressed":false}
+     */
+    static FString PressKeySlateJson(const FString& KeyName, const FString& SlateUser);
+
+    /**
+     * Hold a key on the Slate route for Seconds: KeyDown now, auto-repeat KeyDowns at the OS
+     * default cadence (first after 0.5 s, then every 1/30 s), KeyUp at the end. Uses the hold
+     * registry, so `GetHeldJson` reports it (route "slate") and ReleaseHeldJson ends it. The
+     * KeyUp is sent on EVERY exit: expiry, release, a refused/failed start, the client's world
+     * going away (PIE ended) and module shutdown.
+     */
+    static FString HoldKeySlateJson(const FString& KeyName, float Seconds, const FString& SlateUser);
+
+    /**
+     * ForEachClientJson for the Slate key verbs, which REFUSE Client "all": Slate has one focus
+     * per user, not per world, so fanning one key out to N clients would deliver it N times to
+     * the same focused widget. One client, or the default.
+     */
+    static FString SlateKeyForClientJson(const FString& Client, TFunctionRef<FString()> Fn);
+
     // --- Slate user index -------------------------------------------------------------
     /**
      * Resolve the Slate user an injected event should be stamped with. RequestedIndex of
@@ -236,6 +284,9 @@ public:
      * game-viewport route.
      */
     static bool HoldAxis(FKey Key, float Value, float Seconds, int32 SlateUserIndex = INDEX_NONE);
+
+    /** Digital key held on the SLATE route as SlateUserIndex (validated by the caller). */
+    static bool HoldKeySlate(FKey Key, float Seconds, int32 SlateUserIndex);
 
     /** Release a held input early. An invalid Key releases everything. Returns count released. */
     static int32 ReleaseHeld(FKey Key);

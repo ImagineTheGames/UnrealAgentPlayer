@@ -1217,6 +1217,14 @@ def _turn_ok(state: dict, mode: str, agent: str) -> bool:
     return True                 # not queued at all (fail-open)
 
 
+def _ttl_note(agent: str, ttl: int) -> str:
+    """The hold TTL, stated in the acquire answer so a grant never lapses unannounced."""
+    return (f"HELD by {agent}: the hold expires {int(ttl)}s ({round(int(ttl) / 60)} min) after "
+            f"this token's LAST uap call. Reading screenshots or waiting without a uap call "
+            f"counts as idle: run `uap lease heartbeat --agent {agent}` (or any uap call with "
+            f"--agent {agent}) before then.")
+
+
 def _ttl_for(reason: str, ttl: int | None) -> int:
     if ttl:
         return int(ttl)
@@ -1256,7 +1264,9 @@ def _note_waiting(agent: str, holder, position: int, queue_len: int, ahead: list
     where = f"position {position}/{queue_len}" if position else "not yet queued"
     behind = f", behind {', '.join(ahead)}" if ahead else ""
     try:
-        print(f"uap lease: {agent} waiting {round(waited)}s - held by {who}, {where}{behind}",
+        # WAITING, never HELD: the lease belongs to `who`; `agent` (the caller) holds nothing yet.
+        print(f"uap lease: WAITING (not held) agent={agent} {round(waited)}s - lease is held by "
+              f"{who}, {where}{behind}",
               file=sys.stderr, flush=True)
     except Exception:
         pass
@@ -1378,7 +1388,9 @@ def acquire(project: str | None, mode: str, *, reason: str = "", agent: str | No
                        "requested_by": rec["requested_by"],
                        "generation": state.get("generation", 0),
                        "queued_seconds": round(_now() - started, 1),
-                       "queue_length": len(state.get("waiters", []))}
+                       "queue_length": len(state.get("waiters", [])),
+                       "state": "HELD", "ttl_seconds": int(ttl),
+                       "ttl_note": _ttl_note(agent, ttl)}
                 if parking:
                     res["held"] = True
                     res["still_waiting"] = False
@@ -1400,7 +1412,8 @@ def acquire(project: str | None, mode: str, *, reason: str = "", agent: str | No
         if parking and _now() >= block_deadline and (resume or _now() < deadline):
             # Harness-safe return: still queued, place kept (parked_until was set above).
             res = {"ok": False, "granted": False, "held": False, "still_waiting": True,
-                   "busy": True, "agent": agent, "mode": mode, "holder": holder,
+                   "state": "WAITING", "busy": True, "agent": agent, "mode": mode,
+                   "holder": holder,
                    "position": position, "queue_position": position,
                    "queue_length": queue_len, "queue_ahead": ahead,
                    "waited_seconds": round(_now() - started, 1),
@@ -1437,8 +1450,8 @@ def acquire(project: str | None, mode: str, *, reason: str = "", agent: str | No
                 _save(project, state)
             finally:
                 _release_filelock(project)
-            res = {"ok": False, "granted": False, "busy": True, "agent": agent,
-                   "mode": mode, "holder": holder,
+            res = {"ok": False, "granted": False, "state": "WAITING", "busy": True,
+                   "agent": agent, "mode": mode, "holder": holder,
                    "waited_seconds": round(max(0.0, wait), 1),
                    "queue_position": position, "queue_length": queue_len,
                    "queue_ahead": ahead,
@@ -2171,6 +2184,39 @@ def note_pie_started(project: str | None, *, agent: str, requested_at: float,
         _save(project, state)
     finally:
         _release_filelock(project)
+
+
+def pie_ownership(project: str | None, agent: str | None) -> dict:
+    """Does `agent` own the PIE session in `project`? Owner = holds the exclusive lease, or is
+    the agent that started the recorded uap PIE session (`pie_session.agent`).
+
+    Returns {"owner": bool, "reason": str, "holder": str | None}. Fails CLOSED: when the lease
+    state cannot be read, owner is False -- a caller that cannot prove it owns the session must
+    not stop it (ClickUp 17tm466wp41).
+    """
+    who = (agent or "").strip()
+    evicted = None
+    try:
+        _acquire_filelock(project)
+        try:
+            state, evicted = _refresh(project)
+            _save(project, state)
+        finally:
+            _release_filelock(project)
+            _after_eviction(project, evicted)
+    except Exception as exc:
+        return {"owner": False, "holder": None,
+                "reason": f"lease state unreadable ({type(exc).__name__}); ownership unproven"}
+    ex = state.get("exclusive") or {}
+    sess = state.get("pie_session") or {}
+    if who and str(ex.get("agent", "")) == who:
+        return {"owner": True, "reason": "holds the exclusive lease", "holder": who}
+    if who and str(sess.get("agent", "")) == who:
+        return {"owner": True, "reason": "started the PIE session", "holder": who}
+    holder = ex.get("agent") or sess.get("agent") or None
+    return {"owner": False, "holder": holder,
+            "reason": (f"PIE belongs to {holder!r}" if holder else
+                       "no lease or uap-started PIE session records this caller as owner")}
 
 
 def note_pie_stopped(project: str | None) -> None:

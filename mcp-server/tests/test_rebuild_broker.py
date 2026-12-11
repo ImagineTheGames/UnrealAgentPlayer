@@ -456,3 +456,70 @@ def test_spawn_runner_real_process_exits_when_idle(tmp_path):
     assert not coord._pid_alive(pid)
     log = (rb.logs_dir() / f"{rb._key(P)}-runner.log").read_text(encoding="utf-8", errors="replace")
     assert '"served_runs": 0' in log
+
+
+# --- cancel (17tm46749ta) ----------------------------------------------------------------------
+
+def test_cancel_last_request_skips_the_restart(proj_root, spawns, clock):
+    rb.request(P, agent="a1", task="x")
+    res = rb.cancel(P, agent="a1")
+    assert res["ok"] is True and len(res["cancelled"]) == 1
+    assert res["pending"] == 0 and res["restart_skipped"] is True
+    fake = FakeRestart(clock)
+    out = rb.serve(P, run=fake)
+    assert fake.calls == [] and out["served_runs"] == 0
+    w = rb.wait(P, agent="a1", seconds=0)
+    assert w["cancelled"] is True and w["done"] is True and w["ok"] is False
+
+
+def test_cancel_keeps_other_agents_batch(proj_root, spawns, clock):
+    rb.request(P, agent="a1", task="x")
+    rb.request(P, agent="a2", task="y")
+    res = rb.cancel(P, agent="a1")
+    assert res["pending"] == 1 and res["restart_skipped"] is False
+    fake = FakeRestart(clock)
+    rb.serve(P, run=fake)
+    assert len(fake.calls) == 1
+    st = _state()
+    assert st["runs"][-1]["agents"] == ["a2"]
+    assert rb.wait(P, agent="a2", seconds=0)["result"] == "ok"
+
+
+def test_cancel_one_request_by_id(proj_root, spawns, clock):
+    first = rb.request(P, agent="a1", task="x")["request_id"]
+    second = rb.request(P, agent="a1", task="y")["request_id"]
+    res = rb.cancel(P, agent="a1", request_id=first)
+    assert res["cancelled"] == [first] and res["pending"] == 1
+    assert [q["id"] for q in rb.status(P)["pending"]] == [second]
+
+
+def test_cancel_nothing_pending_is_an_error(proj_root, spawns, clock):
+    res = rb.cancel(P, agent="ghost")
+    assert res["ok"] is False and "no pending" in res["error"]
+    assert rb.cancel(P, agent="")["ok"] is False
+
+
+def test_cancel_refuses_a_request_in_a_running_restart(proj_root, spawns, clock):
+    rb.request(P, agent="a1", task="x")
+    seen = {}
+    fake = FakeRestart(clock, during=lambda: seen.update(rb.cancel(P, agent="a1")))
+    rb.serve(P, run=fake)
+    assert seen["ok"] is False and seen["in_running_batch"] and seen["cancelled"] == []
+    assert rb.wait(P, agent="a1", seconds=0)["result"] == "ok"
+
+
+def test_cancelled_request_does_not_start_a_runner(proj_root, spawns, clock):
+    rb.request(P, agent="a1", task="x")
+    rb.cancel(P, agent="a1")
+    spawns.clear()
+    rb.wait(P, agent="a1", seconds=0)
+    assert spawns == []
+
+
+def test_cli_cancel(proj_root, spawns, capsys, clock):
+    cli.main(["rebuild", "request", "--project", P, "--agent", "cli-c", "--task", "t"])
+    capsys.readouterr()
+    assert cli.main(["rebuild", "cancel", "--project", P, "--agent", "cli-c"]) == 0
+    body = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert body["restart_skipped"] is True
+    assert cli.main(["rebuild", "cancel", "--project", P, "--agent", "cli-c"]) == 1

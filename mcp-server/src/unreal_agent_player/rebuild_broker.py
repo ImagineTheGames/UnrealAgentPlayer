@@ -16,6 +16,10 @@ So agents no longer restart the editor. They file a request and (optionally) wai
         blocks until a rebuild that STARTED AFTER your latest request has FINISHED, then returns
         its result: ok, or failed + the failure note path. `still_waiting` (exit 1) when the
         seconds run out first -- call it again; nothing is lost.
+    uap rebuild cancel --agent <tok> [--request <id>]
+        withdraws your pending requests from the next batch. If none remain pending the runner
+        exits without a restart. A request inside a restart that is already running cannot be
+        withdrawn.
     uap rebuild status
         pending requests, the runner, the last runs.
 
@@ -234,7 +238,8 @@ def _runner_alive(r: dict | None) -> bool:
 
 
 def _pending(st: dict) -> list[dict]:
-    return [r for r in st.get("requests", []) if not r.get("served_by")]
+    return [r for r in st.get("requests", [])
+            if not r.get("served_by") and not r.get("cancelled_at")]
 
 
 def _last_finished(st: dict) -> float:
@@ -256,7 +261,7 @@ def fires_at(st: dict, window: float | None = None) -> float | None:
 def _prune(st: dict) -> None:
     now = _now()
     st["requests"] = [r for r in st.get("requests", [])
-                      if not r.get("served_by")
+                      if not (r.get("served_by") or r.get("cancelled_at"))
                       or now - float(r.get("requested_at") or 0) < _KEEP_SERVED_SECONDS]
     st["runs"] = st.get("runs", [])[-_KEEP_RUNS:]
 
@@ -433,6 +438,46 @@ def request(project: str | None, *, agent: str, task: str = "", reason: str = ""
     return res
 
 
+def cancel(project: str | None, *, agent: str, request_id: str = "") -> dict:
+    """Withdraw `agent`'s pending requests (or just `request_id`) from the next batch.
+
+    A request already inside a RUNNING restart cannot be withdrawn (the editor is being killed
+    and rebuilt for the whole batch). If no request remains pending the runner finds nothing to
+    serve and exits without a restart -- that is the point: a crashed-editor request that is no
+    longer needed must not cost the shared editor a needless restart.
+    """
+    if not agent:
+        return {"ok": False, "error": "--agent <token> is required (or $UAP_AGENT_ID)."}
+    with _locked(project):
+        st = _load(project)
+        running = {i for r in st.get("runs", []) if r.get("result") == "running"
+                   for i in (r.get("batch") or [])}
+        mine = [r for r in _pending(st) if r.get("agent") == agent
+                and (not request_id or r.get("id") == request_id)]
+        cancelled, in_run = [], []
+        for r in mine:
+            if r["id"] in running:
+                in_run.append(r["id"])
+            else:
+                r["cancelled_at"] = _now()
+                cancelled.append(r["id"])
+        if cancelled:
+            _save(project, st)
+        pend = len(_pending(st))
+    if not mine:
+        return {"ok": False, "cancelled": [], "pending": pend, "agent": agent,
+                "error": "no pending rebuild request from this agent"
+                         + (f" with id {request_id}" if request_id else "")
+                         + " (already served, cancelled, or never filed)."}
+    res = {"ok": not in_run, "cancelled": cancelled, "pending": pend, "agent": agent,
+           "restart_skipped": pend == 0 and bool(cancelled)}
+    if in_run:
+        res["in_running_batch"] = in_run
+        res["error"] = ("request is already inside the running restart and cannot be withdrawn; "
+                        "wait for its result with `uap rebuild wait`.")
+    return res
+
+
 def _run_for(st: dict, run_id: str) -> dict | None:
     return next((r for r in st.get("runs", []) if r.get("id") == run_id), None)
 
@@ -472,7 +517,7 @@ def wait(project: str | None, *, agent: str, seconds: float = 110.0,
                 run = _run_for(st, req["served_by"])
             else:
                 run = None
-                if req is not None:
+                if req is not None and not req.get("cancelled_at"):
                     claimed = _claim_runner(st)     # the runner died: replace it
                     if claimed:
                         _save(project, st)
@@ -483,6 +528,11 @@ def wait(project: str | None, *, agent: str, seconds: float = 110.0,
             return {"ok": False, "done": False, "not_requested": True, "agent": agent,
                     "error": "no rebuild request from this agent. `uap rebuild request --agent "
                              "<tok> --task \"...\"` first."}
+        if req.get("cancelled_at") and not req.get("served_by"):
+            return {"ok": False, "done": True, "cancelled": True, "agent": agent,
+                    "request_id": req.get("id"),
+                    "error": "your latest rebuild request was cancelled; file a new one with "
+                             "`uap rebuild request`."}
         if req.get("served_by"):
             if run is None:
                 return {"ok": False, "done": True, "result": "unknown",
@@ -545,6 +595,21 @@ def _classify(code: int) -> tuple[str, dict]:
     if code in (EXIT_BUILD_FAILED, EXIT_LAUNCH_FAILED):
         return "failed", {"editor_up": False, "note": notes.get("down")}
     return "failed", {"editor_up": None, "error": f"restart exited {code}"}
+
+
+def down_note() -> dict | None:
+    """The note Restart-Editor.ps1 left when it exited 1/5 and left the editor DOWN on purpose
+    (Saved/Logs/RestartEditor-LastFailure.txt): path, age and the first lines (file:line and the
+    owning CL). None when there is no project root pinned or no note. The caller shows it only
+    while the editor is unreachable -- a note from an old failure is stale once the editor is up."""
+    p = failure_note_paths().get("down")
+    if p is None:
+        return None
+    try:
+        age = max(0, round(_now() - p.stat().st_mtime))
+    except OSError:
+        return None
+    return {"path": str(p), "age_s": age, "excerpt": _excerpt(p)}
 
 
 def _excerpt(path) -> str:
