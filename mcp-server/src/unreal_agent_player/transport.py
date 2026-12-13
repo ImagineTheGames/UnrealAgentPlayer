@@ -51,6 +51,26 @@ _NODE_CACHE_OFF = {"0", "false", "no", "off"}
 _FAST_PING_TIMEOUT = 0.35
 _FAST_PING_TRIES = 2
 
+# Identity probes (who is this node?) are asked of a node BEFORE the caller's command, and a busy
+# editor answers them late or never. They used to inherit the 30s command timeout and re-advertise
+# four times per node, so ONE probe of a busy editor held `uap exec` for 4 x 30s = 120s, two nodes
+# or the logged-probe fallback pushed it past 180s, and nothing said "editor busy" [17tm467bn38].
+# A probe is a localhost round trip: it answers in milliseconds or the game thread is not free.
+# $UAP_EXEC_PROBE_TIMEOUT bounds ONE probe's wait for its answer; $UAP_EXEC_SELECT_TIMEOUT bounds
+# the whole discover + identify phase. Either expiring is UE_EDITOR_BUSY, never a silent hang.
+_PROBE_READ_TIMEOUT = 6.0
+_SELECT_TIMEOUT = 25.0
+
+
+def _env_seconds(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return max(0.1, float(raw))
+    except ValueError:
+        return default
+
 
 def node_cache_enabled() -> bool:
     raw = os.environ.get("UAP_NODE_CACHE")
@@ -401,6 +421,8 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
         # True once the REAL command (not an identity probe) was written to the editor in this
         # call. From then on the script may have run, so it must never be sent a second time.
         self._command_delivered = False
+        # Set by _read_command_result when recv timed out (as opposed to a clean EOF).
+        self._read_timed_out = False
 
     # --- message helpers ---
 
@@ -644,6 +666,31 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
                 break
         return seen
 
+    def responds_to_ping(self, timeout: float = 1.5) -> bool:
+        """Does any remote-exec node answer a ping within `timeout`? Sends nothing else: no
+        command, no HTTP, so a busy editor is not given work. Pongs are produced on the editor's
+        game thread, so silence from a live process means that thread is occupied."""
+        mcast = self._make_multicast_socket()
+        dest = (self.MULTICAST_GROUP, self.MULTICAST_PORT)
+        try:
+            mcast.settimeout(0.1)
+            deadline = time.monotonic() + timeout
+            next_ping = 0.0
+            while time.monotonic() < deadline:
+                if time.monotonic() >= next_ping:
+                    mcast.sendto(self._encode(self.T_PING), dest)
+                    next_ping = time.monotonic() + 0.5
+                try:
+                    raw, _addr = mcast.recvfrom(8192)
+                except (TimeoutError, OSError):
+                    continue
+                msg = self._decode(raw)
+                if msg and msg.get("type") == self.T_PONG and msg.get("source") != self._node_id:
+                    return True
+            return False
+        finally:
+            mcast.close()
+
     def list_nodes(self) -> list[dict[str, Any]]:
         """Every Unreal node answering discovery right now, with its identity.
 
@@ -655,9 +702,18 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
         try:
             out: list[dict[str, Any]] = []
             for n in self._discover_nodes(mcast, dest):
-                out.append(self._probe_node(mcast, dest, n)
+                try:
+                    info = self._probe_node(mcast, dest, n)
+                except AgentError as exc:
+                    if exc.code is not ErrorCode.UE_EDITOR_BUSY:
+                        raise
+                    info = None
+                    busy = True
+                else:
+                    busy = False
+                out.append(info
                            or {"node": n, "project": None, "role": "unknown", "pid": None,
-                               "cmdline": "", "probe_failed": True})
+                               "cmdline": "", "probe_failed": True, **({"busy": True} if busy else {})})
             return out
         finally:
             mcast.close()
@@ -679,7 +735,12 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
             self._prior_target = self.last_target
         self.last_target = None
         self._last_candidates = []
+        select_deadline = time.monotonic() + _env_seconds("UAP_EXEC_SELECT_TIMEOUT", _SELECT_TIMEOUT)
         for n in nodes:
+            if time.monotonic() >= select_deadline:
+                raise self._editor_busy_error(
+                    "identifying the answering nodes took longer than "
+                    f"{_env_seconds('UAP_EXEC_SELECT_TIMEOUT', _SELECT_TIMEOUT):g}s")
             info = self._probe_node(mcast, dest, n)
             if info is None:
                 # A node that will not describe itself is not a node we will silently talk to.
@@ -710,7 +771,7 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
                     node: str) -> dict[str, Any] | None:
         """Ask `node` who it is -- quietly first, so discovery writes nothing to its log."""
         res = self._run_on_node(mcast, dest, node, self.quiet_expr(self.NODE_PROBE_BODY),
-                                True, "EvaluateStatement")
+                                True, "EvaluateStatement", probe=True)
         if not res:
             return None          # did not answer at all: the logged form would not either
         info = self._parse_node_info(self.decode_eval_result(res), node)
@@ -718,7 +779,8 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
             return info
         # It answered, but the quiet result could not be read. Fall back to the logged probe
         # rather than leave a live node undiscoverable; this is the only path that prints.
-        res = self._run_on_node(mcast, dest, node, self.NODE_PROBE, True, "ExecuteFile")
+        res = self._run_on_node(mcast, dest, node, self.NODE_PROBE, True, "ExecuteFile",
+                                probe=True)
         if not res:
             return None
         return self._parse_probe_output(res, node)
@@ -827,10 +889,12 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
 
     def _run_on_node(self, mcast: socket.socket, dest: tuple[str, int], node: str,
                      code: str, unattended: bool, exec_mode: str,
-                     real: bool = False) -> dict[str, Any] | None:
+                     real: bool = False, probe: bool = False) -> dict[str, Any] | None:
         """Run `code` on `node`. `real` marks the caller's own command, as opposed to an
         identity probe: once a real command is written to the editor and nothing comes back,
-        it is never re-sent (see _may_have_run_error)."""
+        it is never re-sent (see _may_have_run_error). `probe` marks an identity probe: it waits
+        `_PROBE_READ_TIMEOUT` for its answer, not the command timeout, and a connected node that
+        stays silent is a BUSY editor (UE_EDITOR_BUSY), not a reason to re-advertise."""
         cmd_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         cmd_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         cmd_server.bind(("0.0.0.0", 0))
@@ -857,7 +921,11 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
                         break
                     connected = True
                     with conn:
-                        conn.settimeout(self._exec_timeout)
+                        conn.settimeout(min(self._exec_timeout,
+                                            _env_seconds("UAP_EXEC_PROBE_TIMEOUT",
+                                                         _PROBE_READ_TIMEOUT))
+                                        if probe else self._exec_timeout)
+                        self._read_timed_out = False
                         try:
                             conn.sendall(self._encode(
                                 self.T_COMMAND, dest=node,
@@ -875,6 +943,12 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
                     if data is not None:
                         self.last_rejected.extend(rejected)
                         return data
+                    if probe and reject is None and self._read_timed_out:
+                        # Connected, probe delivered, no answer in time: the editor's game
+                        # thread is busy. Re-advertising would only queue more probes on it.
+                        raise self._editor_busy_error(
+                            "it connected back but did not answer the identity probe within "
+                            f"{_env_seconds('UAP_EXEC_PROBE_TIMEOUT', _PROBE_READ_TIMEOUT):g}s")
                     if reject is None and real and self._command_delivered:
                         # Command written, no answer inside exec_timeout (or the editor closed
                         # without one). Do NOT re-advertise: the editor would connect back when
@@ -905,6 +979,18 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
             except OSError:
                 pass  # best-effort teardown; never mask the real error
             cmd_server.close()
+
+    def _editor_busy_error(self, why: str) -> AgentError:
+        """A node answers discovery but not the identity probe: busy, not off, not down."""
+        return AgentError(
+            ErrorCode.UE_EDITOR_BUSY,
+            f"The editor is BUSY: {why}. It is alive (it answered discovery) but its game thread "
+            "is occupied -- a long automation test, an asset import, a level load, a shader or "
+            "cook wait. Nothing was sent to it; the script was NOT run.",
+            retry_hint="Wait for the editor to finish (`uap status`, Saved/Logs), then re-run. "
+                       "Do not loop retries: each one queues more work on the busy thread. "
+                       "Bounds: $UAP_EXEC_PROBE_TIMEOUT / $UAP_EXEC_SELECT_TIMEOUT.",
+        )
 
     def _may_have_run_error(self, why: str) -> AgentError:
         """The command was delivered but its result was not: it may have run, may still run."""
@@ -969,6 +1055,7 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
             try:
                 chunk = conn.recv(65536)
             except TimeoutError:
+                self._read_timed_out = True
                 break
             except OSError as exc:
                 # WinError 10054 / ECONNRESET: the editor dropped the command socket mid-read.

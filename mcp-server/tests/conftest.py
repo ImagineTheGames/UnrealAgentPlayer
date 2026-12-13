@@ -110,3 +110,11 @@ def _no_default_head(monkeypatch):
     tests/test_cli_pie_default_head.py opts back in by restoring the real function."""
     from unreal_agent_player import cli
     monkeypatch.setattr(cli, "_pie_default_head", lambda args: {"applied": False, "skipped": "test"})
+
+
+@pytest.fixture(autouse=True)
+def _no_busy_gate(monkeypatch):
+    """`uap exec` pings the real machine's remote-exec group before it does anything else
+    (cli._exec_editor_busy_refusal). A test must neither hear a developer's real editor nor
+    talk to its RC port; tests of the gate itself set UAP_BUSY_GATE=1 and fake the pieces."""
+    monkeypatch.setenv("UAP_BUSY_GATE", "0")

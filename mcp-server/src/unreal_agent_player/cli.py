@@ -1563,6 +1563,60 @@ def _exec_pie_transition_refusal(project: str | None, wait_s: float | None = Non
 _DEFER_PYTHON_RE = re.compile(r"(^|\n)\s*(import |from \w+ import |unreal\.)|\bunreal\.\w|\bprint\(")
 
 
+_BUSY_PING_TIMEOUT = 2.0
+
+
+def _tcp_alive(port: int) -> bool:
+    """Does something accept TCP on 127.0.0.1:port? The kernel accepts into the listen backlog
+    even while the owning process's game thread is busy, so True means "process alive"."""
+    import socket as _socket
+    try:
+        with _socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _exec_editor_busy_refusal(project: str | None) -> dict | None:
+    """None when exec may proceed; else an UE_EDITOR_BUSY body, WITHOUT sending the editor anything.
+
+    Every RemoteControl HTTP call this CLI makes has a client timeout. When the editor's game
+    thread is held (a long automation test, an import, a level load) the call times out, the
+    client closes the socket, and when the engine finally gets to the request it fails to write
+    the reply: `socket_send_failure`, logged as an ERROR -- which fails any automation spec that
+    counts errors although it never asserted this one [17tm467c0tw]. `uap exec` made up to four
+    such calls (transition state, IsPIEInProgress, IsInPIE, nav checks) BEFORE it ever ran code.
+
+    A remote-exec ping is a UDP datagram, not an HTTP request: nothing to abandon, nothing for
+    the engine to fail to answer. No pong from a process whose RC port still accepts TCP =
+    alive but busy, so refuse here instead of provoking the error. Fails OPEN when it cannot tell
+    (no cached RC port, nothing listening): the normal path then reports its own error."""
+    if os.environ.get("UAP_BUSY_GATE", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    try:
+        if PythonRemoteExecClient(node_project_substr=project).responds_to_ping(
+                _float_env("UAP_BUSY_PING_TIMEOUT", _BUSY_PING_TIMEOUT)):
+            return None
+        env = os.environ.get("UAP_RC_PORT")
+        port = int(env) if env and env.isdigit() else _read_port_cache(project or "_default")
+    except Exception:
+        return None
+    if not port or not _tcp_alive(int(port)):
+        return None
+    exc = AgentError(
+        ErrorCode.UE_EDITOR_BUSY,
+        f"refusing: the editor process is alive (RemoteControl port {port} accepts connections) "
+        f"but did not answer a remote-exec ping within "
+        f"{_float_env('UAP_BUSY_PING_TIMEOUT', _BUSY_PING_TIMEOUT):g}s, so its game thread is "
+        "occupied (a long automation test, import, level load or shader wait) or Remote "
+        "Execution is off. Nothing was sent to it: no HTTP poll, no script. A poll the editor "
+        "answers after we gave up is logged by the engine as an ERROR (socket_send_failure) and "
+        "fails any automation spec that counts errors.",
+        retry_hint="Wait for the editor to be free (Saved/Logs shows the test or import ending), "
+                   "then re-run; do not loop retries. Override: UAP_BUSY_GATE=0.")
+    return _err(exc)
+
+
 def _exec_defer(args) -> int:
     """`uap exec --defer "<console cmd>"`: queue a CONSOLE command for the next game tick.
 
@@ -1621,6 +1675,12 @@ def _exec(args) -> int:
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
         _emit(body)
         return 1
+    if not getattr(args, "allow_pie_transition", False):
+        busy_ed = _exec_editor_busy_refusal(args.project)
+        if busy_ed:
+            _capture("exec", {"code": code[:200]}, busy_ed, int((time.monotonic() - t0) * 1000))
+            _emit(busy_ed)
+            return 1
     nav = _exec_nav_cdo_refusal(code, args.project)
     if nav:
         body = {"ok": False, "error": nav}
