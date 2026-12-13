@@ -2201,6 +2201,15 @@ def _pie_client_remove(args) -> dict:
         listed = _rc_json("ListClients", {}, args.project, needs="listing the PIE clients")
         present = [c.get("client") for c in listed.get("clients", [])]
         if n not in present:
+            # A bad teardown ends the WHOLE session a tick later (viewport close -> EndPlayMap), so
+            # settle and look again: ok must mean the host and the other clients are still in PIE.
+            time.sleep(1.0)
+            again = _rc_json("ListClients", {}, args.project, needs="listing the PIE clients")
+            present = [c.get("client") for c in again.get("clients", [])]
+            if not present:
+                return {"ok": False, "removed": n, "remaining": [],
+                        "error": f"client {n} was removed but PIE ended with it (no host left). "
+                                 "The session did not survive the teardown; check `uap log` for RemovePIEClient."}
             return {"ok": True, "removed": n, "remaining": present}
     return {"ok": False, "removed": False, "client": n,
             "error": f"client {n} was still listed {args.timeout}s after the teardown was scheduled. "

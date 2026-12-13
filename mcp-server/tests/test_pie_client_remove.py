@@ -52,13 +52,13 @@ _SCHEDULED = json.dumps({"ok": True, "scheduled": True, "client": 2, "remaining"
 
 
 def test_remove_sends_the_client_then_polls_until_it_is_gone(monkeypatch, capsys, clock):
-    seq = iter([_clients(0, 1, 2), _clients(0, 1, 2), _clients(0, 1)])
+    seq = iter([_clients(0, 1, 2), _clients(0, 1, 2), _clients(0, 1), _clients(0, 1)])
     calls = _stub(monkeypatch, _SCHEDULED, lambda: next(seq))
     assert cli.main(["pie", "client", "remove", "2"]) == 0
     body = _out(capsys)
     assert body["ok"] is True and body["removed"] == 2 and body["remaining"] == [0, 1]
     assert calls[0] == ("RemovePIEClient", {"Client": 2})
-    assert [c[0] for c in calls].count("ListClients") == 3   # kept asking until it vanished
+    assert [c[0] for c in calls].count("ListClients") == 4   # kept asking until it vanished, then once more after settling
 
 
 def test_refusal_is_relayed_and_nothing_is_polled(monkeypatch, capsys, clock):
@@ -78,3 +78,11 @@ def test_client_that_never_goes_fails_instead_of_acking(monkeypatch, capsys, clo
     assert body["ok"] is False and body["removed"] is False
     assert "still listed" in body["error"]
     assert clock["now"] >= 3
+
+
+def test_session_that_ended_with_the_client_fails_instead_of_acking(monkeypatch, capsys, clock):
+    seq = iter([_clients(0, 1, 2), _clients(0, 1), _clients()])
+    _stub(monkeypatch, _SCHEDULED, lambda: next(seq))
+    assert cli.main(["pie", "client", "remove", "2"]) == 1
+    body = _out(capsys)
+    assert body["ok"] is False and body["remaining"] == [] and "PIE ended" in body["error"]
