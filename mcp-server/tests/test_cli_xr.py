@@ -349,3 +349,25 @@ def test_default_clear_stays_hands_only(monkeypatch, capsys):
     _head_fake(monkeypatch, sent)
     assert cli.main(["xr", "clear"]) == 0
     assert [p["Hand"] for f, p in sent if f == "ClearXRControllerOverride"] == ["Left", "Right"]
+
+
+def test_pose_warns_when_the_grip_hold_already_ended(monkeypatch, capsys, tmp_path):
+    import time
+    _wire(monkeypatch)
+    led = {"oculustouch_right_grip_axis": {"key": "OculusTouch_Right_Grip_Axis",
+                                           "ends_at": time.time() - 3.0, "client": ""}}
+    monkeypatch.setattr(cli, "_hold_ledger_read", lambda project: led)
+    rc, body = _run(["xr", "pose", "right", "30", "10", "100"], capsys)
+    assert rc == 0 and body["grip_hold_remaining_seconds"] == 0.0
+    assert "ended" in body["grip_warning"] and "--seconds" in body["grip_warning"]
+
+
+def test_pose_reports_remaining_grip_hold(monkeypatch, capsys):
+    import time
+    _wire(monkeypatch)
+    led = {"oculustouch_left_grip_axis": {"key": "OculusTouch_Left_Grip_Axis",
+                                          "ends_at": time.time() + 20.0, "client": ""}}
+    monkeypatch.setattr(cli, "_hold_ledger_read", lambda project: led)
+    rc, body = _run(["xr", "pose", "left", "30", "10", "100"], capsys)
+    assert rc == 0 and 19 < body["grip_hold_remaining_seconds"] <= 20 and "grip_warning" not in body
+    assert "grip_hold_remaining_seconds" not in _run(["xr", "pose", "right", "1", "2", "3"], capsys)[1]

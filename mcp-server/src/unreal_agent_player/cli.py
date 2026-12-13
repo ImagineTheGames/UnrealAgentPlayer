@@ -2784,6 +2784,28 @@ def _xr_rotation(args) -> tuple[float, float, float]:
                          recoverable=False) from None
 
 
+def _xr_grip_status(project, hand: str) -> dict:
+    """What the grip hold on this hand is doing, read from the hold ledger (no editor call).
+
+    `xr pose` only stores a pose; it never touches input, so it cannot drop a grip. The grip is a
+    TIMED hold (`xr grip --seconds`, default 1.0) that ends in-engine by itself, and every CLI call
+    is a ~1 s round trip, so a grip started before a reach/pose is usually already gone when the
+    pose lands (17tm467f0a7: Chair Race lets go of the throttle below its grip threshold and the
+    lever then follows the hand). Say so instead of leaving the caller to guess."""
+    key = f"OculusTouch_{hand}_Grip_Axis"
+    e = _hold_ledger_read(project).get(_hold_ledger_id(key))
+    if not e:
+        return {}
+    left = float(e.get("ends_at") or 0) - time.time()
+    if left > 0:
+        return {"grip_hold_remaining_seconds": round(left, 2)}
+    return {"grip_hold_remaining_seconds": 0.0,
+            "grip_warning": (f"the {hand.lower()} grip hold ended {-left:.1f}s ago (`xr grip` is a timed "
+                             f"hold, default 1s): this pose moved a hand that is no longer squeezing. "
+                             f"Start the grip with `uap xr grip {hand.lower()} --seconds N` N long enough "
+                             f"to cover every following pose, or re-issue it before the pose.")}
+
+
 def _xr(args) -> int:
     """`uap xr pose|clear|aim|state|grip|trigger`. See the block comment above."""
     sub = args.xr_cmd
@@ -2848,6 +2870,8 @@ def _xr(args) -> int:
                                 "moves like it does with a real headset. `uap xr state` shows "
                                 "head.applied_to / head.apply_count; `uap xr clear head` stops it "
                                 "(the head stays where it was last put).")
+            if hand in ("Left", "Right"):
+                body.update(_xr_grip_status(args.project, hand))
             if not applied:
                 body["ok"] = False
                 body["error"] = "InjectXRControllerPose returned false (no such PIE client - `uap input clients` lists them - or the agent motion controller is missing; the log names which)"
