@@ -698,6 +698,7 @@ _CLIENT_VERBS = frozenset({
     # The injected XR hands are per client too [17tm466zwx5]: a pose with no --client reaches client 0
     # ONLY (it used to reach every PIE player).
     "InjectXRControllerPose", "ClearXRControllerOverride", "SetXRAimEmulation", "GetXRControllerState",
+    "ThrowXRController",
     # `screenshot --client N` captures THAT client's own game viewport; it used to always return
     # the first client's (the host's) view [17tm466zx5y].
     "CaptureViewportWithUI",
@@ -2726,6 +2727,9 @@ _NEEDS_XR_STATE = "reading back what the injected XR controllers answer (grip AN
 _XR_HANDS = {"left": "Left", "right": "Right", "head": "Head"}
 _NEEDS_XR_HEAD = ("placing the HEAD (HMD) of a PIE client, so the server's copy of that player's head "
                   "moves as it would with a real headset")
+_NEEDS_XR_THROW = ("driving a controller along a velocity over a few frames in-engine and releasing the grip "
+                   "on the last one (`uap xr throw`)")
+_THROW_WAIT_S = 12.0
 _XR_AXES = {"grip": "Grip_Axis", "trigger": "Trigger_Axis"}
 _XR_CLICKS = {"grip": "Grip_Click", "trigger": "Trigger_Click"}
 _XR_CLICK_THRESHOLD = 0.5
@@ -2806,9 +2810,72 @@ def _xr_grip_status(project, hand: str) -> dict:
                              f"to cover every following pose, or re-issue it before the pose.")}
 
 
+def _xr_vec3(raw, what: str) -> tuple[float, float, float]:
+    parts = [p for p in re.split(r"[,\s]+", str(raw).strip()) if p]
+    try:
+        if len(parts) == 3:
+            return float(parts[0]), float(parts[1]), float(parts[2])
+    except ValueError:
+        pass
+    raise AgentError(ErrorCode.SCHEMA_VALIDATION,
+                     f"{what} wants X,Y,Z (three numbers), got {raw!r}", recoverable=False)
+
+
+def _xr_throw(args) -> int:
+    """`uap xr throw --hand left|right --vel x,y,z [--frames N] [--tracking]` [17tm467f25u].
+
+    The plugin moves the injected controller along the velocity over N game frames IN-ENGINE (a CLI
+    pose call costs ~1 s, so `xr pose` cannot give a released item any speed) and lets go of the
+    grip on the last motion frame; the grab/release path computes the release velocity from that
+    motion, as for a player. The actor's physics are never set. The grip must already be held
+    (`uap xr grip <hand> --seconds 6`) and the hand posed on the item (`uap xr reach`). The verb
+    returns when the run is done and reports what the hand did; read the ITEM from the game."""
+    t0 = time.monotonic()
+    body: dict = {"ok": True, "action": "xr throw", "hand": args.hand}
+    try:
+        vx, vy, vz = _xr_vec3(args.vel, "--vel")
+        frames = int(args.frames)
+        if frames < 2:
+            raise AgentError(ErrorCode.SCHEMA_VALIDATION, "--frames must be at least 2 (velocity needs two poses)",
+                             recoverable=False)
+        params = {"Hand": _XR_HANDS[args.hand], "Velocity": {"X": vx, "Y": vy, "Z": vz},
+                  "Frames": frames, "bWorldSpace": not args.tracking}
+        started = _rc_json("ThrowXRController", params, args.project, needs=_NEEDS_XR_THROW)
+        body.update(started)
+        body["velocity_space"] = "tracking" if args.tracking else "world"
+        if started.get("ok"):
+            deadline = time.monotonic() + _THROW_WAIT_S
+            run = None
+            while time.monotonic() < deadline:
+                st = _rc_json("GetXRControllerState", {}, args.project, needs=_NEEDS_XR_STATE)
+                blocks = st.get("clients") if isinstance(st.get("clients"), list) else [st]
+                runs = [r for b in blocks if isinstance(b, dict) for r in (b.get("throws") or [])
+                        if r.get("hand") == args.hand]
+                run = runs[0] if runs else None
+                if run and run.get("status") != "running":
+                    break
+                time.sleep(0.2)
+            body["throw"] = run
+            if not run or run.get("status") != "done":
+                body["ok"] = False
+                body["error"] = f"the throw did not finish: {(run or {}).get('status', 'no run reported')}"
+            else:
+                body["note"] = ("the hand moved and the grip was released in-engine; read the ITEM's own "
+                                "velocity / position afterwards (`uap sample`, `uap exec`) to see what the "
+                                "grab/release path made of it")
+    except (AgentError, json.JSONDecodeError) as exc:
+        body = _err(exc)
+    _capture("xr:throw", {k: v for k, v in vars(args).items() if k in ("hand", "vel", "frames", "tracking")},
+             body, int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body.get("ok") else 1
+
+
 def _xr(args) -> int:
-    """`uap xr pose|clear|aim|state|grip|trigger`. See the block comment above."""
+    """`uap xr pose|clear|aim|state|grip|trigger|throw`. See the block comment above."""
     sub = args.xr_cmd
+    if sub == "throw":
+        return _xr_throw(args)
     if sub == "release":
         # ONE hand's squeeze: its axis key and its click key, nothing else (the bare `input
         # release` used to drop every hold, the other hand's grip included).
@@ -5347,7 +5414,7 @@ _RC_PIE_START = {"StartPIE", "StartPIEMode"}
 _RC_PIE_STOP = {"StopPIE", "StopPIEEx"}
 _RC_FOREGROUND = {"InjectKey", "InjectAxis", "InjectGamepad", "InjectMouseButton",
                   "InjectMouseMove", "SetMousePosition", "ClickMouse", "HoldKey", "HoldAxis",
-                  "InjectXRButton", "InjectXRControllerPose", "NavigateUI", "SelectTab",
+                  "InjectXRButton", "InjectXRControllerPose", "ThrowXRController", "NavigateUI", "SelectTab",
                   "PressKeySlate", "HoldKeySlate",
                   "CaptureViewportWithUI", "CaptureLevelViewport", "DumpViewportUI"}
 
@@ -6044,6 +6111,16 @@ def build_parser() -> argparse.ArgumentParser:
     xrl.add_argument("hand", choices=["left", "right"])
     xrl.add_argument("control", choices=["grip", "trigger"])
     xrl.set_defaults(func=_xr)
+    xth = xrs.add_parser("throw", parents=[proj],
+                         help="move a hand at --vel over a few frames IN-ENGINE and release the grip on the "
+                              "last one (a real-path throw; needs `xr reach` + `xr grip --seconds 6` first)")
+    xth.add_argument("--hand", required=True, choices=["left", "right"])
+    xth.add_argument("--vel", required=True, metavar="X,Y,Z",
+                     help="hand velocity in cm/s (WORLD space by default; --tracking = the pawn's tracking space). "
+                          "A hard throw is 400-800 cm/s")
+    xth.add_argument("--frames", type=int, default=8, help="motion frames before the release (default 8, min 2)")
+    xth.add_argument("--tracking", action="store_true", help="--vel is in tracking space, not world space")
+    xth.set_defaults(func=_xr)
     xre = xrs.add_parser("reach", parents=[proj],
                          help="pose a hand so its GRAB SPHERE sits on an item (then `xr grip`); "
                               "returns the distance hand->target")
