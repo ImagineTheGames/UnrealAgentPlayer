@@ -99,3 +99,33 @@ async def test_dispatch_autocaptures_into_active_session(tmp_path, monkeypatch):
     s = sess_mod.active()
     tools_called = [c["tool"] for c in s.timeline]
     assert "report_assert" in tools_called
+
+
+class _FakePie:
+    """Stands in for tools.pie: a live PIE, records whether stop was called."""
+    def __init__(self):
+        self.stopped_calls = 0
+
+    async def pie_status(self, **kw):
+        return {"phase": "Playing"}
+
+    async def pie_stop(self, **kw):
+        self.stopped_calls += 1
+        return {"stopped": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner,expect_stop", [(False, False), (True, True)])
+async def test_finish_stops_pie_only_when_caller_owns_it(monkeypatch, owner, expect_stop):
+    from unreal_agent_player.tools import pie as pie_mod
+    fake = _FakePie()
+    monkeypatch.setattr(pie_mod, "pie_status", fake.pie_status)
+    monkeypatch.setattr(pie_mod, "pie_stop", fake.pie_stop)
+    monkeypatch.setattr("unreal_agent_player.coordination.pie_ownership",
+                        lambda proj, who: {"owner": owner, "reason": "test", "holder": "other"})
+    await report_start(rc=None, py_exec=None, task="T", requires_screenshot=False)
+    r = await report_finish(rc=object(), py_exec=object(), verdict="pass", summary="s")
+    assert r["ok"] is True
+    assert fake.stopped_calls == (1 if expect_stop else 0)
+    assert r["pie_stopped"] is expect_stop
+    assert ("pie_left_running" in r) is (not expect_stop)
