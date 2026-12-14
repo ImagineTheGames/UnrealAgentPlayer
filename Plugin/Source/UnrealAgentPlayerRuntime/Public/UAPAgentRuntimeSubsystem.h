@@ -96,6 +96,12 @@ public:
     // FAgentMotionController, which keeps one set of injected hands per PIE client.
     UFUNCTION(BlueprintCallable, Category="Agent|Input") bool InjectXRControllerPose(EAgentXRHand Hand, FVector Position, FRotator Orientation, bool bTracked, FString Client);
     UFUNCTION(BlueprintCallable, Category="Agent|Input") bool ClearXRControllerOverride(EAgentXRHand Hand, FString Client);
+    // THROW [17tm467f25u]: move this client's injected controller at Velocity (cm/s) for Frames frames
+    // IN-ENGINE and release the grip on the last motion frame, so the grab/release path computes a real
+    // release velocity. See FAgentMotionController::ThrowJson. bWorldSpace: Velocity is world cm/s.
+    // {"ok":true,"status":"started",...} or {"ok":false,"status":"refused","error":...}; the result
+    // is read back from GetXRControllerState ("throws").
+    UFUNCTION(BlueprintCallable, Category="Agent|Input") FString ThrowXRController(EAgentXRHand Hand, FVector Velocity, int32 Frames, bool bWorldSpace, FString Client);
     // Opt-in aim-pose emulation (OFF by default) and the injected controllers' state.
     UFUNCTION(BlueprintCallable, Category="Agent|Input") FString SetXRAimEmulation(bool bEnabled, FVector GripToAimLocation, FRotator GripToAimRotation, FString Client);
     UFUNCTION(BlueprintCallable, Category="Agent|Input") FString GetXRControllerState(FString Client);

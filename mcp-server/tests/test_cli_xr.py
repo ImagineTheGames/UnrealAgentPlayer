@@ -371,3 +371,91 @@ def test_pose_reports_remaining_grip_hold(monkeypatch, capsys):
     rc, body = _run(["xr", "pose", "left", "30", "10", "100"], capsys)
     assert rc == 0 and 19 < body["grip_hold_remaining_seconds"] <= 20 and "grip_warning" not in body
     assert "grip_hold_remaining_seconds" not in _run(["xr", "pose", "right", "1", "2", "3"], capsys)[1]
+
+
+# ---- `uap xr throw` [17tm467f25u] ------------------------------------------------------------
+
+def _throw_wire(monkeypatch, *, started=None, statuses=("running", "done")):
+    calls: list[tuple[str, dict]] = []
+    seq = iter(statuses)
+
+    def fake(func, params, project=None):
+        calls.append((func, params))
+        if func == "ThrowXRController":
+            return json.dumps(started or {"ok": True, "status": "started", "frames": params["Frames"]})
+        if func == "GetXRControllerState":
+            st = next(seq, statuses[-1])
+            return json.dumps({"ok": True, "hands": {}, "throws": [
+                {"hand": h, "status": st, "frames": 8, "release_frame": 7} for h in ("left", "right")]})
+        raise AssertionError(f"unexpected RC call {func}")
+
+    monkeypatch.setattr(cli, "_rc_call", fake)
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    return calls
+
+
+def test_throw_sends_velocity_frames_and_space(monkeypatch, capsys):
+    calls = _throw_wire(monkeypatch)
+    rc, body = _run(["xr", "throw", "--hand", "left", "--vel", "300,-50,120", "--frames", "6"], capsys)
+    assert rc == 0 and body["ok"] and body["throw"]["status"] == "done"
+    func, params = calls[0]
+    assert func == "ThrowXRController"
+    assert params == {"Hand": "Left", "Velocity": {"X": 300.0, "Y": -50.0, "Z": 120.0},
+                      "Frames": 6, "bWorldSpace": True}
+    assert body["velocity_space"] == "world"
+
+
+def test_throw_tracking_flag_and_default_frames(monkeypatch, capsys):
+    calls = _throw_wire(monkeypatch)
+    rc, _ = _run(["xr", "throw", "--hand", "right", "--vel", "0,0,500", "--tracking"], capsys)
+    assert rc == 0
+    assert calls[0][1]["bWorldSpace"] is False and calls[0][1]["Frames"] == 8 and calls[0][1]["Hand"] == "Right"
+
+
+def test_throw_never_sets_actor_velocity(monkeypatch, capsys):
+    calls = _throw_wire(monkeypatch)
+    _run(["xr", "throw", "--hand", "left", "--vel", "1,2,3"], capsys)
+    assert {f for f, _ in calls} <= {"ThrowXRController", "GetXRControllerState"}
+
+
+def test_throw_refusal_is_relayed(monkeypatch, capsys):
+    calls = _throw_wire(monkeypatch, started={"ok": False, "status": "refused", "error": "the left grip is not held"})
+    rc, body = _run(["xr", "throw", "--hand", "left", "--vel", "1,2,3"], capsys)
+    assert rc == 1 and body["ok"] is False and "not held" in body["error"]
+    assert [f for f, _ in calls] == ["ThrowXRController"]
+
+
+def test_throw_run_that_never_finishes_fails(monkeypatch, capsys):
+    _throw_wire(monkeypatch, statuses=("running",))
+    monkeypatch.setattr(cli, "_THROW_WAIT_S", 0.0)
+    rc, body = _run(["xr", "throw", "--hand", "left", "--vel", "1,2,3"], capsys)
+    assert rc == 1 and "did not finish" in body["error"]
+
+
+def test_throw_aborted_run_fails(monkeypatch, capsys):
+    _throw_wire(monkeypatch, statuses=("aborted: the PIE session ended mid-throw",))
+    rc, body = _run(["xr", "throw", "--hand", "left", "--vel", "1,2,3"], capsys)
+    assert rc == 1 and "aborted" in body["error"]
+
+
+@pytest.mark.parametrize("argv", [
+    ["xr", "throw", "--hand", "left", "--vel", "1,2"],
+    ["xr", "throw", "--hand", "left", "--vel", "a,b,c"],
+    ["xr", "throw", "--hand", "left", "--vel", "1,2,3", "--frames", "1"],
+])
+def test_throw_bad_arguments_are_refused_without_a_call(monkeypatch, capsys, argv):
+    calls = _throw_wire(monkeypatch)
+    rc, body = _run(argv, capsys)
+    assert rc == 1 and body["ok"] is False and calls == []
+
+
+def test_throw_hand_is_required_and_head_is_not_a_hand(monkeypatch, capsys):
+    _throw_wire(monkeypatch)
+    with pytest.raises(SystemExit):
+        cli.main(["xr", "throw", "--vel", "1,2,3"])
+    with pytest.raises(SystemExit):
+        cli.main(["xr", "throw", "--hand", "head", "--vel", "1,2,3"])
+
+
+def test_throw_rides_the_client_flag(monkeypatch, capsys):
+    assert "ThrowXRController" in cli._CLIENT_VERBS and "ThrowXRController" in cli._RC_FOREGROUND

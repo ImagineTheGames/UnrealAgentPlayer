@@ -349,6 +349,15 @@ bool UUAPAgentRuntimeSubsystem::ClearXRControllerOverride(EAgentXRHand Hand, FSt
     return MC->ClearPose(Client, Hand);
 }
 
+FString UUAPAgentRuntimeSubsystem::ThrowXRController(EAgentXRHand Hand, FVector Velocity, int32 Frames, bool bWorldSpace, FString Client)
+{
+    UAP_ACTIVITY(TEXT("input xr-throw"), FString());
+    FUnrealAgentPlayerRuntimeModule* Rtm = FUnrealAgentPlayerRuntimeModule::Get();
+    FAgentMotionController* MC = Rtm ? Rtm->GetMotionController() : nullptr;
+    if (!MC) { return TEXT("{\"ok\":false,\"status\":\"refused\",\"error\":\"agent motion controller not registered\"}"); }
+    return MC->ThrowJson(Client, Hand, Velocity, Frames, bWorldSpace);
+}
+
 FString UUAPAgentRuntimeSubsystem::SetXRAimEmulation(bool bEnabled, FVector GripToAimLocation, FRotator GripToAimRotation, FString Client)
 {
     UAP_ACTIVITY(TEXT("input xr-aim"), bEnabled ? TEXT("on") : TEXT("off"));

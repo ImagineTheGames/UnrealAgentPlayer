@@ -84,6 +84,21 @@ public:
     // lookup, so the per-client isolation can be unit-checked without a PIE.
     bool QueryForSlot(int32 Slot, const FName MotionSource, FRotator& OutOrientation, FVector& OutPosition) const;
 
+    // --- Throw [17tm467f25u] -------------------------------------------------------------------
+    // Drives ONE injected controller along a straight line at Velocity (cm/s) for Frames game
+    // frames, in-engine, then lets go of the grip on the last motion frame. A CLI pose call costs
+    // ~1 s, so a hand moved with `xr pose` crawls and a grabbed item is released with no
+    // velocity; here the pose advances by Velocity * (that frame's delta time) every frame, from a
+    // core ticker before the world tick, so the engine/VRExpansion sees real controller motion and
+    // computes the release velocity itself, exactly as for a player. The actor's physics are never
+    // touched. Needs: the hand's pose already injected (`xr reach`/`xr pose`) and the grip held long
+    // enough to cover the run (`xr grip <hand> --seconds N`); both are checked and refused with a
+    // reason. bWorldSpace: Velocity is world cm/s (rotated into tracking space by the pawn's yaw);
+    // otherwise it is already tracking-space. Two follow-through frames keep moving after the
+    // release (a hand does not stop dead). One client only; "all" is refused.
+    // Returns JSON {"ok":..,"status":"started"|refused,...}; progress and the result are in StateJson ("throws").
+    FString ThrowJson(const FString& Client, EAgentXRHand Hand, const FVector& Velocity, int32 Frames, bool bWorldSpace);
+
     // True when ButtonKeyName names the OTHER hand (e.g. Hand=Right, "OculusTouch_Left_X_Click"),
     // and always for Head (a head has no buttons).
     // InjectXRButton used to ignore Hand entirely; a contradiction is now refused instead of
@@ -123,6 +138,26 @@ private:
     TMap<int32, FClientState> Clients;
 
     static FHandState& HandFor(FClientState& S, EAgentXRHand Hand) { return Hand == EAgentXRHand::Head ? S.Head : S.Hands[(int32)Hand]; }
+    // One throw run (see ThrowJson). Kept after it finishes so StateJson can report what it did.
+    struct FThrowRun
+    {
+        int32 Slot = INDEX_NONE;
+        EAgentXRHand Hand = EAgentXRHand::Right;
+        FVector VelTracking = FVector::ZeroVector;
+        FVector Start = FVector::ZeroVector;
+        FVector End = FVector::ZeroVector;
+        int32 Frames = 0;             // motion frames before the release
+        int32 Step = 0;               // frames driven so far (motion + follow-through)
+        int32 ReleaseFrame = -1;      // 0-based motion frame on which the grip was released
+        double ReleaseWorldTime = 0.0;
+        double MotionSeconds = 0.0;   // sum of the per-frame dt driven up to and including the release frame
+        bool bDone = false;
+        FString Status;               // running | done | aborted: <why>
+    };
+    TArray<FThrowRun> Throws;
+    void TickThrows();
+    FString ThrowRunsJson(int32 Slot) const;
+    static constexpr int32 ThrowFollowFrames = 2;
     bool TickHead(float DeltaTime);
     void ApplyHead(UWorld* World, FHandState& Head);
     FTSTicker::FDelegateHandle HeadTicker;
