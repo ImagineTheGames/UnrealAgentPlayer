@@ -93,6 +93,10 @@ void UUAPAgentSubsystem::Initialize(FSubsystemCollectionBase& Collection)
     // and never fires). Mirrors the runtime subsystem.
     FAgentRemoteControlBootstrap::Expose(this);
 
+    // Editor-wide, not per PIE session: non-PIE timings and screenshots on an unfocused editor
+    // must not be throttled to 3 fps either. Restored in Deinitialize.
+    SuppressBackgroundThrottle(true);
+
     UE_LOG(LogUAP, Log, TEXT("UAPAgentSubsystem initialized."));
 }
 
@@ -151,7 +155,8 @@ FString UUAPAgentSubsystem::ExecuteConsoleCommand(FString Command, FString Clien
 // (UEditorPerformanceSettings::bThrottleCPUWhenNotForeground), which voids every timing taken
 // then. The old cure was to take focus - raising the editor window over whatever the human at
 // the machine was doing. Owner rule 2026-11-11: uap never activates a window. So the setting
-// itself is turned off for the length of a PIE session and put back when it ends. In memory only
+// itself is turned off for the whole editor session (set in Initialize, put back in Deinitialize;
+// PIE start/end no longer toggle it). In memory only
 // (no SaveConfig), so nothing is left changed on disk, and a crashed editor comes back with the
 // ini value. Nothing here needs, or takes, focus.
 void UUAPAgentSubsystem::SuppressBackgroundThrottle(bool bSuppress)
@@ -164,7 +169,7 @@ void UUAPAgentSubsystem::SuppressBackgroundThrottle(bool bSuppress)
         bPriorThrottleSetting = Settings->bThrottleCPUWhenNotForeground;
         Settings->bThrottleCPUWhenNotForeground = false;
         bThrottleSuppressed = true;
-        UE_LOG(LogUAP, Log, TEXT("bThrottleCPUWhenNotForeground off for the PIE session (was %d); restored when PIE ends."),
+        UE_LOG(LogUAP, Log, TEXT("bThrottleCPUWhenNotForeground off for the editor session (was %d); restored when the subsystem shuts down."),
                bPriorThrottleSetting ? 1 : 0);
     }
     else if (bThrottleSuppressed)
@@ -178,10 +183,10 @@ void UUAPAgentSubsystem::SuppressBackgroundThrottle(bool bSuppress)
 void UUAPAgentSubsystem::OnPreBeginPIE(bool)    { SuppressBackgroundThrottle(true); bPIEStarting = true; }
 void UUAPAgentSubsystem::OnPostPIEStarted(bool) { SuppressBackgroundThrottle(true); bPIEStarting = false; CurrentPhase = EAgentPIEPhase::Playing; PIEStartTimeSeconds = FPlatformTime::Seconds(); }
 void UUAPAgentSubsystem::OnPrePIEEnded(bool)    { CurrentPhase = EAgentPIEPhase::Ending; }
-void UUAPAgentSubsystem::OnEndPIE(bool)         { SuppressBackgroundThrottle(false); bPIEStarting = false; CurrentPhase = EAgentPIEPhase::NotPlaying; PIEStartTimeSeconds = 0.0; }
+void UUAPAgentSubsystem::OnEndPIE(bool)         { bPIEStarting = false; CurrentPhase = EAgentPIEPhase::NotPlaying; PIEStartTimeSeconds = 0.0; }
 void UUAPAgentSubsystem::OnPausePIE(bool)       { CurrentPhase = EAgentPIEPhase::Paused; }
 void UUAPAgentSubsystem::OnResumePIE(bool)      { CurrentPhase = EAgentPIEPhase::Playing; }
-void UUAPAgentSubsystem::OnCancelPIE()          { SuppressBackgroundThrottle(false); bPIEStarting = false; CurrentPhase = EAgentPIEPhase::NotPlaying; PIEStartTimeSeconds = 0.0; }
+void UUAPAgentSubsystem::OnCancelPIE()          { bPIEStarting = false; CurrentPhase = EAgentPIEPhase::NotPlaying; PIEStartTimeSeconds = 0.0; }
 
 EAgentPIEPhase UUAPAgentSubsystem::GetPIEPhase() const { return CurrentPhase; }
 

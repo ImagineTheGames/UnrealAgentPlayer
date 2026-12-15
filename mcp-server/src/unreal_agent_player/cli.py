@@ -1622,7 +1622,12 @@ def _exec(args) -> int:
     body: dict = {"ok": True}
     refusal = None if getattr(args, "unsafe_level_load", False) else _exec_level_load_refusal(code)
     level_warning = None
-    if refusal and getattr(args, "level_guard", "refuse") == "warn":
+    if getattr(args, "level_guard", "refuse") == "warn" and not getattr(args, "unsafe_level_load", False):
+        # exec-file only WARNS about load_level (builders open their own map) but NEVER lets a
+        # new_level through [ClickUp 17tm467fq2x].
+        refusal = _exec_new_level_refusal(code) or refusal
+    if refusal and not refusal.startswith(_NEW_LEVEL_REFUSAL_PREFIX) \
+            and getattr(args, "level_guard", "refuse") == "warn":
         # exec-file: the map-builder scripts open their own map first, so it is a warning there.
         level_warning = refusal.replace("refusing: ", "WARNING (ran anyway, exec-file): ")                                .replace(" The script was NOT run.", "")
         refusal = None
@@ -4457,6 +4462,31 @@ _EXEC_TRAVEL_RE = re.compile(
     r"\b(?:ServerTravel|ClientTravel|SeamlessTravel|OpenLevelBySoftObjectPtr)\b)")
 
 
+# Creating a level from Python tears the current world down the same nested way load_level does.
+# 2026-12-15 an exec-file `new_level` crashed the shared editor ("World Memory Leaks: 1 leaks objects
+# and packages"), because exec-file only warned. [ClickUp 17tm467fq2x]
+_EXEC_NEW_LEVEL_RE = re.compile(
+    r"\b(new_level|new_level_from_template|new_blank_map|new_map_from_template|"
+    r"NewLevel|NewLevelFromTemplate|NewBlankMap|NewMapFromTemplate)\b")
+_NEW_LEVEL_REFUSAL_PREFIX = "refusing: this Python creates a level with"
+
+
+def _exec_new_level_refusal(code: str) -> str | None:
+    """Refusal for Python that creates a level (EditorLevelLibrary.new_level, LevelEditorSubsystem
+    .new_level / new_level_from_template ...), or None. Refused in exec-file too; only
+    --unsafe-level-load overrides."""
+    m = _EXEC_NEW_LEVEL_RE.search(code or "")
+    if not m:
+        return None
+    return (f"{_NEW_LEVEL_REFUSAL_PREFIX} `{m.group(1)}`. Creating a level from editor Python (exec "
+            "AND exec-file) tears the current world down inside a Python frame and crashed the SHARED "
+            "editor on 2026-12-15 (World Memory Leaks, ClickUp 17tm467fq2x). Open an existing map "
+            "with `uap level open <map>`, or build in a scratch map: duplicate a template map asset "
+            "into Content/Developers/_AgentScratch/<token>/ (AssetTools.duplicate_asset), "
+            "`uap level open` it, and build into that. Override only on a throwaway editor with "
+            "--unsafe-level-load. The script was NOT run.")
+
+
 def _exec_level_load_refusal(code: str) -> str | None:
     """The refusal for Python that swaps the editor level, or None. A level swap from Python is the
     crash this verb exists to end, so it is refused BY DEFAULT -- a doc agents may not read does not
@@ -4883,10 +4913,10 @@ REPORT (a verification is NOT done until `report finish` emits the HTML report; 
   uap report note "<text>"
   uap report finish pass|fail "<summary>"   # pass w/o screenshot -> FAIL; also auto-stops PIE (--keep-pie to skip)
   -> attach proof: `uap screenshot <abs.png>` (auto-attaches), or `uap report screenshot <file>`
-  -> finish does NOT open a browser by default (a new window takes the OS foreground; uap never
-     activates a window). `--open` (or UAP_REPORT_OPEN=1) opts in: then each run REPLACES the
-     window the previous report opened instead of leaving a tab behind. The path is printed
-     either way.
+  -> finish opens the report in the browser by default (a browser page is fine; uap never
+     activates a GAME or EDITOR window). Each run REPLACES the window the previous report
+     opened instead of leaving a tab behind. `--no-open` (or UAP_REPORT_NO_OPEN=1 /
+     UAP_NO_BROWSER=1) opts out. The path is printed either way.
 
 PLAY-IN-EDITOR
   uap pie start --clients 2 --net-mode standalone   N clients, each its OWN standalone game (separate
@@ -5789,14 +5819,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="do not auto-stop PIE on finish (default: stop it so a finished test "
                          "never leaves the editor stuck in Play-In-Editor)")
     rf.add_argument("--no-open", dest="no_open", action="store_true",
-                    help="never open the report (the default; kept for old callers, and it wins "
-                         "over --open). Same as UAP_REPORT_NO_OPEN=1")
+                    help="do not open the report in a browser (it wins over --open). Same as "
+                         "UAP_REPORT_NO_OPEN=1")
     rf.add_argument("--open", dest="open_report", action="store_true",
-                    help="OPT IN to showing the finished report in a browser window (same as "
-                         "UAP_REPORT_OPEN=1). Off by default because a new window takes the OS "
-                         "foreground over whatever the human is doing; the path is always "
-                         "printed. When on, the report REPLACES the window the previous one "
-                         "opened rather than piling up a tab per run")
+                    help="open the finished report in a browser window (the default; kept for old "
+                         "callers). The path is always printed. The report REPLACES the "
+                         "window the previous one opened rather than piling up a tab per run")
     rf.set_defaults(func=_report_finish)
 
     st = sub.add_parser("status", parents=[proj])
@@ -5853,8 +5881,8 @@ def build_parser() -> argparse.ArgumentParser:
     exf = sub.add_parser("exec-file", parents=[proj])
     exf.add_argument("path")
     exf.add_argument("--unsafe-level-load", action="store_true", default=False,
-                     help="accepted for symmetry with `exec`; exec-file only WARNS about level "
-                          "swaps (builder scripts open their own map). Prefer `uap level open`.")
+                     help="accepted for symmetry with `exec`; exec-file only WARNS about load_level "
+                          "(builder scripts open their own map) but REFUSES new_level. Prefer `uap level open`.")
     exf.add_argument("--allow-pie-writes", action="store_true", default=False,
                     help="run Python that writes properties/transforms/attachments on a live PIE "
                          "world (set_editor_property, set_actor_*, k2_set_*, attach_to_*). Refused by "

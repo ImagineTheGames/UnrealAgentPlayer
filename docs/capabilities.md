@@ -403,7 +403,7 @@ happens to be showing a report is never touched. With no Chromium installed it f
 to the old behaviour, a tab via the default browser.
 
 - `uap report finish ... --no-open` or `UAP_REPORT_NO_OPEN=1` renders the report without
-  showing it (the older `UAP_NO_BROWSER=1` still works). The `html` path is printed either
+  showing it (reports OPEN by default; opening a browser page is fine) (the older `UAP_NO_BROWSER=1` still works). The `html` path is printed either
   way, so an agent that only quotes the path can skip the browser entirely.
 - `UAP_BROWSER_EXE` forces which browser gets the app window;
   `UAP_REPORT_OPEN_TIMEOUT` (default 6s) caps how long `finish` waits to identify the
@@ -450,9 +450,9 @@ uap never raises, focuses or sends OS input to a window. `FocusEditorWindow` was
 Everything it was for is done in-engine instead:
 
 - **Input** is injected inside the engine (viewport route / Slate route), so it needs no focus. With several PIE clients, `--client N` / `--client all` picks the client (see "Multi-client PIE" below).
-- **The 3 fps not-foreground throttle** is turned off by the plugin for the whole PIE session (`UEditorPerformanceSettings::bThrottleCPUWhenNotForeground`, in memory only) and put back when PIE ends.
+- **The 3 fps not-foreground throttle** is turned off by the plugin for the whole editor session, PIE or not (`UEditorPerformanceSettings::bThrottleCPUWhenNotForeground`, set in the subsystem's Initialize, in memory only) and put back when the subsystem shuts down.
 - **Screenshots** use the game backbuffer (`CaptureViewportWithUI`), an in-engine draw + readback of the level viewport when no PIE runs (`CaptureLevelViewport`), or a passive `PrintWindow` of a standalone client; none needs the window in front.
-- `uap report finish` no longer opens a browser window by default (a new window takes the foreground); pass `--open` or set `UAP_REPORT_OPEN=1`.
+- `uap report finish` opens the report in the browser by default (owner 2026-12-15: browser pages are fine; only real OS input and raising/focusing GAME/EDITOR windows are banned). Opt out with `--no-open`, `UAP_REPORT_NO_OPEN=1` or `UAP_NO_BROWSER=1`.
 
 ## Multi-client PIE (`--client`)
 

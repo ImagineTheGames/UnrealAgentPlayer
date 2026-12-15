@@ -256,16 +256,18 @@ def test_focus_editor_window_is_gone_from_the_plugin_and_the_cli():
         encoding="utf-8").split("_RC_FOREGROUND = {")[1].split("}")[0]))
 
 
-def test_the_plugin_turns_the_background_throttle_off_for_the_pie_session_and_restores_it():
+def test_the_plugin_turns_the_background_throttle_off_for_the_editor_session_and_restores_it():
     cpp = _plugin("UnrealAgentPlayer/Private/UAPAgentSubsystem.cpp")
     assert "bThrottleCPUWhenNotForeground = false" in cpp
     assert "Settings->bThrottleCPUWhenNotForeground = bPriorThrottleSetting" in cpp
-    # restored on every way a session can end
+    flat = cpp.replace("\r\n", "\n")
+    # editor-wide: switched off in Initialize, so non-PIE timings are never throttled either
+    assert "SuppressBackgroundThrottle(true);\n\n    UE_LOG(LogUAP, Log, TEXT(\"UAPAgentSubsystem initialized" in flat
+    # PIE end must NOT put the throttle back; only Deinitialize does
     for hook in ("OnEndPIE", "OnCancelPIE"):
-        line = [l for l in cpp.splitlines() if f"::{hook}(" in l and "SuppressBackgroundThrottle" in l]
-        assert line, f"{hook} must restore the throttle setting"
-    assert "SuppressBackgroundThrottle(false);\n    FAgentRemoteControlBootstrap::Unexpose" in \
-        cpp.replace("\r\n", "\n")
+        line = [l for l in cpp.splitlines() if f"::{hook}(" in l]
+        assert line and "SuppressBackgroundThrottle" not in line[0]
+    assert "SuppressBackgroundThrottle(false);\n    FAgentRemoteControlBootstrap::Unexpose" in flat
     # never persisted: an ini write would outlive the session
     assert "SaveConfig" not in cpp.split("SuppressBackgroundThrottle(bool bSuppress)")[1][:1200]
 
@@ -280,15 +282,25 @@ def test_the_module_never_zeroes_the_foreground_lock_timeout_and_undoes_an_old_z
     assert "Timeout == 0" in cpp
 
 
-def test_report_finish_does_not_open_a_window_by_default(tmp_path, monkeypatch):
+def test_report_finish_opens_by_default(tmp_path, monkeypatch):
     spawned = []
     monkeypatch.setattr(viewer, "_spawn", lambda exe, url: spawned.append(url) or True)
     monkeypatch.setattr(viewer, "find_app_browser", lambda: "chrome.exe")
     monkeypatch.delenv("UAP_REPORT_OPEN", raising=False)
     monkeypatch.delenv("UAP_REPORT_NO_OPEN", raising=False)
     monkeypatch.delenv("UAP_NO_BROWSER", raising=False)
+    monkeypatch.setattr(viewer, "_await_window", lambda before, deadline: 0)
+    monkeypatch.setattr(viewer, "list_windows", list)
+    monkeypatch.setattr(viewer, "_read_state", dict)
+    monkeypatch.setattr(viewer, "_write_state", lambda s: None)
     res = viewer.open_report(tmp_path / "index.html")
-    assert res["opened"] is False and res["mode"] == "none" and spawned == []
+    assert res["opened"] is True and len(spawned) == 1
+    for name in ("UAP_REPORT_NO_OPEN", "UAP_NO_BROWSER"):
+        spawned.clear()
+        monkeypatch.setenv(name, "1")
+        res = viewer.open_report(tmp_path / "index.html")
+        assert res["opened"] is False and spawned == []
+        monkeypatch.delenv(name)
 
 
 def test_report_finish_opens_only_when_asked(tmp_path, monkeypatch):
@@ -315,7 +327,7 @@ def test_report_finish_opens_only_when_asked(tmp_path, monkeypatch):
 @pytest.mark.skipif(os.name != "nt", reason="STARTUPINFO is Windows only")
 def test_a_launched_game_window_is_not_activated():
     kw = game_mod._no_activate_kwargs()
-    assert kw["startupinfo"].wShowWindow == 7          # SW_SHOWMINNOACTIVE
+    assert kw["startupinfo"].wShowWindow == 4          # SW_SHOWNOACTIVATE
     assert kw["startupinfo"].dwFlags & 0x1             # STARTF_USESHOWWINDOW
 
 
