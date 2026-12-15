@@ -4862,10 +4862,10 @@ REPORT (a verification is NOT done until `report finish` emits the HTML report; 
   uap report note "<text>"
   uap report finish pass|fail "<summary>"   # pass w/o screenshot -> FAIL; also auto-stops PIE (--keep-pie to skip)
   -> attach proof: `uap screenshot <abs.png>` (auto-attaches), or `uap report screenshot <file>`
-  -> finish does NOT open a browser by default (a new window takes the OS foreground; uap never
-     activates a window). `--open` (or UAP_REPORT_OPEN=1) opts in: then each run REPLACES the
-     window the previous report opened instead of leaving a tab behind. The path is printed
-     either way.
+  -> finish opens the report in the browser by default (a browser page is fine; uap never
+     activates a GAME or EDITOR window). Each run REPLACES the window the previous report
+     opened instead of leaving a tab behind. `--no-open` (or UAP_REPORT_NO_OPEN=1 /
+     UAP_NO_BROWSER=1) opts out. The path is printed either way.
 
 PLAY-IN-EDITOR
   uap pie start --clients 2 --net-mode standalone   N clients, each its OWN standalone game (separate
@@ -5766,14 +5766,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="do not auto-stop PIE on finish (default: stop it so a finished test "
                          "never leaves the editor stuck in Play-In-Editor)")
     rf.add_argument("--no-open", dest="no_open", action="store_true",
-                    help="never open the report (the default; kept for old callers, and it wins "
-                         "over --open). Same as UAP_REPORT_NO_OPEN=1")
+                    help="do not open the report in a browser (it wins over --open). Same as "
+                         "UAP_REPORT_NO_OPEN=1")
     rf.add_argument("--open", dest="open_report", action="store_true",
-                    help="OPT IN to showing the finished report in a browser window (same as "
-                         "UAP_REPORT_OPEN=1). Off by default because a new window takes the OS "
-                         "foreground over whatever the human is doing; the path is always "
-                         "printed. When on, the report REPLACES the window the previous one "
-                         "opened rather than piling up a tab per run")
+                    help="open the finished report in a browser window (the default; kept for old "
+                         "callers). The path is always printed. The report REPLACES the "
+                         "window the previous one opened rather than piling up a tab per run")
     rf.set_defaults(func=_report_finish)
 
     st = sub.add_parser("status", parents=[proj])

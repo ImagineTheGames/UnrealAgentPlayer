@@ -1315,7 +1315,7 @@ foreground window, and every client must be drivable without it.
   AttachThreadInput, SetForegroundWindow), a persistent `ForegroundLockTimeout=0` write at module startup (it let
   any background process jump in front of the user; a leftover 0 is restored to the 200000 ms default),
   `FSlateApplication::SetCursorPos` and `APlayerController::SetMouseLocation` (both end in the OS cursor), and a
-  browser window opened by `report finish`. All removed; `report finish --open` / `UAP_REPORT_OPEN=1` opts in. The
+  browser window opened by `report finish`. All removed except the browser window, which owner 2026-12-15 re-allowed (browser pages are fine): `report finish` opens the report by default; `--no-open` / `UAP_REPORT_NO_OPEN=1` / `UAP_NO_BROWSER=1` opt out. The
   editor's 3 fps not-foreground throttle is switched off in memory for the PIE session instead of by taking focus.
 
 **BREAKING (plugin):** 13 UFUNCTIONs gained a trailing `FString Client` parameter, `FocusEditorWindow` was removed.
