@@ -16,6 +16,7 @@ from datetime import datetime as datetime_cls
 from datetime import timezone
 
 from unreal_agent_player import coordination as _coord
+from unreal_agent_player import imaging
 from unreal_agent_player import social_guard as _social
 from unreal_agent_player import throttle as _throttle
 from unreal_agent_player import vr_simulator as _vr_sim
@@ -321,9 +322,14 @@ def _device_shot(args, platform: str, ident: str, file: str | None) -> tuple[dic
         body["error"] = f"device capture failed: {exc}"
         return body, 1
     os.makedirs(os.path.dirname(file) or ".", exist_ok=True)
-    with open(file, "wb") as fh:
+    imaging.set_png_mode(bool(getattr(args, "png", False)))
+    file = imaging.resolve_target(file, imaging.PNG_MODE)
+    raw = file if not imaging.is_jpeg_path(file) else imaging.raw_png_path(file)
+    with open(raw, "wb") as fh:
         fh.write(png)
-    stats = png_blank_stats(file)
+    stats = png_blank_stats(raw)
+    if raw != file and stats.get("blank") is not True:
+        imaging.finish_jpeg({}, raw, file)
     body.update({"path": file, "exists": True, "source": dc.describe(stamp), "stamp": stamp,
                  "provenance": dc.provenance(stamp), "blank": stats.get("blank")})
     if stats.get("blank") is True:
@@ -334,7 +340,8 @@ def _device_shot(args, platform: str, ident: str, file: str | None) -> tuple[dic
         body["report"] = refusal
     elif s is not None:
         rel = s.add_screenshot(file, getattr(args, "caption", "") or "",
-                               provenance=dc.provenance(stamp), source=stamp)
+                               provenance=dc.provenance(stamp), source=stamp,
+                               keep_png=imaging.PNG_MODE)
         body["attached"] = rel
         try:
             s.add_tool_call("device screenshot", {"platform": platform, "device": ident, "file": file},
@@ -376,7 +383,8 @@ def _report_screenshot(args) -> int:
     s = _require_active(getattr(args, "agent", None))
     if s is None:
         return 2
-    rel = s.add_screenshot(args.file, args.caption)
+    imaging.set_png_mode(bool(getattr(args, "png", False)))
+    rel = s.add_screenshot(args.file, args.caption, keep_png=imaging.PNG_MODE)
     _emit({"ok": rel is not None, "attached": rel, "file": args.file})
     return 0 if rel is not None else 1
 
@@ -1023,7 +1031,8 @@ def _capture(tool: str, args: dict, body: dict, ms: int) -> None:
         if tool == "screenshot" and body.get("path") and body.get("exists"):
             prov = body.get("provenance")
             s.add_screenshot(body["path"], body.get("caption", ""), provenance=prov,
-                             source={"kind": "editor", "project": prov} if prov else None)
+                             source={"kind": "editor", "project": prov} if prov else None,
+                             keep_png=imaging.PNG_MODE)
     except Exception:
         pass
 
@@ -4095,6 +4104,8 @@ def _window_screenshot(args) -> int:
     if not os.path.isabs(args.file):
         body["error"] = f"pass an ABSOLUTE path for the image, got {args.file!r}"
         return _done(body)
+    imaging.set_png_mode(bool(getattr(args, "png", False)))
+    args.file = imaging.resolve_target(args.file, imaging.PNG_MODE)
     if frames < 1 or frames > _MAX_FRAMES:
         body["error"] = f"--frames must be 1..{_MAX_FRAMES}, got {frames}"
         return _done(body)
@@ -4142,8 +4153,11 @@ def _window_screenshot(args) -> int:
                               width=w, height=h, frame=i, frames=frames, offset_ms=off,
                               captured_at=at)
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(path, "wb") as fh:
-            fh.write(wc.bgra_to_png(w, h, px))
+        if imaging.is_jpeg_path(path):
+            imaging.bgra_to_jpeg(w, h, px, path)
+        else:
+            with open(path, "wb") as fh:
+                fh.write(wc.bgra_to_png(w, h, px))
         row = {"path": path, "frame": i, "offset_ms": off, "size": [w, h],
                "blank": stats["blank"], "stats": stats, "source": stamp}
         if stats["blank"]:
@@ -4185,7 +4199,7 @@ def _window_screenshot(args) -> int:
             if frames > 1:
                 cap = f"{cap} (frame {row['frame']}/{frames}, +{row['offset_ms']} ms)".strip()
             rel = s.add_screenshot(row["path"], cap, provenance=target.info.get("project"),
-                                   source=row["source"])
+                                   source=row["source"], keep_png=imaging.PNG_MODE)
             if rel:
                 attached.append(rel)
         body["attached"] = attached
@@ -4340,6 +4354,10 @@ def _screenshot(args) -> int:
         # relative to ITS OWN: a relative path is checked in the wrong place and reads as "no
         # frame rendered" (ClickUp 17tm466ft2k, Prom report). Always hand the engine an absolute path.
         args.file = _screenshot_out_path(args.file, args.project, getattr(args, "agent", None))
+        imaging.set_png_mode(bool(getattr(args, "png", False)))
+        final_file = imaging.resolve_target(args.file, imaging.PNG_MODE)
+        # The engine writes a PNG; it is encoded to JPEG here once the frame is judged non-blank.
+        args.file = imaging.raw_png_path(final_file) if imaging.is_jpeg_path(final_file) else final_file
         head_info = None
         if getattr(args, "head_at", None) or getattr(args, "head", False):
             head_info = _screenshot_head(args)
@@ -4373,6 +4391,9 @@ def _screenshot(args) -> int:
             body = _screenshot_body(args.file, os.path.exists(args.file))
             if body.get("exists"):
                 body = _refuse_blank_frame(body, args.file, bool(getattr(args, "allow_blank", False)))
+        if body.get("exists") and body.get("ok") and args.file != final_file:
+            body = imaging.finish_jpeg(body, args.file, final_file)
+            args.file = body["path"]
         body["caption"] = args.caption
         if head_info:
             body["head_pose"] = head_info
@@ -5753,6 +5774,8 @@ def build_parser() -> argparse.ArgumentParser:
     rsh = rep.add_parser("screenshot", parents=[common])
     rsh.add_argument("file", nargs="?", default=None)
     rsh.add_argument("--caption", default="")
+    rsh.add_argument("--png", action="store_true",
+                     help="keep a PNG as PNG in the report (default: re-encoded to JPEG q85)")
     rsh.add_argument("--source", default=None, metavar="device:quest:SERIAL|device:frame:HOST",
                      help="uap captures from that device itself (adb screencap / ssh) and stamps "
                           "it as the source, which counts as pass proof. Only a device spec uap "
@@ -5936,6 +5959,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "Ambiguous matches are refused with the candidates listed.")
     sc.add_argument("--frames", type=int, default=1,
                     help=f"with --window: capture N frames (1..{_MAX_FRAMES}) as motion proof")
+    sc.add_argument("--png", action="store_true",
+                    help="write a lossless PNG instead of the default JPEG (quality 85, full "
+                         "resolution). Only for pixel-exact needs: a PNG is ~10x larger and "
+                         "reports full of them filled the disk")
     sc.add_argument("--editor", action="store_true",
                     help="capture the LEVEL EDITOR viewport even while PIE runs (default with no PIE)")
     sc.add_argument("--allow-blank", dest="allow_blank", action="store_true",
@@ -6156,11 +6183,12 @@ def build_parser() -> argparse.ArgumentParser:
     dvsh = dvs.add_parser("screenshot", parents=[proj],
                           help="capture the device screen itself, stamp source=device:..., attach "
                                "to the report; counts as pass proof")
-    dvsh.add_argument("file", help="absolute .png path to write")
+    dvsh.add_argument("file", help="absolute image path to write (.png is saved as .jpg unless --png)")
     dvsh.add_argument("--quest", default=None, metavar="SERIAL", help="adb serial (adb exec-out screencap)")
     dvsh.add_argument("--frame", default=None, metavar="HOST",
                       help="ssh host of the Steam Frame (grim; override with $UAP_FRAME_SHOT_CMD)")
     dvsh.add_argument("--caption", default="")
+    dvsh.add_argument("--png", action="store_true", help="write a lossless PNG instead of JPEG q85")
     dvsh.set_defaults(func=_device)
     gm = sub.add_parser("game", help="control a standalone -game client (needs --instance)")
     gms = gm.add_subparsers(dest="game_cmd", required=True)

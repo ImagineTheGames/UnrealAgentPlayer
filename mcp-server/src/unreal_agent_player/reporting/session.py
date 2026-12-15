@@ -56,7 +56,8 @@ class ReportSession:
 
     def add_screenshot(self, src_path: str, caption: str = "",
                        provenance: str | None = None,
-                       source: dict[str, Any] | None = None) -> str | None:
+                       source: dict[str, Any] | None = None,
+                       keep_png: bool = False) -> str | None:
         # provenance = the project of the editor (or standalone client) the shot was captured
         # FROM, stamped by `uap screenshot` / `uap screenshot --window`. Used to reject a pass
         # whose only proof is a shot of another editor. `source` is the full stamp (process,
@@ -71,8 +72,22 @@ class ReportSession:
             })
             self._persist()
             return None
-        rel = f"screenshots/{idx:03d}.png"
-        shutil.copyfile(src, self.run_dir / rel)
+        # Reports store JPEG (q85, full res) unless the caller asked to keep a PNG: a PNG is ~3 MB
+        # a shot and reports reached ~40 MB each (owner 2026-12-15). A .jpg source is copied as is.
+        from unreal_agent_player import imaging
+        ext = src.suffix.lower()
+        if ext == ".jpeg":
+            ext = ".jpg"
+        if ext == ".png" and not keep_png and imaging.available():
+            rel = f"screenshots/{idx:03d}.jpg"
+            try:
+                imaging.png_file_to_jpeg(str(src), str(self.run_dir / rel))
+            except Exception:
+                rel = f"screenshots/{idx:03d}.png"
+                shutil.copyfile(src, self.run_dir / rel)
+        else:
+            rel = f"screenshots/{idx:03d}{ext if ext in imaging.IMAGE_EXTS else '.png'}"
+            shutil.copyfile(src, self.run_dir / rel)
         self.screenshots.append({
             "file": rel, "caption": caption, "provenance": provenance,
             "source": source, "t": self._hms(datetime.now()), "missing": False,
@@ -144,7 +159,7 @@ class ReportSession:
         provs = [s.get("provenance") for s in real]
         return False, (f"screenshot(s) are not verified from the editor under test "
                        f"(report project={self.project!r}, shot provenance={provs}). Capture "
-                       f"with `uap screenshot <abs.png>` via THIS project's uap.ps1 (a standalone "
+                       f"with `uap screenshot <abs.jpg>` via THIS project's uap.ps1 (a standalone "
                        f"game client: add `--window <Context_N|pid:N>`; a Quest/Frame build: "
                        f"`uap device screenshot <abs.png> --quest <serial>`) -- a shot of "
                        f"another editor (or a manual attach) is not proof.")
