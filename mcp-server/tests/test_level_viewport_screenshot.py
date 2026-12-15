@@ -67,7 +67,7 @@ def test_pie_running_keeps_the_game_viewport_path(monkeypatch, tmp_path, capsys)
     seen = _plugin(monkeypatch, tmp_path, in_pie=True)
     shot = str(tmp_path / "a.png")
     pathlib.Path(shot).write_bytes(b"png")   # the PIE verb is async; the file is what the CLI polls for
-    assert cli.main(["screenshot", shot]) == 0
+    assert cli.main(["screenshot", shot, "--png"]) == 0
     assert [f for f, _ in seen] == ["IsInPIE", "CaptureViewportWithUI"]
     assert _out(capsys)["exists"]
 
@@ -143,7 +143,7 @@ def test_relative_path_is_made_absolute_for_the_engine(monkeypatch, tmp_path, ca
     monkeypatch.setattr(cli, "_editor_project_dir", lambda project: None)   # editor dir unknown -> cwd fallback
     monkeypatch.chdir(tmp_path)
     os.makedirs(tmp_path / "Saved", exist_ok=True)
-    assert cli.main(["screenshot", os.path.join("Saved", "rel.png")]) == 0
+    assert cli.main(["screenshot", os.path.join("Saved", "rel.png"), "--png"]) == 0
     sent = seen[-1][1]["Filename"]
     assert os.path.isabs(sent) and sent == str(tmp_path / "Saved" / "rel.png")
     _out(capsys)
@@ -230,7 +230,7 @@ def test_client_flag_reaches_the_plugin_capture(monkeypatch, tmp_path, capsys):
     seen = _client_plugin(monkeypatch, tmp_path)
     shot = str(tmp_path / "c1.png")
     pathlib.Path(shot).write_bytes(b"png")
-    assert cli.main(["screenshot", shot, "--client", "1"]) == 0
+    assert cli.main(["screenshot", shot, "--client", "1", "--png"]) == 0
     assert dict(seen)["CaptureViewportWithUI"]["Client"] == "1"
 
 
@@ -238,7 +238,7 @@ def test_no_client_flag_sends_no_client_to_the_capture(monkeypatch, tmp_path, ca
     seen = _client_plugin(monkeypatch, tmp_path)
     shot = str(tmp_path / "c.png")
     pathlib.Path(shot).write_bytes(b"png")
-    assert cli.main(["screenshot", shot]) == 0
+    assert cli.main(["screenshot", shot, "--png"]) == 0
     assert "Client" not in dict(seen)["CaptureViewportWithUI"]
 
 
