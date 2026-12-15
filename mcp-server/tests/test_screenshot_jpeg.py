@@ -5,10 +5,10 @@ from pathlib import Path
 import pytest
 
 PIL = pytest.importorskip("PIL")
-from PIL import Image  # noqa: E402
+from PIL import Image
 
-from unreal_agent_player import imaging  # noqa: E402
-from unreal_agent_player.reporting.session import ReportSession  # noqa: E402
+from unreal_agent_player import imaging
+from unreal_agent_player.reporting.session import ReportSession
 
 
 def _png(path: Path, w=320, h=200):

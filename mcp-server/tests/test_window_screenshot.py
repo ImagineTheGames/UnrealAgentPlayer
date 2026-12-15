@@ -230,7 +230,7 @@ def _finish(capsys, verdict="pass"):
 def test_window_shot_is_stamped_attached_and_passes_the_gate(capsys, tmp_path, stub_os):
     _start(capsys)
     f = str(tmp_path / "b.png")
-    rc, body = _run(capsys, ["screenshot", f, "--window", "Context_2", "--caption", "mouth open",
+    rc, body = _run(capsys, ["screenshot", f, "--png", "--window", "Context_2", "--caption", "mouth open",
                              "--agent", "shot-agent"])
     assert rc == 0 and body["ok"], body
     assert body["provenance"] == "SchoolsOut"
@@ -254,7 +254,7 @@ def test_window_shot_is_stamped_attached_and_passes_the_gate(capsys, tmp_path, s
 def test_window_burst_saves_n_stamped_frames_and_reports_motion(capsys, tmp_path, stub_os):
     _start(capsys)
     f = str(tmp_path / "talk.png")
-    rc, body = _run(capsys, ["screenshot", f, "--window", "pid:100", "--frames", "3",
+    rc, body = _run(capsys, ["screenshot", f, "--png", "--window", "pid:100", "--frames", "3",
                              "--interval-ms", "0", "--agent", "shot-agent"])
     assert rc == 0 and body["ok"], body
     paths = [fr["path"] for fr in body["frames"]]
@@ -352,7 +352,7 @@ def test_tokenless_capture_does_not_attach_to_an_owned_report(capsys, tmp_path, 
                                                               monkeypatch):
     monkeypatch.delenv("UAP_AGENT_ID", raising=False)
     _start(capsys, agent="someone-else")
-    rc, body = _run(capsys, ["screenshot", str(tmp_path / "t.png"), "--window", "Context_2"])
+    rc, body = _run(capsys, ["screenshot", str(tmp_path / "t.png"), "--png", "--window", "Context_2"])
     assert rc == 0 and "no --agent token" in body["report"]
     assert (tmp_path / "t.png").exists()
 
