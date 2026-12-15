@@ -95,15 +95,16 @@ def _no_activate_kwargs() -> dict:
     """Popen kwargs that start the child window minimised WITHOUT activating it.
 
     A new game window normally takes the foreground, over whatever the human at this machine is
-    doing. STARTF_USESHOWWINDOW + SW_SHOWMINNOACTIVE (7) is the process-wide default for the
-    first ShowWindow the child makes, so its window opens in the taskbar instead. Owner rule
+    doing. STARTF_USESHOWWINDOW + SW_SHOWNOACTIVATE (4) is the process-wide default for the
+    first ShowWindow the child makes, so its window opens unminimised behind the others (window
+    capture refuses a minimised window) without taking focus. Owner rule
     2026-11-11: uap never brings a window to the front. Windows only; elsewhere no kwargs.
     """
     if os.name != "nt":
         return {}
     info = subprocess.STARTUPINFO()
     info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    info.wShowWindow = 7   # SW_SHOWMINNOACTIVE
+    info.wShowWindow = 4   # SW_SHOWNOACTIVATE
     return {"startupinfo": info}
 
 
