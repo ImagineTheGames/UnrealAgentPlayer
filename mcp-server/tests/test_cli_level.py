@@ -298,3 +298,56 @@ def test_exec_file_only_warns_because_builder_scripts_open_their_own_map(monkeyp
     assert ran
     body = _out(capsys)
     assert "uap level open" in body["warning"] and "ran anyway" in body["warning"]
+
+
+@pytest.mark.parametrize("snippet", [
+    "unreal.EditorLevelLibrary.new_level('/Game/Temp/X')",
+    "les.new_level_from_template('/Game/Temp/X', '/Game/T')",
+    "unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).new_level('/Game/Temp/X')",
+])
+def test_exec_file_refuses_new_level_even_though_it_only_warns_for_load_level(monkeypatch, capsys, tmp_path, snippet):
+    # 2026-12-15: an exec-file new_level crashed the shared editor (World Memory Leaks). [17tm467fq2x]
+    ran = []
+
+    class Fake:
+        last_target = None
+
+        def __init__(self, *a, **k):
+            pass
+
+        def exec_python(self, code):
+            ran.append(code)
+            return {"success": True, "result": "None", "output": []}
+
+    monkeypatch.setattr(cli, "PythonRemoteExecClient", Fake)
+    script = tmp_path / "build_map.py"
+    script.write_text("import unreal\n" + snippet + "\n", encoding="utf-8")
+    assert cli.main(["exec-file", str(script)]) == 1
+    assert not ran
+    err = _out(capsys)["error"]
+    assert "uap level open" in err and "17tm467fq2x" in err and "NOT run" in err
+
+
+def test_exec_file_new_level_override_still_runs(monkeypatch, capsys, tmp_path):
+    ran = []
+
+    class Fake:
+        last_target = None
+
+        def __init__(self, *a, **k):
+            pass
+
+        def exec_python(self, code):
+            ran.append(code)
+            return {"success": True, "result": "None", "output": []}
+
+    monkeypatch.setattr(cli, "PythonRemoteExecClient", Fake)
+    script = tmp_path / "build_map.py"
+    script.write_text("les.new_level('/Game/Temp/X')\n", encoding="utf-8")
+    assert cli.main(["exec-file", str(script), "--unsafe-level-load"]) == 0
+    assert ran
+
+
+def test_exec_refuses_editor_level_library_new_level(monkeypatch, capsys):
+    assert cli.main(["exec", "unreal.EditorLevelLibrary.new_level('/Game/Temp/X')"]) == 1
+    assert "uap level open" in _out(capsys)["error"]
