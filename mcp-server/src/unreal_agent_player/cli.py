@@ -757,6 +757,40 @@ _INSTANCE_RC_CMDS = frozenset({"input", "xr", "pawn", "actor", "click", "tab", "
 _EDITOR_ONLY_CMDS = frozenset({"status", "pie", "level"})
 
 
+def _probe_rc_port(port: int, timeout: float = 0.5) -> bool:
+    """Does something answer RemoteControl HTTP on 127.0.0.1:<port>? Never raises.
+
+    A PACKAGED build has no Python, so it never answers the UDP remote-exec discovery that
+    `uap instances` and every --instance selector are built on [17tm467d432]. Its RC port, the one
+    it was started with (-UAPRCPort=<n>), is the only handle there is, so ask that directly.
+    """
+    import httpx
+    try:
+        return httpx.get(f"http://127.0.0.1:{int(port)}/remote/info", timeout=timeout).status_code < 400
+    except (httpx.HTTPError, OSError, ValueError):
+        return False
+
+
+def _rc_port_scan_ports() -> list[int]:
+    """Ports `uap instances` probes for RC-only listeners: UAP_RC_PORTS (comma list, ranges a-b)
+    when set, else the range uap itself hands out to game clients (30100-30139)."""
+    raw = (os.environ.get("UAP_RC_PORTS") or "").strip()
+    if not raw:
+        return list(range(30100, 30140))
+    ports: list[int] = []
+    for part in raw.split(","):
+        part = part.strip()
+        try:
+            if "-" in part:
+                lo, hi = part.split("-", 1)
+                ports.extend(range(int(lo), min(int(hi), int(lo) + 200) + 1))
+            elif part:
+                ports.append(int(part))
+        except ValueError:
+            continue
+    return ports
+
+
 def _resolve_instance_target(instance: str | None, project: str | None) -> dict | None:
     """Where --instance <sel> points: the RC port + preset of that standalone client.
 
@@ -768,13 +802,29 @@ def _resolve_instance_target(instance: str | None, project: str | None) -> dict 
     sel = (instance or "").strip()
     if not sel or sel.lower() == "editor":
         return None
+    if sel.lower().startswith("port:"):
+        # A client with no Python (packaged build) cannot answer discovery; address its RC port.
+        try:
+            port = int(sel.split(":", 1)[1])
+        except ValueError:
+            raise AgentError(ErrorCode.INSTANCE_NOT_FOUND,
+                             f"--instance {sel!r}: expected port:<n>, the -UAPRCPort the client "
+                             f"was started with.", recoverable=False) from None
+        if not _probe_rc_port(port):
+            raise AgentError(ErrorCode.INSTANCE_NOT_FOUND,
+                             f"nothing answers RemoteControl on port {port}. Was the client started "
+                             f"with -RCWebControlEnable -UAPRCPort={port}, and is it still running?",
+                             recoverable=False)
+        return {"port": port, "preset": _RUNTIME_PRESET, "pid": None, "role": "game"}
     probe = PythonRemoteExecClient(node_project_substr=project or "", node_instance=sel)
     nodes = [n for n in probe.list_nodes()
              if probe._matches_project(n) and probe._matches_instance(n)]
     if not nodes:
         raise AgentError(ErrorCode.INSTANCE_NOT_FOUND,
                          f"--instance {sel!r} matches no running Unreal process of this project. "
-                         f"`uap instances` lists what is answering.")
+                         f"`uap instances` lists what is answering. A PACKAGED client (Steam "
+                         f"build) has no Python and never answers discovery: target it with "
+                         f"--instance port:<n>, the -UAPRCPort it was started with.")
     if len(nodes) > 1:
         raise AgentError(ErrorCode.INSTANCE_NOT_FOUND,
                          f"--instance {sel!r} matches {len(nodes)} processes "
@@ -1792,6 +1842,9 @@ def _instances(args) -> int:
             })
         body["instances"] = rows
         body["project_filter"] = args.project or None
+        # Packaged clients (no Python) never answer discovery: list RC listeners found by port.
+        body["rc_listeners"] = [{"port": p, "select_with": f"port:{p}"}
+                                for p in _rc_port_scan_ports() if _probe_rc_port(p, 0.2)]
         if not any(r["selected_by_default"] for r in rows):
             body["note"] = ("no EDITOR matches the project filter, so editor verbs will refuse "
                             "rather than answer from one of these. Use --instance pid:<n> or "
@@ -5742,7 +5795,8 @@ def build_parser() -> argparse.ArgumentParser:
     # this flag is how you ask for something else on purpose.
     proj.add_argument("--instance", default=os.environ.get("UAP_INSTANCE") or None,
                       help="which instance of that project: 'editor' (default), 'pid:<n>', or "
-                           "a substring of the process command line (e.g. Context_2). "
+                           "a substring of the process command line (e.g. Context_2), or 'port:<n>' for a packaged "
+                           "client with no Python (its -UAPRCPort). "
                            "`uap instances` lists what is answering.")
     # Which PIE client of a multi-client session (PlayNumberOfClients > 1). Without it every
     # verb acts on the FIRST game world, so a net client could never be driven. In-engine
