@@ -31,7 +31,8 @@ _WORLD_COMMAND_RE = re.compile(
 
 WORLD_COMMAND_REFUSAL = ("refused: this console command needs a live PIE world; with no world the "
                          "engine asserts (UnrealEngine.cpp:16996 HandleInvalidWorldContext) and kills "
-                         "the editor. Start PIE first; the command was NOT run.")
+                         "the editor. Start PIE first; the command was NOT run. To travel a standalone -game test "
+                         "client instead, pass --instance pid:<n> (`uap instances`): that client is not the editor.")
 
 # Python `execute_console_command(None, ...)` / `ExecuteConsoleCommand(None, ...)`: no world context.
 NONE_WORLD_CALL_RE = re.compile(
