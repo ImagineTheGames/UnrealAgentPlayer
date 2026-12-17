@@ -2064,6 +2064,9 @@ _INFLIGHT_MAX_AGE = 7200.0        # a call record this old belongs to a process 
 _pie_session_probe: Callable[[str], dict | None] | None = None
 # Stop PIE in this project's editor and confirm it: -> {"stopped": bool, ...}
 _pie_stopper: Callable[[str], dict] | None = None
+# Put the editor's play layout back to Standalone / 1 client. Run when a lease expired on its
+# holder (the holder never ran `lease release`, so the release hook never fired).
+_net_normaliser: Callable[[str], object] | None = None
 
 
 def pie_reaper_enabled() -> bool:
@@ -2263,6 +2266,15 @@ def _reap(project: str | None) -> dict | None:
         else:
             # Somebody took the lease or started a new session while we probed: theirs now.
             live = "superseded"
+
+    if (cause == "lease_ttl" and _net_normaliser is not None
+            and (live is False or outcome.get("stopped"))):
+        # The holder vanished without releasing: its test layout must not outlive it. Only when no
+        # PIE is left running (a session that is not ours is not ours to reconfigure).
+        try:
+            _net_normaliser(target)
+        except Exception:
+            pass
 
     rec = _record_reap(project, token, cause, sess, pending, live, started_at, stop, idle_since,
                        info)
