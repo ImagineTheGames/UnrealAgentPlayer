@@ -278,7 +278,7 @@ def test_dead_waiter_not_listed_in_status_while_lease_held(tmp_path, monkeypatch
 def test_orphaned_acquire_leaves_queue_instead_of_taking_lease(tmp_path, monkeypatch):
     _setup(tmp_path, monkeypatch)
     co.acquire("proj", "exclusive", agent="HOLDER", pid=0, wait=0)
-    monkeypatch.setattr(co, "_orphaned", lambda ppid0: True)
+    monkeypatch.setattr(co, "_orphaned", lambda ppid0, start=None: True)
     monkeypatch.setattr(co.time, "sleep", lambda _s: None)
     res = co.acquire("proj", "exclusive", agent="ORPHAN", wait=30)
     assert res.get("orphaned") and not res["granted"]
@@ -300,3 +300,182 @@ def test_interrupted_blocking_acquire_removes_its_queue_slot(tmp_path, monkeypat
     except KeyboardInterrupt:
         pass
     assert _queue("proj") == []
+
+
+# --- liveness safe against pid reuse; order, races, give-ups (ClickUp 17tm467gm2j) --------------
+
+def _make_dead(project, agent, how):
+    """Break `agent`'s waiter record: 'pid' = process gone, 'reused' = pid now a stranger."""
+    import os
+    state = co._load(project)
+    for w in state["waiters"]:
+        if w["agent"] == agent:
+            if how == "pid":
+                w["pid"] = 2_000_000_000
+            elif how == "reused":
+                # The pid answers (this test process) but it started long after the process
+                # that queued: the pid was reused by somebody else.
+                w["pid"] = os.getpid()
+                w["pid_start"] = (co._proc_start(w["pid"]) or 1000.0) + 86400.0
+            elif how == "reused_launcher":
+                w["ppid"] = os.getpid()
+                w["ppid_start"] = (co._proc_start(w["ppid"]) or 1000.0) + 86400.0
+    co._save(project, state)
+
+
+def test_proc_start_matches_own_process():
+    import os
+    t = co._proc_start(os.getpid())
+    assert t is not None and t > 0
+    assert co._same_process(os.getpid(), t)
+    assert not co._same_process(os.getpid(), t + 3600.0)       # same pid, different start
+    assert co._same_process(os.getpid(), None)                 # unknown start: bare pid check
+    assert not co._same_process(2_000_000_000, t)
+
+
+def test_dead_waiter_at_the_head_never_gets_the_lease(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    co.acquire("proj", "exclusive", agent="HOLDER", pid=0, wait=0)
+    for name in ("DEAD", "LIVE1", "LIVE2"):
+        _register_waiter("proj", name)
+    _make_dead("proj", "DEAD", "pid")
+    co.release("proj", agent="HOLDER")
+    assert co.acquire("proj", "exclusive", agent="LIVE1", wait=0)["granted"]
+    assert co.status("proj")["queue"] == ["LIVE2"]
+
+
+def test_dead_waiter_in_the_middle_keeps_fair_order_for_the_rest(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    co.acquire("proj", "exclusive", agent="HOLDER", pid=0, wait=0)
+    for name in ("A", "DEAD", "B"):
+        _register_waiter("proj", name)
+    _make_dead("proj", "DEAD", "pid")
+    assert co.status("proj")["queue"] == ["A", "B"]
+    co.release("proj", agent="HOLDER")
+    assert co.acquire("proj", "exclusive", agent="B", wait=0).get("busy")
+    assert co.acquire("proj", "exclusive", agent="A", wait=0)["granted"]
+    co.release("proj", agent="A")
+    assert co.acquire("proj", "exclusive", agent="B", wait=0)["granted"]
+
+
+def test_reused_pid_waiter_is_dead_even_though_the_pid_answers(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    co.acquire("proj", "exclusive", agent="HOLDER", pid=0, wait=0)
+    _register_waiter("proj", "STRANGER")
+    _register_waiter("proj", "LIVE")
+    _make_dead("proj", "STRANGER", "reused")
+    assert co.status("proj")["queue"] == ["LIVE"]
+    co.release("proj", agent="HOLDER")
+    assert co.acquire("proj", "exclusive", agent="LIVE", wait=0)["granted"]
+
+
+def test_reused_launcher_pid_makes_the_waiter_an_orphan(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    co.acquire("proj", "exclusive", agent="HOLDER", pid=0, wait=0)
+    _register_waiter("proj", "ORPHAN")
+    _register_waiter("proj", "LIVE")
+    _make_dead("proj", "ORPHAN", "reused_launcher")
+    assert co.status("proj")["queue"] == ["LIVE"]
+
+
+def test_live_waiter_is_kept_and_the_live_holder_is_not_touched(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    co.acquire("proj", "exclusive", agent="HOLDER", pid=0, wait=0)
+    _register_waiter("proj", "LIVE")
+    assert co.status("proj")["queue"] == ["LIVE"]
+    assert co.status("proj")["exclusive"]["agent"] == "HOLDER"
+
+
+def test_waiter_that_gives_up_leaves_and_does_not_get_the_lease(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(co, "POLL_SECONDS", 0.05)
+    co.acquire("proj", "exclusive", agent="HOLDER", pid=0, wait=0)
+    res = co.acquire("proj", "exclusive", agent="QUITTER", wait=0.3)
+    assert res.get("busy") and not res["granted"]
+    assert _queue("proj") == []
+    _register_waiter("proj", "NEXT")
+    co.release("proj", agent="HOLDER")
+    assert co.status("proj")["exclusive"] is None            # nothing was handed to QUITTER
+    assert co.acquire("proj", "exclusive", agent="NEXT", wait=0)["granted"]
+
+
+def test_two_waiters_racing_get_the_lease_one_at_a_time_in_arrival_order(tmp_path, monkeypatch):
+    import threading
+    _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(co, "POLL_SECONDS", 0.05)
+    co.acquire("proj", "exclusive", agent="HOLDER", pid=0, wait=0)
+    out = {}
+
+    def run(name):
+        out[name] = co.acquire("proj", "exclusive", agent=name, wait=20)
+
+    def wait_queue(expect):
+        for _ in range(300):
+            if _queue("proj") == expect:
+                return
+            time.sleep(0.02)
+        raise AssertionError(f"queue never became {expect}: {_queue('proj')}")
+
+    ta = threading.Thread(target=run, args=("A",))
+    ta.start()
+    wait_queue(["A"])
+    tb = threading.Thread(target=run, args=("B",))
+    tb.start()
+    wait_queue(["A", "B"])
+    co.release("proj", agent="HOLDER")
+    ta.join(10)
+    assert out["A"]["granted"]
+    assert "B" not in out                                    # B still waiting behind A
+    assert co.status("proj")["exclusive"]["agent"] == "A"
+    co.release("proj", agent="A")
+    tb.join(10)
+    assert out["B"]["granted"]
+    assert co.status("proj")["exclusive"]["agent"] == "B"
+
+
+def _grant_from_queue(project, agent, monkeypatch):
+    """Grant `agent` the lease the way a queued acquire does (it waited behind a holder)."""
+    monkeypatch.setattr(co, "POLL_SECONDS", 0.05)
+    co.acquire(project, "exclusive", agent="PREV", pid=0, wait=0)
+    _register_waiter(project, agent)
+    co.release(project, agent="PREV")
+    res = co.acquire(project, "exclusive", agent=agent, pid=0, wait=5)
+    assert res["granted"]
+    assert co.status(project)["exclusive"].get("claim_by")
+
+
+def _age_grant(project, seconds):
+    state = co._load(project)
+    state["exclusive"]["claim_by"] = time.time() - seconds
+    co._save(project, state)
+
+
+def test_holder_that_dies_before_using_its_grant_does_not_block_live_waiters(tmp_path,
+                                                                              monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    _grant_from_queue("proj", "DIED", monkeypatch)
+    _register_waiter("proj", "LIVE")
+    assert co.acquire("proj", "exclusive", agent="LIVE", wait=0).get("busy")   # grace not over
+    _register_waiter("proj", "LIVE")        # the wait=0 call above gave its slot back
+    _age_grant("proj", 1)
+    res = co.acquire("proj", "exclusive", agent="LIVE", wait=0)
+    assert res["granted"], res
+    assert co.take_eviction_notice("proj", agent="DIED")["why"] == "grant_unclaimed"
+
+
+def test_holder_that_used_its_grant_is_never_taken_from(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    _grant_from_queue("proj", "ALIVE", monkeypatch)
+    time.sleep(0.6)
+    co.heartbeat("proj", agent="ALIVE")                       # any uap call with its token
+    _register_waiter("proj", "OTHER")
+    _age_grant("proj", 1)
+    assert co.acquire("proj", "exclusive", agent="OTHER", wait=0).get("busy")
+    assert co.status("proj")["exclusive"]["agent"] == "ALIVE"
+
+
+def test_unused_grant_is_kept_while_nobody_waits(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    _grant_from_queue("proj", "QUIET", monkeypatch)
+    _age_grant("proj", 1)
+    assert co.status("proj")["exclusive"]["agent"] == "QUIET"    # nothing is blocked

@@ -288,6 +288,61 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
+def _proc_start(pid: int) -> float | None:
+    """Start time of process `pid` (seconds, any fixed epoch), or None when it cannot be read.
+
+    Pairing a pid with its start time is what makes "is it still the same process" safe: the OS
+    reuses pids, so a bare pid check can see a stranger as the waiter that died
+    (ClickUp 17tm467gm2j). None never means dead -- callers fail open on it.
+    """
+    if not pid:
+        return None
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(
+                wintypes.FILETIME)] * 4
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            h = k32.OpenProcess(0x1000, False, int(pid))
+            if not h:
+                return None
+            try:
+                c, e, k, u = (wintypes.FILETIME() for _ in range(4))
+                if not k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e),
+                                           ctypes.byref(k), ctypes.byref(u)):
+                    return None
+                return ((c.dwHighDateTime << 32) | c.dwLowDateTime) / 1e7
+            finally:
+                k32.CloseHandle(h)
+        with open(f"/proc/{int(pid)}/stat", "rb") as fh:
+            raw = fh.read().decode("utf-8", "replace")
+        return float(raw.rsplit(")", 1)[1].split()[19])     # field 22: starttime (ticks)
+    except Exception:
+        return None
+
+
+_START_TOLERANCE = 2.0          # seconds: start times are read twice, never compared across hosts
+
+
+def _same_process(pid: int, started: float | None) -> bool:
+    """Is `pid` alive AND still the process that started at `started`?
+
+    A recorded start time that no longer matches means the pid was reused by another process, so
+    the original is dead. An unreadable start (either side) falls back to the bare pid check.
+    """
+    if not _pid_alive(pid):
+        return False
+    if not started:
+        return True
+    now = _proc_start(pid)
+    return now is None or abs(now - float(started)) <= _START_TOLERANCE
+
+
 def _now() -> float:
     return time.time()
 
@@ -1009,6 +1064,7 @@ def _refresh(project: str | None, rc: bool | None = None) -> tuple[dict, dict | 
         _note_pending_reap(state, aged_out)
     evicted = _evict_dead_editor(state, project, rc)
     _evict_stale_waiters(state)
+    _evict_unclaimed_grant(state)
     _prune_records(state)
     _rebuild_first(state, project)
     return state, evicted
@@ -1105,7 +1161,7 @@ def _waiter_alive(w: dict) -> bool:
     if _now() - float(w.get("heartbeat_at", 0)) > _WAITER_TTL:
         return False            # stopped polling -> the call it belonged to is over
     pid = int(w.get("pid", 0) or 0)
-    if pid and not _pid_alive(pid):
+    if pid and not _same_process(pid, w.get("pid_start")):
         return False
     return not _parent_gone(w)
 
@@ -1120,7 +1176,7 @@ def _parent_gone(w: dict) -> bool:
     (`ppid`) is stored with the slot; a dead launcher means nobody is reading the answer.
     """
     pp = int(w.get("ppid", 0) or 0)
-    return bool(pp) and not _pid_alive(pp)
+    return bool(pp) and not _same_process(pp, w.get("ppid_start"))
 
 
 def _evict_stale_waiters(state: dict) -> dict:
@@ -1148,6 +1204,51 @@ def _evict_stale_waiters(state: dict) -> dict:
     if lost:
         state.setdefault("lost_waiters", {}).update(lost)
     return state
+
+
+_CLAIM_GRACE_DEFAULT = 120.0
+
+
+def _claim_grace() -> float:
+    """Seconds a lease granted out of the queue may sit unused before it is handed on."""
+    raw = os.environ.get("UAP_LEASE_CLAIM_GRACE", "")
+    try:
+        return max(1.0, float(raw)) if raw.strip() else _CLAIM_GRACE_DEFAULT
+    except ValueError:
+        return _CLAIM_GRACE_DEFAULT
+
+
+def _evict_unclaimed_grant(state: dict) -> None:
+    """Hand on an exclusive lease whose new holder never used it, when someone is waiting.
+
+    2026-12-16 (ClickUp 17tm467gm2j): the process that got a grant out of the queue died before
+    it could print the answer to anyone, and the TTL-only (pid 0) hold then blocked every live
+    waiter for its full TTL. A genuinely live holder makes ANY uap call with its token right
+    after the grant, which moves heartbeat_at; only a holder that stayed silent for the whole
+    grace, with a live waiter queued behind it, loses the lease. Nobody waiting = nothing is
+    blocked, so nothing is taken.
+    """
+    ex = state.get("exclusive")
+    if not ex or not ex.get("claim_by"):
+        return
+    now = _now()
+    if now < float(ex["claim_by"]):
+        return
+    if float(ex.get("heartbeat_at", 0)) > float(ex.get("acquired_at", 0)) + 0.5:
+        return                  # claimed: the holder has been heard from since the grant
+    if not any(w.get("agent") != ex.get("agent") for w in state.get("waiters", [])):
+        return
+    rec = {"agent": ex.get("agent"), "held_reason": ex.get("reason"),
+           "why": "grant_unclaimed", "evicted_at": now, "evidence": {
+               "granted_s_ago": round(now - float(ex.get("acquired_at", now)))},
+           "acquired_at": ex.get("acquired_at"),
+           "message": ("lease_evicted: grant_unclaimed -- the lease was granted to you out of "
+                       "the queue but no uap call with your token followed within "
+                       f"{round(_claim_grace())}s, so it was handed to the next waiter. "
+                       "Re-acquire to queue again.")}
+    state["exclusive"] = None
+    state.setdefault("evicted", {})[str(ex.get("agent"))] = rec
+    state["last_eviction"] = rec
 
 
 def _prune_records(state: dict) -> None:
@@ -1193,6 +1294,8 @@ def _enqueue(state: dict, agent: str, mode: str, reason: str, task: str = "",
             # of the call that parked it would evict it the moment its park expired.
             w["pid"] = os.getpid()
             w["ppid"] = os.getppid()
+            w["pid_start"] = _proc_start(w["pid"])
+            w["ppid_start"] = _proc_start(w["ppid"])
             w["mode"] = mode
             if task:
                 w["task"] = task
@@ -1200,6 +1303,7 @@ def _enqueue(state: dict, agent: str, mode: str, reason: str, task: str = "",
                 w["requested_by"] = requested_by
             return
     q.append({"agent": agent, "mode": mode, "reason": reason, "pid": os.getpid(),
+              "pid_start": _proc_start(os.getpid()), "ppid_start": _proc_start(os.getppid()),
               "ppid": os.getppid(), "since": _now(), "heartbeat_at": _now(), "task": task,
               "requested_by": requested_by})
 
@@ -1296,13 +1400,13 @@ def _note_waiting(agent: str, holder, position: int, queue_len: int, ahead: list
         pass
 
 
-def _orphaned(ppid0: int) -> bool:
+def _orphaned(ppid0: int, ppid0_start: float | None = None) -> bool:
     """True when the process that launched THIS acquire is gone (nobody will read the answer)."""
     if os.environ.get("UAP_LEASE_IGNORE_ORPHAN") or not ppid0:
         return False
     if os.name != "nt" and os.getppid() != ppid0:
         return True             # POSIX: reparented to init/subreaper
-    return not _pid_alive(ppid0)
+    return not _same_process(ppid0, ppid0_start)
 
 
 def _drop_waiter_slot(project: str | None, agent: str) -> None:
@@ -1402,8 +1506,11 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
     first = True
     next_note = 0.0
     ppid0 = os.getppid()
+    ppid0_start = _proc_start(ppid0)
+    polls = 0
     while True:
-        if not first and _orphaned(ppid0):
+        polls += 1
+        if not first and _orphaned(ppid0, ppid0_start):
             # Whoever launched this wait is gone: a grant now would be handed to nobody.
             _acquire_filelock(project)
             try:
@@ -1432,6 +1539,7 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
         try:
             state, evicted = _refresh(project, rc)
             mine = _holds_already(state, mode, agent)
+            queued = False
             if not mine:
                 queued = _queue_position(state, agent) > 0
                 if first and resume and not queued:
@@ -1464,6 +1572,8 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
             if not editor_down and _grantable(state, mode, agent) \
                     and (mine or _turn_ok(state, mode, agent)) \
                     and (mine or _reaper_holder(state) is None):
+                from_queue = (polls > 1 or resume or requeued or queued
+                              or any(w.get("agent") != agent for w in state.get("waiters", [])))
                 _dequeue(state, agent)
                 (state.get("lost_waiters") or {}).pop(agent, None)
                 # A fresh grant supersedes any "you were evicted" note this agent had pending.
@@ -1473,6 +1583,11 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
                        "acquired_at": _now(), "heartbeat_at": _now(), "ttl": ttl,
                        "task": task or prev.get("task", ""),
                        "requested_by": requested_by or prev.get("requested_by", "")}
+                if from_queue and not mine and not pid:
+                    # A grant that came out of a wait must be CLAIMED (any uap call with this
+                    # token moves heartbeat_at) within the grace, or it is handed on; see
+                    # _evict_unclaimed_grant.
+                    rec["claim_by"] = _now() + _claim_grace()
                 if mode == "exclusive":
                     state["exclusive"] = rec
                     state["shared"] = [h for h in state["shared"] if h.get("agent") != agent]
