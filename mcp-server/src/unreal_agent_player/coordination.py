@@ -1105,7 +1105,22 @@ def _waiter_alive(w: dict) -> bool:
     if _now() - float(w.get("heartbeat_at", 0)) > _WAITER_TTL:
         return False            # stopped polling -> the call it belonged to is over
     pid = int(w.get("pid", 0) or 0)
-    return _pid_alive(pid) if pid else True
+    if pid and not _pid_alive(pid):
+        return False
+    return not _parent_gone(w)
+
+
+def _parent_gone(w: dict) -> bool:
+    """Has the process that launched this waiter's acquire exited (it is an orphan)?
+
+    2026-12-16 (ClickUp 17tm467gm2j): an agent's `uap lease acquire --wait` was killed at the
+    shell/harness level while the python process under it lived on, polling. Its own pid was
+    alive, so it kept its queue slot, got the lease on release, printed to a dead pipe, and held
+    it with nobody to heartbeat: every live waiter blocked until the TTL. The launcher's pid
+    (`ppid`) is stored with the slot; a dead launcher means nobody is reading the answer.
+    """
+    pp = int(w.get("ppid", 0) or 0)
+    return bool(pp) and not _pid_alive(pp)
 
 
 def _evict_stale_waiters(state: dict) -> dict:
@@ -1121,6 +1136,14 @@ def _evict_stale_waiters(state: dict) -> dict:
                                          ("mode", "reason", "task", "requested_by",
                                           "lease_pid", "lease_ttl", "give_up_at")}
             lost[str(w.get("agent"))]["lost_at"] = _now()
+        elif not _lease_pid_dead(w):
+            # Dead (process or launcher gone, or stopped polling): never grantable. Remember it
+            # so the status shows no such waiter, but a later `lease wait` can say it was lost.
+            lost[str(w.get("agent"))] = {
+                "mode": w.get("mode"), "reason": w.get("reason"), "task": w.get("task"),
+                "requested_by": w.get("requested_by"), "lease_pid": w.get("lease_pid"),
+                "lease_ttl": w.get("lease_ttl"), "give_up_at": 0, "lost_at": _now(),
+                "dead": True}
     state["waiters"] = keep
     if lost:
         state.setdefault("lost_waiters", {}).update(lost)
@@ -1169,6 +1192,7 @@ def _enqueue(state: dict, agent: str, mode: str, reason: str, task: str = "",
             # A parked waiter resumes from a NEW process: anchor liveness to it, or the dead pid
             # of the call that parked it would evict it the moment its park expired.
             w["pid"] = os.getpid()
+            w["ppid"] = os.getppid()
             w["mode"] = mode
             if task:
                 w["task"] = task
@@ -1176,7 +1200,7 @@ def _enqueue(state: dict, agent: str, mode: str, reason: str, task: str = "",
                 w["requested_by"] = requested_by
             return
     q.append({"agent": agent, "mode": mode, "reason": reason, "pid": os.getpid(),
-              "since": _now(), "heartbeat_at": _now(), "task": task,
+              "ppid": os.getppid(), "since": _now(), "heartbeat_at": _now(), "task": task,
               "requested_by": requested_by})
 
 
@@ -1272,7 +1296,61 @@ def _note_waiting(agent: str, holder, position: int, queue_len: int, ahead: list
         pass
 
 
-def acquire(project: str | None, mode: str, *, reason: str = "", agent: str | None = None,
+def _orphaned(ppid0: int) -> bool:
+    """True when the process that launched THIS acquire is gone (nobody will read the answer)."""
+    if os.environ.get("UAP_LEASE_IGNORE_ORPHAN") or not ppid0:
+        return False
+    if os.name != "nt" and os.getppid() != ppid0:
+        return True             # POSIX: reparented to init/subreaper
+    return not _pid_alive(ppid0)
+
+
+def _drop_waiter_slot(project: str | None, agent: str) -> None:
+    """Remove `agent` from the queue (best effort): a dead caller must not hold a place."""
+    try:
+        _acquire_filelock(project)
+        try:
+            state = _load(project)
+            _dequeue(state, agent)
+            _save(project, state)
+        finally:
+            _release_filelock(project)
+    except Exception:
+        pass                    # TTL / liveness eviction still reclaims the slot
+
+
+def acquire(project: str | None, mode: str, *, agent: str | None = None, **kw) -> dict:
+    """Take the lease (see `_acquire_inner`); a killed or interrupted wait gives its slot back."""
+    import signal
+    import threading
+
+    agent = agent or default_agent_id()
+    old: dict = {}
+    if threading.current_thread() is threading.main_thread():
+        def _term(signum, frame):
+            raise KeyboardInterrupt()
+        for name in ("SIGTERM", "SIGBREAK"):
+            sig = getattr(signal, name, None)
+            if sig is None:
+                continue
+            try:
+                old[sig] = signal.signal(sig, _term)
+            except (ValueError, OSError):
+                pass
+    try:
+        return _acquire_inner(project, mode, agent=agent, **kw)
+    except (KeyboardInterrupt, SystemExit):
+        _drop_waiter_slot(project, agent)
+        raise
+    finally:
+        for sig, h in old.items():
+            try:
+                signal.signal(sig, h)
+            except (ValueError, OSError):
+                pass
+
+
+def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: str | None = None,
             pid: int | None = None, wait: float = DEFAULT_WAIT_CAP, ttl: int | None = None,
             task: str | None = None, requested_by: str | None = None,
             max_block: float | None = None, resume: bool = False) -> dict:
@@ -1323,7 +1401,26 @@ def acquire(project: str | None, mode: str, *, reason: str = "", agent: str | No
     requeued = False
     first = True
     next_note = 0.0
+    ppid0 = os.getppid()
     while True:
+        if not first and _orphaned(ppid0):
+            # Whoever launched this wait is gone: a grant now would be handed to nobody.
+            _acquire_filelock(project)
+            try:
+                state = _load(project)
+                if _queue_position(state, agent):
+                    state.setdefault("lost_waiters", {})[agent] = {
+                        "mode": mode, "reason": reason, "task": task,
+                        "requested_by": requested_by, "lease_pid": pid, "lease_ttl": ttl,
+                        "give_up_at": 0, "lost_at": _now(), "dead": True}
+                _dequeue(state, agent)
+                _save(project, state)
+            finally:
+                _release_filelock(project)
+            return {"ok": False, "granted": False, "held": False, "still_waiting": False,
+                    "orphaned": True, "agent": agent, "mode": mode,
+                    "error": "launcher process is gone; left the queue instead of taking "
+                             "the lease for nobody."}
         # A holder that aged out may have left its PIE running: stop that BEFORE the editor is
         # handed to the next agent, not after it has started driving a session that is not its own.
         reap_stale_pie(project)

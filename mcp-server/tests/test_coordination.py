@@ -236,3 +236,67 @@ def test_status_names_the_queue_in_order(tmp_path, monkeypatch):
     for name in ("first", "second"):
         _register_waiter("proj", name)
     assert co.status("proj")["queue"] == ["first", "second"]
+
+
+# --- dead waiters never receive the lease (ClickUp 17tm467gm2j) ---------------------------------
+
+def _kill_launcher(project, agent):
+    """Make `agent`'s waiter look like an orphan: its own pid lives, the launcher's is gone."""
+    state = co._load(project)
+    for w in state["waiters"]:
+        if w["agent"] == agent:
+            w["ppid"] = 2_000_000_000          # no such process
+    co._save(project, state)
+
+
+def test_waiter_with_dead_launcher_is_skipped_and_live_waiter_granted(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    co.acquire("proj", "exclusive", agent="HOLDER", pid=0, wait=0)
+    _register_waiter("proj", "DEAD", since=1.0)         # arrived first
+    _register_waiter("proj", "LIVE", since=2.0)
+    _kill_launcher("proj", "DEAD")
+    co.release("proj", agent="HOLDER")
+    res = co.acquire("proj", "exclusive", agent="LIVE", wait=0)
+    assert res["granted"], res
+    st = co.status("proj")
+    assert st["exclusive"]["agent"] == "LIVE"
+    assert "DEAD" not in st["queue"]
+    assert all(w["agent"] != "DEAD" for w in st["waiters"])
+    assert "DEAD" in (st.get("lost_waiters") or {})
+
+
+def test_dead_waiter_not_listed_in_status_while_lease_held(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    co.acquire("proj", "exclusive", agent="HOLDER", pid=0, wait=0)
+    _register_waiter("proj", "DEAD")
+    _register_waiter("proj", "LIVE")
+    _kill_launcher("proj", "DEAD")
+    st = co.status("proj")
+    assert st["queue"] == ["LIVE"]
+
+
+def test_orphaned_acquire_leaves_queue_instead_of_taking_lease(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    co.acquire("proj", "exclusive", agent="HOLDER", pid=0, wait=0)
+    monkeypatch.setattr(co, "_orphaned", lambda ppid0: True)
+    monkeypatch.setattr(co.time, "sleep", lambda _s: None)
+    res = co.acquire("proj", "exclusive", agent="ORPHAN", wait=30)
+    assert res.get("orphaned") and not res["granted"]
+    assert _queue("proj") == []
+    co.release("proj", agent="HOLDER")
+    assert co.status("proj")["exclusive"] is None       # nothing handed to the orphan
+
+
+def test_interrupted_blocking_acquire_removes_its_queue_slot(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    co.acquire("proj", "exclusive", agent="HOLDER", pid=0, wait=0)
+
+    def boom(_s):
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(co.time, "sleep", boom)
+    try:
+        co.acquire("proj", "exclusive", agent="CTRLC", wait=30)
+        raise AssertionError("expected KeyboardInterrupt")
+    except KeyboardInterrupt:
+        pass
+    assert _queue("proj") == []
