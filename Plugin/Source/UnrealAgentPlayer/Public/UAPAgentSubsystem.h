@@ -52,14 +52,16 @@ public:
     // own standalone game, so each signs in to Photon/EOS separately), "listen" (listen server +
     // clients) or "client" (in-process dedicated server + clients); Clients = PlayNumberOfClients
     // (1..16); bRunUnderOneProcess = the "Run Under One Process" checkbox. Writes ULevelEditorPlaySettings
-    // IN MEMORY (never SaveConfig, so the user's ini is not dirtied) and remembers the values it
-    // replaced; RestorePIENet puts them back. Refused while PIE is live (the layout is read at start).
+    // IN MEMORY (no SaveConfig, so a test layout never reaches the ini) and
+    // remembers Run Under One Process; RestorePIENet puts the layout back to Standalone / 1 client. Refused while PIE is live (the layout is read at start).
     // Returns {"ok":true,"net_mode":..,"clients":N,"one_process":bool,"previous":{...}} or {"ok":false,"error":..}.
     UFUNCTION(BlueprintCallable, Category="Agent|PIE")
     FString ConfigurePIENet(FString NetMode, int32 Clients, bool bRunUnderOneProcess);
 
-    // Restores the settings ConfigurePIENet replaced. Idempotent: with nothing saved it is a no-op
-    // ({"ok":true,"restored":false}). Call it after `pie stop`.
+    // Returns the editor's play layout to the baseline: Standalone, 1 client (Run Under One Process
+    // as ConfigurePIENet found it), then SaveConfig. Runs whether or not ConfigurePIENet was called,
+    // so a layout left behind any other way is normalised too. Idempotent: already at the baseline
+    // it is a no-op ({"ok":true,"restored":false}). StopPIEEx calls it; so does `uap lease release`.
     UFUNCTION(BlueprintCallable, Category="Agent|PIE")
     FString RestorePIENet();
 

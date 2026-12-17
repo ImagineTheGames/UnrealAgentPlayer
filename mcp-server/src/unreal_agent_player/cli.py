@@ -1890,8 +1890,8 @@ def _pie_configure_net(wanted: tuple[str, int, bool], project: str | None) -> di
 
 
 def _pie_restore_net(project: str | None) -> dict | None:
-    """Put back the layout `pie start --clients` replaced. None when the plugin predates the verb
-    (then nothing was ever changed). Never raises: a stop must not fail on its own cleanup."""
+    """Put the editor's play layout back to Standalone / 1 client. None when the plugin predates the
+    verb (then nothing was ever changed). Never raises: a stop must not fail on its own cleanup."""
     try:
         raw = _rc_call("RestorePIENet", {}, project)
     except AgentError:
@@ -1900,6 +1900,27 @@ def _pie_restore_net(project: str | None) -> dict | None:
         return json.loads(raw) if isinstance(raw, str) else (raw or {})
     except json.JSONDecodeError:
         return None
+
+
+def _log_net_restored(res: dict | None, why: str) -> None:
+    """One stderr line when the play layout really was changed back (stdout stays pure JSON)."""
+    if not res or not res.get("restored") or res.get("changed") is False:
+        return
+    print(f"[uap] play settings restored to Standalone / 1 client "
+          f"(was {res.get('was_net_mode', '?')} / {res.get('was_clients', '?')} clients) - {why}",
+          file=sys.stderr)
+
+
+def _enforce_standalone_net(project: str | None, why: str) -> dict | None:
+    """Reset Level Editor Play settings to Standalone / 1 client and log it. Called when an agent
+    hands the editor back (lease release, lease TTL reap), so a multi-client test layout cannot
+    outlive the agent that set it. Never raises; None when the editor/plugin cannot answer."""
+    try:
+        res = _pie_restore_net(project)
+    except Exception:
+        return None
+    _log_net_restored(res, why)
+    return res
 
 
 def _pie_start(mode: str, project: str | None) -> dict:
@@ -2057,7 +2078,8 @@ def _pie_stop(project: str | None, timeout: float) -> dict:
     if res.get("via"):
         out["via"] = res["via"]
     if res.get("net_restored"):
-        out["net_restored"] = res["net_restored"]   # `pie start --clients` layout put back
+        out["net_restored"] = res["net_restored"]   # play layout put back to Standalone / 1
+        _log_net_restored(res["net_restored"], "pie stop")
     if degraded:
         out["degraded"] = True
         out["note"] = _DEGRADED_NOTE
@@ -5604,7 +5626,15 @@ def _lease_inner(args) -> int:
                              "teardown and fails if it does not happen), then release. Pass "
                              "--force only if you deliberately mean to hand over a live session.")}
         else:
+            # The agent that held the editor hands it back on Standalone / 1 client, whatever test
+            # layout it set. Before the release: afterwards the next agent may already be driving.
+            _net = None
+            if not _waiter_only and not args.force and _coord.holds_exclusive(
+                    proj, agent=args.agent or _coord.default_agent_id()):
+                _net = _enforce_standalone_net(proj, "lease release")
             res = _coord.release(proj, agent=args.agent)
+            if _net is not None:
+                res["play_settings"] = _net
             res["pie_live"] = live
             if not _waiter_only and res.get("ok", True):
                 res["exec_callbacks_released"] = _release_exec_callbacks(proj, args.agent)
@@ -7243,6 +7273,8 @@ def _reaper_pie_stop(project: str) -> dict:
 
 _coord._pie_session_probe = _reaper_pie_probe
 _coord._pie_stopper = _reaper_pie_stop
+_coord._net_normaliser = lambda project: _enforce_standalone_net(project or None,
+                                                                 "lease expired")
 
 
 def _note_pie_started(project: str | None, agent: str | None, requested_at: float,
