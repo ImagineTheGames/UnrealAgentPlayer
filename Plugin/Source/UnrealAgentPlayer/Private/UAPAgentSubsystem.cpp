@@ -4,6 +4,12 @@
 #include "UnrealAgentPlayerRuntimeModule.h"
 #include "AgentRemoteControlBootstrap.h"
 #include "Editor.h"
+#include "Editor/EditorEngine.h"
+#include "Net/OnlineEngineInterface.h"
+#include "Containers/Ticker.h"
+#include "UObject/UObjectGlobals.h"
+#include "UObject/UObjectHash.h"
+#include "Engine/GameInstance.h"
 #include "LevelEditor.h"
 #include "ILevelEditor.h"
 #include "SLevelViewport.h"
@@ -558,6 +564,128 @@ bool UUAPAgentSubsystem::InjectKey(FString KeyName, bool bPressed, bool bRepeat,
 FString UUAPAgentSubsystem::ListClients()
 {
     return FAgentWorld::DescribeClientsJson();
+}
+
+namespace
+{
+    FString UAPRemoveClientJson(bool bOk, bool bScheduled, int32 Client, const FString& Error)
+    {
+        TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+        Root->SetBoolField(TEXT("ok"), bOk);
+        Root->SetBoolField(TEXT("scheduled"), bScheduled);
+        Root->SetNumberField(TEXT("client"), Client);
+        TArray<TSharedPtr<FJsonValue>> Remaining;
+        if (GEngine)
+        {
+            for (const FWorldContext& Ctx : GEngine->GetWorldContexts())
+            {
+                if (Ctx.WorldType == EWorldType::PIE && Ctx.World() && Ctx.PIEInstance != Client)
+                {
+                    Remaining.Add(MakeShared<FJsonValueNumber>(Ctx.PIEInstance));
+                }
+            }
+        }
+        Root->SetArrayField(TEXT("remaining"), Remaining);
+        if (!Error.IsEmpty()) { Root->SetStringField(TEXT("error"), Error); }
+        FString Out;
+        TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Out);
+        FJsonSerializer::Serialize(Root, Writer);
+        return Out;
+    }
+
+    // The per-context half of UEditorEngine::EndPlayMap (PlayLevel.cpp): TeardownPlaySession closes
+    // the client's window + viewport, destroys its pawn/controller, ends play and cleans the world;
+    // then net driver, online subsystem and the world context go, and the world is collected.
+    void UAPTeardownOnePIEClient(int32 Client)
+    {
+        UEditorEngine* Editor = Cast<UEditorEngine>(GEngine);
+        if (!Editor || !Editor->PlayWorld) { return; }
+        UWorld* World = nullptr;
+        UWorld* Survivor = nullptr;      // EndPlayMap does check(PlayWorld); TeardownPlaySession nulls it
+        int32 SurvivorInstance = MAX_int32;
+        for (const FWorldContext& Ctx : Editor->GetWorldContexts())
+        {
+            if (Ctx.WorldType != EWorldType::PIE || !Ctx.World()) { continue; }
+            if (Ctx.PIEInstance == Client) { World = Ctx.World(); }
+            else if (Ctx.PIEInstance < SurvivorInstance) { Survivor = Ctx.World(); SurvivorInstance = Ctx.PIEInstance; }
+        }
+        if (!World || !Survivor) { return; }   // never remove the last world (session end owns that)
+        FWorldContext* Found = Editor->GetWorldContextFromWorld(World);
+        if (!Found) { return; }
+        const FName OnlineId = UOnlineEngineInterface::Get()->GetOnlineIdentifier(*Found);
+        const bool bHadOnline = UOnlineEngineInterface::Get()->DoesInstanceExist(OnlineId);
+
+        Editor->TeardownPlaySession(*Found);
+        if (Found->PendingNetGame && Found->PendingNetGame->NetDriver)
+        {
+            if (Found->PendingNetGame->NetDriver->ServerConnection) { Editor->CancelPending(World); }
+            else { Editor->DestroyNamedNetDriver(Found->PendingNetGame, Found->PendingNetGame->NetDriver->NetDriverName); }
+        }
+        Editor->ShutdownWorldNetDriver(World);
+        if (bHadOnline) { UOnlineEngineInterface::Get()->PIEEndCleanup(OnlineId); }
+
+        UGameInstance* GameInstance = Found->OwningGameInstance;
+        Editor->PlayWorld = Survivor;
+        Editor->DestroyWorldContext(World);   // invalidates Found
+        World->RemoveFromRoot();
+        World->MarkObjectsPendingKill();
+        for (auto LevelIt(World->GetLevelIterator()); LevelIt; ++LevelIt)
+        {
+            if (const ULevel* Level = *LevelIt)
+            {
+                if (Level->GetOuter() != World) { CastChecked<UWorld>(Level->GetOuter())->MarkObjectsPendingKill(); }
+            }
+        }
+        if (GameInstance)
+        {
+            ForEachObjectWithOuter(GameInstance, [](UObject* Object) { Object->MarkAsGarbage(); },
+                                   EGetObjectsFlags::IncludeNestedObjects, RF_NoFlags, EInternalObjectFlags::Garbage);
+            GameInstance->MarkAsGarbage();
+        }
+        // EndPlayMap destroys the PIE online subsystem shortly AFTER PIEEndCleanup (CleanupPIEOnlineSessions
+        // is protected, so repeat its two calls).
+        if (bHadOnline)
+        {
+            FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([OnlineId](float)
+            {
+                UOnlineEngineInterface::Get()->ShutdownOnlineSubsystem(OnlineId);
+                UOnlineEngineInterface::Get()->DestroyOnlineSubsystem(OnlineId);
+                return false;
+            }), 0.1f);
+        }
+        CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+        UE_LOG(LogUAP, Display, TEXT("RemovePIEClient: client %d torn down; %s remains the PlayWorld."), Client, *Survivor->GetName());
+    }
+}
+
+FString UUAPAgentSubsystem::RemovePIEClient(int32 Client)
+{
+    UAP_ACTIVITY(TEXT("pie client remove"), FString::FromInt(Client));
+    UEditorEngine* Editor = Cast<UEditorEngine>(GEngine);
+    if (!Editor || !Editor->PlayWorld)
+    {
+        return UAPRemoveClientJson(false, false, Client, TEXT("PIE is not running, so there is no client to remove."));
+    }
+    TArray<int32> Instances;
+    for (const FWorldContext& Ctx : Editor->GetWorldContexts())
+    {
+        if (Ctx.WorldType == EWorldType::PIE && Ctx.World()) { Instances.Add(Ctx.PIEInstance); }
+    }
+    Instances.Sort();
+    if (!Instances.Contains(Client))
+    {
+        return UAPRemoveClientJson(false, false, Client, FString::Printf(TEXT("there is no client %d. Clients right now: %s."), Client, *FAgentWorld::DescribeClientsShort()));
+    }
+    if (Client == Instances[0])
+    {
+        return UAPRemoveClientJson(false, false, Client, FString::Printf(TEXT("client %d is the host (the lowest PIE instance); removing it would end the session. Use `uap pie stop`."), Client));
+    }
+    FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([Client](float)
+    {
+        UAPTeardownOnePIEClient(Client);
+        return false;
+    }), 0.0f);
+    return UAPRemoveClientJson(true, true, Client, FString());
 }
 
 bool UUAPAgentSubsystem::InjectMouseMove(float X, float Y, bool bAbsolute, FString Client)

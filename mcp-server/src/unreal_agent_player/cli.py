@@ -2199,6 +2199,38 @@ def _pie_default_head(args) -> dict:
     return info
 
 
+def _pie_client_remove(args) -> dict:
+    """`uap pie client remove N`: tear down ONE PIE client (a late-join client), not the session.
+
+    The plugin schedules the teardown for the next editor tick, so this polls `ListClients` until
+    client N is gone: `ok` means it is GONE, not merely asked. Without it every late-join check left
+    a client running until PIE ended and dragged the frame rate down [17tm4671m6q]."""
+    n = int(args.n)
+    sent = _rc_json("RemovePIEClient", {"Client": n}, args.project,
+                    needs="removing one PIE client (RemovePIEClient); rebuild the plugin")
+    if not sent.get("ok"):
+        return sent
+    deadline = time.monotonic() + float(getattr(args, "timeout", 15.0) or 15.0)
+    while time.monotonic() < deadline:
+        time.sleep(0.25)
+        listed = _rc_json("ListClients", {}, args.project, needs="listing the PIE clients")
+        present = [c.get("client") for c in listed.get("clients", [])]
+        if n not in present:
+            # A bad teardown ends the WHOLE session a tick later (viewport close -> EndPlayMap), so
+            # settle and look again: ok must mean the host and the other clients are still in PIE.
+            time.sleep(1.0)
+            again = _rc_json("ListClients", {}, args.project, needs="listing the PIE clients")
+            present = [c.get("client") for c in again.get("clients", [])]
+            if not present:
+                return {"ok": False, "removed": n, "remaining": [],
+                        "error": f"client {n} was removed but PIE ended with it (no host left). "
+                                 "The session did not survive the teardown; check `uap log` for RemovePIEClient."}
+            return {"ok": True, "removed": n, "remaining": present}
+    return {"ok": False, "removed": False, "client": n,
+            "error": f"client {n} was still listed {args.timeout}s after the teardown was scheduled. "
+                     "Read the editor log (`uap log`) for RemovePIEClient / PlayLevel errors."}
+
+
 def _pie(args) -> int:
     """Start/stop PIE via the plugin's version-correct RC verbs, so agents never touch the raw,
     version-fragile engine subsystem.
@@ -2284,6 +2316,8 @@ def _pie(args) -> int:
             if body.get("ok"):
                 body["exec_callbacks_released"] = _release_exec_callbacks(
                     args.project, getattr(args, "agent", None))
+        elif sub == "client":
+            body.update(_pie_client_remove(args))
         elif sub == "wait":
             # The SAME implementation `pie start` blocks on -- see _pie_wait_for_live. `wait`
             # remains for the `--no-wait` path and for waiting on a session someone else started.
@@ -5953,6 +5987,14 @@ def build_parser() -> argparse.ArgumentParser:
     pw = pie.add_parser("wait", parents=[proj])
     pw.add_argument("seconds", type=float, help="max seconds to wait for PIE to be live")
     pw.set_defaults(func=_pie)
+    pcl = pie.add_parser("client", parents=[proj]).add_subparsers(dest="client_cmd", required=True)
+    pcr = pcl.add_parser("remove", parents=[proj])
+    pcr.add_argument("n", type=int,
+                     help="PIE instance to remove (see `uap input clients`). Never the host; a "
+                          "late-join client is the usual target.")
+    pcr.add_argument("--timeout", type=float, default=15.0,
+                     help="seconds to wait for the client to be gone (default 15)")
+    pcr.set_defaults(func=_pie)
 
     ru = sub.add_parser("read-ui", parents=[proj],
                         help="list on-screen text: UMG widgets plus code-built Slate (source:slate)")

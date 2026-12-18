@@ -117,6 +117,15 @@ public:
     UFUNCTION(BlueprintCallable, Category="Agent|Input")
     FString ListClients();
 
+    // Remove ONE PIE client of a multi-client session (a late-join client added by
+    // so.painttest.latejoin / Editor RequestLateJoin; the engine has no verb for it and closing any
+    // PIE window ends the WHOLE session). Refuses the host (the lowest PIE instance) and a client
+    // that does not exist. The teardown is DEFERRED to the next ticker pass, never run inside the
+    // RemoteControl call: poll ListClients until the client is gone. [17tm4671m6q]
+    // JSON: {"ok":bool,"scheduled":bool,"client":N,"remaining":[N...],"error":"..."}
+    UFUNCTION(BlueprintCallable, Category="Agent|Input")
+    FString RemovePIEClient(int32 Client);
+
     UFUNCTION(BlueprintCallable, Category="Agent|Input")
     bool InjectKey(FString KeyName, bool bPressed, bool bRepeat, FString Client);
 
