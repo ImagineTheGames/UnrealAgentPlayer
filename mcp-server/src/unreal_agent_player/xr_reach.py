@@ -39,23 +39,82 @@ def _cname(c):
     return c.get_class().get_name()
 
 
+_FA_CACHE = {}
+
+
+def _fa_actor_class(spec):
+    # BP_Lighter_C_0 -> BP_Lighter_C ; StaticMeshActor_12 -> StaticMeshActor (native classes only).
+    import re as _re
+    m = _re.match(r"^(.*?)_\d+$", spec)
+    cls = getattr(_u, m.group(1), None) if m else None
+    return cls if isinstance(cls, type) and issubclass(cls, _u.Actor) else None
+
+
+def _fa_direct(spec):
+    # Exact object name in the world's persistent level: one lookup, no actor enumeration.
+    for getter in (lambda: _w.persistent_level, lambda: _w.get_level(0)):
+        try:
+            lvl = getter()
+            obj = _u.find_object(lvl, spec) if lvl is not None else None
+        except Exception:
+            continue
+        if obj is not None and isinstance(obj, _u.Actor) and obj.get_name().lower() == spec.lower():
+            return obj
+    return None
+
+
+def _fa_scan(spec, want):
+    # Same exact-then-partial rule as before, but names come from get_fname (no labels) first and
+    # the actor list is dropped before returning, so few transient wrappers outlive the call.
+    exact, part, pool = [], [], None
+    try:
+        cls = _fa_actor_class(spec)
+        if cls is not None:
+            pool = _u.GameplayStatics.get_all_actors_of_class(_w, cls)
+            for a in pool:
+                if str(a.get_fname()).lower() == want:
+                    exact.append(a)
+            if not exact:
+                pool = None
+        if not exact:
+            pool = _u.GameplayStatics.get_all_actors_of_class(_w, _u.Actor)
+            for a in pool:
+                n = str(a.get_fname()).lower()
+                if n == want:
+                    exact.append(a)
+                elif want in n:
+                    part.append(a)
+            if not exact:
+                for a in pool:
+                    if a in part:
+                        continue
+                    try:
+                        lab = a.get_actor_label().lower()
+                    except Exception:
+                        continue
+                    if lab == want:
+                        exact.append(a)
+                    elif want in lab:
+                        part.append(a)
+        hits = exact or part
+        return [(h, h.get_name()) for h in hits]
+    finally:
+        del pool
+
+
 def _find_actor(spec):
     want = spec.lower()
-    exact, part = [], []
-    for a in _u.GameplayStatics.get_all_actors_of_class(_w, _u.Actor):
-        names = [a.get_name().lower()]
-        try:
-            names.append(a.get_actor_label().lower())
-        except Exception:
-            pass
-        if want in names:
-            exact.append(a)
-        elif any(want in n for n in names):
-            part.append(a)
-    hits = exact or part
-    if len(hits) != 1:
-        return None, [h.get_name() for h in hits][:8]
-    return hits[0], []
+    if want in _FA_CACHE:
+        return _FA_CACHE[want]
+    direct = _fa_direct(spec)
+    if direct is not None:
+        res = (direct, [])
+    else:
+        hits = _fa_scan(spec, want)
+        res = (hits[0][0], []) if len(hits) == 1 else (None, [n for _h, n in hits][:8])
+        del hits
+    _FA_CACHE[want] = res
+    return res
 '''
 
 _REACH = r'''
