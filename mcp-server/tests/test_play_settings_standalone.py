@@ -147,5 +147,8 @@ def test_plugin_clears_additional_server_game_options():
     root = pathlib.Path(__file__).resolve().parents[2]
     cpp = (root / "Plugin/Source/UnrealAgentPlayer/Private/UAPAgentSubsystem.cpp").read_text()
     body = cpp.split("UUAPAgentSubsystem::RestorePIENetObject()")[1].split("namespace")[0]
-    assert "AdditionalServerGameOptions.Empty()" in body
+    # The field is private on ULevelEditorPlaySettings (direct access is C2248), so it is cleared via reflection.
+    assert "Settings->AdditionalServerGameOptions" not in body
+    assert 'FindFProperty<FStrProperty>(ULevelEditorPlaySettings::StaticClass(), TEXT("AdditionalServerGameOptions"))' in body
+    assert "OptionsPtr->Empty()" in body
     assert "bHadOptions" in body.split("const bool bChanged")[1].split("if (bChanged)")[0]

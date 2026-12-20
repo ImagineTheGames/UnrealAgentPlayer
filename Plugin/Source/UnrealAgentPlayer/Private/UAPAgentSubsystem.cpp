@@ -384,7 +384,10 @@ TSharedRef<FJsonObject> UUAPAgentSubsystem::RestorePIENetObject()
     // AdditionalServerGameOptions (e.g. ?Mode=PlayerJanitor?DetentionSec=180) is part of the same
     // test layout: scripts leave it behind and the next agent's listen-server PIE starts in the
     // wrong mode. The baseline is empty.
-    const bool bHadOptions = !Settings->AdditionalServerGameOptions.IsEmpty();
+    // The property is private with no setter, so read and clear it through reflection.
+    FStrProperty* OptionsProp = FindFProperty<FStrProperty>(ULevelEditorPlaySettings::StaticClass(), TEXT("AdditionalServerGameOptions"));
+    FString* OptionsPtr = OptionsProp ? OptionsProp->ContainerPtrToValuePtr<FString>(Settings) : nullptr;
+    const bool bHadOptions = OptionsPtr && !OptionsPtr->IsEmpty();
     const bool bChanged = CurMode != PIE_Standalone || CurClients != 1 || bCurOne != bOneTarget
         || bHadOptions;
     if (bChanged)
@@ -392,7 +395,10 @@ TSharedRef<FJsonObject> UUAPAgentSubsystem::RestorePIENetObject()
         Settings->SetPlayNetMode(PIE_Standalone);
         Settings->SetPlayNumberOfClients(1);
         Settings->SetRunUnderOneProcess(bOneTarget);
-        Settings->AdditionalServerGameOptions.Empty();
+        if (OptionsPtr)
+        {
+            OptionsPtr->Empty();
+        }
         Settings->SaveConfig();
         UE_LOG(LogUAP, Log, TEXT("PIE play settings restored to Standalone / 1 client (was %s / %d clients)."),
                *UAPPIENetName(static_cast<int32>(CurMode)), CurClients);
