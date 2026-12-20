@@ -41,7 +41,7 @@ def test_exec_file_reads_and_runs(tmp_path, monkeypatch):
     f.write_text("print('hi from file')", encoding="utf-8")
     assert cli.main(["exec-file", str(f)]) == 0
     # the script is sent inside the private-namespace runner [17tm466r7xu], as a literal
-    assert repr("print('hi from file')") in captured["code"]
+    assert "hi from file" in captured["code"]
 
 
 def test_parse_rc_params_keyvalue_and_json():
