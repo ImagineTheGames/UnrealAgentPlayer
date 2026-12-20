@@ -4286,7 +4286,38 @@ def _screenshot_level_viewport(args, out_path: str) -> dict:
     return body
 
 
-def _refuse_blank_frame(body: dict, file: str, allow_blank: bool) -> dict:
+_LIGHT_CLASSES = ("DirectionalLight", "SkyLight", "SkyAtmosphere", "PostProcessVolume",
+                  "ExponentialHeightFog")
+
+
+def _blank_scene_diagnosis(project: str | None) -> str | None:
+    """Count light/sky actors in the world the editor shows; say so when there are none.
+
+    A lit world with no DirectionalLight/SkyLight/SkyAtmosphere/PostProcessVolume/fog renders
+    black while unlit UI still draws (a map opened alone whose light lives in the hub/persistent
+    level). One exec call, no timers. None when the world cannot be read."""
+    code = ("import unreal, json\n"
+            "_n = {}\n"
+            f"for _c in {list(_LIGHT_CLASSES)!r}:\n"
+            "    _k = getattr(unreal, _c, None)\n"
+            "    _n[_c] = len(unreal.GameplayStatics.get_all_actors_of_class("
+            "unreal.EditorLevelLibrary.get_editor_world(), _k)) if _k else -1\n"
+            "_uap_out = json.dumps(_n)\n")
+    try:
+        raw = PythonRemoteExecClient(node_project_substr=(project or "")).eval_quiet(code)
+        counts = json.loads(raw)
+    except (AgentError, ValueError, TypeError):
+        return None
+    if not isinstance(counts, dict):
+        return None
+    shown = ", ".join(f"{k}={v}" for k, v in counts.items())
+    if all(v == 0 for v in counts.values()):
+        return ("DIAGNOSIS: map has 0 light/sky actors (" + shown + "): its light lives elsewhere. "
+                "Open its persistent/hub level instead of this map alone.")
+    return "DIAGNOSIS: light/sky actor counts: " + shown + " (the map has some, so look at the 2-window case)."
+
+
+def _refuse_blank_frame(body: dict, file: str, allow_blank: bool, project: str | None = None) -> dict:
     """A PIE capture that is all black / one flat colour is NOT a screenshot [17tm466zztw].
 
     The engine rendered that frame (an OS PrintWindow of the same window was black too), so it is
@@ -4319,6 +4350,10 @@ def _refuse_blank_frame(body: dict, file: str, allow_blank: bool) -> dict:
                      "PIE session with 2+ game windows until dynamic shadows are off "
                      "(docs/known-issues.md #50). The rejected image is kept at blank_file; "
                      "`--allow-blank` returns it anyway.")
+    diag = _blank_scene_diagnosis(project)
+    if diag:
+        body["diagnosis"] = diag
+        body["error"] += " " + diag
     return body
 
 
@@ -4395,7 +4430,7 @@ def _screenshot(args) -> int:
                 time.sleep(0.25)
             body = _screenshot_body(args.file, os.path.exists(args.file))
             if body.get("exists"):
-                body = _refuse_blank_frame(body, args.file, bool(getattr(args, "allow_blank", False)))
+                body = _refuse_blank_frame(body, args.file, bool(getattr(args, "allow_blank", False)), args.project)
         if body.get("exists") and body.get("ok") and args.file != final_file:
             body = imaging.finish_jpeg(body, args.file, final_file)
             args.file = body["path"]
