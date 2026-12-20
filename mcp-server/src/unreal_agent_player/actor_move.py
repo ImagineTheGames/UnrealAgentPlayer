@@ -15,6 +15,41 @@ from __future__ import annotations
 
 from unreal_agent_player.xr_reach import _COMMON, _lit
 
+_LOOKUP = r'''
+
+def _class_of(want):
+    # Class from the spec (BP_Foo or BP_Foo_C): a native class by attribute, a Blueprint class via
+    # the asset registry (plain asset-data structs, no actor wrappers) -> its generated-class path.
+    _n = want[:-2] if want.lower().endswith("_c") else want
+    _nat = getattr(_u, _n, None)
+    if isinstance(_nat, type) and issubclass(_nat, _u.Actor):
+        return _nat
+    try:
+        _reg = _u.AssetRegistryHelpers.get_asset_registry()
+        for _ad in _reg.get_all_assets():
+            if str(_ad.asset_name).lower() == _n.lower():
+                _c = _u.find_object(None, "%s.%s_C" % (_ad.package_name, _ad.asset_name))
+                if _c is not None:
+                    return _c
+    except Exception:
+        pass
+    return None
+
+
+def _lookup(spec):
+    # Direct lookup, never a whole-actor scan. 1) exact object path, or a bare actor name in the PIE
+    # world's persistent level (find_object returns one object). 2) class-filtered scan with the
+    # class derived from the name. Only hits are returned; no other wrapper is ever created.
+    _lvl = _w.get_outer().get_path_name() + ":PersistentLevel."
+    _o = _u.find_object(None, spec if "." in spec else _lvl + spec)
+    if _o is not None and isinstance(_o, _u.Actor):
+        return [_o]
+    _c = _class_of(spec)
+    if _c is None:
+        return []
+    return list(_u.GameplayStatics.get_all_actors_of_class(_w, _c))
+'''
+
 _TELEPORT = r'''
 _spec = "__ACTOR__"
 _dx, _dy, _dz = __X__, __Y__, __Z__
@@ -23,22 +58,7 @@ _all = __ALL__
 if "UEDPIE" not in _w.get_outer().get_name():
     _emit({"ok": False, "error": "refusing: world %s is not a PIE world (start PIE first)" % _w.get_outer().get_name()})
 else:
-    _want = _spec.lower()
-    _exact, _part, _cls = [], [], []
-    for _a in _u.GameplayStatics.get_all_actors_of_class(_w, _u.Actor):
-        _names = [_a.get_name().lower()]
-        try:
-            _names.append(_a.get_actor_label().lower())
-        except Exception:
-            pass
-        _cn = _cname(_a).lower()
-        if _want in _names:
-            _exact.append(_a)
-        elif _want == _cn or (_cn.endswith("_c") and _want == _cn[:-2]):
-            _cls.append(_a)
-        elif any(_want in _n for _n in _names):
-            _part.append(_a)
-    _hits = _exact or _cls or _part
+    _hits = _lookup(_spec)
     if not _hits:
         _emit({"ok": False, "error": "no actor matches %r (name, label or class) in world %s" % (_spec, _w.get_name())})
     elif len(_hits) > 1 and not _all:
@@ -84,6 +104,11 @@ else:
         _emit({"ok": not _bad, "world": _w.get_name(), "moved": _res, "to": _res[0]["to"], "from": _res[0]["from"],
                "yaw": _yv[0],
                "error": None if not _bad else "K2_TeleportTo returned false (blocked at the destination?): %s" % _bad})
+
+# Drop every actor / world reference before returning: none may outlive the probe in the shared
+# remote-exec namespace (stale wrappers crashed the editor on level teardown, 17tm467hj4r).
+_hits = _act = _ctl = _mc = _w = _pc = _pawn = None
+_res = _from = _to = _rot = _dest = None
 '''
 
 
@@ -94,6 +119,6 @@ def _num(v: float | None) -> str:
 def teleport_code(actor: str, x: float | None = None, y: float | None = None, z: float | None = None,
                   yaw: float | None = None, move_all: bool = False) -> str:
     # The actor spec is substituted LAST so text inside it is never rewritten.
-    return (_COMMON + _TELEPORT.replace("__ALL__", repr(bool(move_all)))
+    return (_COMMON + _LOOKUP + _TELEPORT.replace("__ALL__", repr(bool(move_all)))
             .replace("__X__", _num(x)).replace("__Y__", _num(y)).replace("__Z__", _num(z))
             .replace("__YAW__", _num(yaw)).replace("__ACTOR__", _lit(actor)))
