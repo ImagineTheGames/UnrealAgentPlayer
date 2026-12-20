@@ -513,12 +513,16 @@ def _report_diag(args) -> int:
             # --instance names a process. Resolve it with the verbs' own resolver; never fall
             # back to the editor (ClickUp 17tm466v5z2: Map_Boot / 60 fps recorded for a client
             # that ran L_DevTest at 144+ Hz).
-            tgt = _resolve_instance_target(sel, args.project)
+            tgt = _resolve_instance_target(sel, args.project,
+                                           _agent_token(getattr(args, "agent", None)),
+                                           getattr(args, "any_agent", False))
             target_note.update({"pid": tgt.get("pid"), "process": tgt.get("role") or "game"})
             if tgt.get("role") == "game":
                 diag = _diag_from_game(tgt, args.project)
             else:
-                client = PythonRemoteExecClient(node_project_substr=args.project, node_instance=sel)
+                client = PythonRemoteExecClient(node_project_substr=args.project, node_instance=sel,
+                                                agent=_agent_token(getattr(args, "agent", None)),
+                                                any_agent=getattr(args, "any_agent", False))
                 diag = _diag_loads(client.eval_quiet(code))
         else:
             client = PythonRemoteExecClient(node_project_substr=args.project)
