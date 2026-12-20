@@ -17,6 +17,7 @@ from datetime import timezone
 
 from unreal_agent_player import coordination as _coord
 from unreal_agent_player import imaging
+from unreal_agent_player import packaged_scan as _packaged_scan
 from unreal_agent_player import social_guard as _social
 from unreal_agent_player import throttle as _throttle
 from unreal_agent_player import vr_simulator as _vr_sim
@@ -772,6 +773,16 @@ def _resolve_instance_target(instance: str | None, project: str | None) -> dict 
     nodes = [n for n in probe.list_nodes()
              if probe._matches_project(n) and probe._matches_instance(n)]
     if not nodes:
+        # A PACKAGED client has no Python, so it never answers discovery. Find it by its RC port
+        # on the OS command line instead [17tm467d432].
+        packaged = _packaged_scan.select_packaged(_packaged_scan.scan_packaged_clients(), sel)
+        if len(packaged) == 1:
+            return {"port": packaged[0]["port"], "preset": _RUNTIME_PRESET,
+                    "pid": packaged[0]["pid"], "role": "game", "discovery": "os-process-scan"}
+        if len(packaged) > 1:
+            raise AgentError(ErrorCode.INSTANCE_NOT_FOUND,
+                             f"--instance {sel!r} matches {len(packaged)} packaged clients "
+                             f"({', '.join(str(r['pid']) for r in packaged)}); use pid:<n> or port:<n>.")
         raise AgentError(ErrorCode.INSTANCE_NOT_FOUND,
                          f"--instance {sel!r} matches no running Unreal process of this project. "
                          f"`uap instances` lists what is answering.")
@@ -1853,6 +1864,13 @@ def _instances(args) -> int:
                                         and info.get("role") == "editor"),
                 "describe": PythonRemoteExecClient.describe_node(info),
             })
+        # Packaged clients never answer discovery (no Python); list them from the OS [17tm467d432].
+        for pk in _packaged_scan.scan_packaged_clients():
+            rows.append({"pid": pk["pid"], "role": "packaged", "project": None,
+                         "cmdline": pk["cmdline"], "rc_port": pk["port"],
+                         "selected_by_default": False,
+                         "describe": f"packaged client pid={pk['pid']} rc_port={pk['port']} "
+                                     f"(found by OS process scan; use --instance pid:{pk['pid']})"})
         body["instances"] = rows
         body["project_filter"] = args.project or None
         if not any(r["selected_by_default"] for r in rows):

@@ -676,3 +676,36 @@ def test_editor_only_verbs_still_accept_the_editor_pid(monkeypatch, cmd):
 def test_no_instance_never_triggers_the_editor_only_refusal():
     assert cli._editor_only_refusal("pie", None, None) is None
     assert cli._editor_only_refusal("input", "Context_2", {"role": "game"}) is None
+
+
+# --- packaged clients (ticket 17tm467d432): no Python, so no discovery; found by RC port in the OS cmdline ---
+_PACKAGED = {"pid": 63072, "role": "packaged", "project": None, "name": "SchoolsOut-Win64-Shipping.exe",
+             "cmdline": "SchoolsOut-Win64-Shipping.exe -UAPRCPort=30131 -nohmd -windowed -RCWebControlEnable",
+             "port": 30131, "discovery": "os-process-scan"}
+
+
+def test_packaged_client_is_reached_by_pid_through_the_os_scan(monkeypatch):
+    from unreal_agent_player import packaged_scan
+    _nodes(monkeypatch, _EDITOR)
+    monkeypatch.setattr(packaged_scan, "scan_packaged_clients", lambda: [_PACKAGED])
+    t = cli._resolve_instance_target("pid:63072", "SchoolsOut")
+    assert t == {"port": 30131, "preset": "UAP_RuntimePreset", "pid": 63072, "role": "game",
+                 "discovery": "os-process-scan"}
+    assert cli._resolve_instance_target("port:30131", "SchoolsOut")["pid"] == 63072
+
+
+def test_packaged_scan_miss_still_refuses(monkeypatch):
+    from unreal_agent_player import packaged_scan
+    _nodes(monkeypatch, _EDITOR)
+    monkeypatch.setattr(packaged_scan, "scan_packaged_clients", lambda: [_PACKAGED])
+    with pytest.raises(cli.AgentError):
+        cli._resolve_instance_target("pid:1", "SchoolsOut")
+
+
+def test_port_from_cmdline_reads_uaprcport_and_the_ini_override():
+    from unreal_agent_player.packaged_scan import port_from_cmdline, select_packaged
+    assert port_from_cmdline("x.exe -UAPRCPort=30131 -nohmd") == 30131
+    assert port_from_cmdline('x.exe -ini:Game:[/Script/RemoteControlCommon.RemoteControlSettings]:'
+                             'RemoteControlHttpServerPort=30140') == 30140
+    assert port_from_cmdline("x.exe -windowed") is None
+    assert select_packaged([_PACKAGED], "port:30131") and not select_packaged([_PACKAGED], "port:1")
