@@ -192,6 +192,15 @@ CLI verbs for the same surface (`uap xr ...`):
 
 > **VR pose caveat:** in HMD-less PIE with an active OpenXR runtime, the runtime's own motion controller can win modular-feature precedence, so an injected pose may not move the live component. Button injection is unaffected. See [architecture.md](architecture.md).
 
+**Limits of `uap xr` (what poses can and cannot prove):**
+
+- **Hand poses only take effect with an HMD/XR system active.** On the VR pawn in `uap pie start --mode vr`, a hand pose moves the live hand. In flat PIE (`uap pie start`) the pose is stored but ignored, so a flat-PIE hand check proves nothing. A pending change will make flat-PIE hand poses refuse with `XR_POSE_NO_EFFECT` instead of silently passing; until it lands, do not read a flat-PIE hand pose as a pass.
+- **Head pose works in vr-mode PIE** (`uap pie start --mode vr`). It is the client's HMD copy; verify it on the server's pawn (see the head row above).
+- **Poses persist until `uap xr clear`.** A hand pose stays applied across PIE sessions until `uap xr clear left|right|both` (or `all`). A head is dropped when its PIE session ends; clear it explicitly if a later test must not inherit it.
+- **A pose does not make the game believe an HMD is present.** Code that branches on `IsHeadMountedDisplayEnabled()` sees the real state. A pose-only test can run the flat branch and still pass. Check the branch the player takes.
+- **A believable two-handed belt draw is not proven by poses alone.** A pose places a hand; it does not hold the grip. Use `uap xr grip left|right --seconds N` (a timed hold) with the pose, then read `uap xr state` and a screenshot. Measure both hands.
+- **Pose plus grip is not a full VR input model.** Poses bypass real tracking, so reach, arm length and comfort still need a headset run.
+
 ---
 
 ## Logs
