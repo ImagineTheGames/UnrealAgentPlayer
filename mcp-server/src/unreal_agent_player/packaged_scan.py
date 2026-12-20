@@ -67,11 +67,13 @@ def scan_packaged_clients() -> list[dict[str, Any]]:
 
 
 def select_packaged(rows: list[dict[str, Any]], selector: str) -> list[dict[str, Any]]:
-    """Rows matching `pid:<n>`, `port:<n>` or a command-line substring."""
+    """Rows matching `pid:<n>`, `port:<n>` or an exact -DevAuthToolName= name."""
     sel = (selector or "").strip()
     low = sel.lower()
     if low.startswith("pid:"):
         return [r for r in rows if str(r["pid"]) == low[4:].strip()]
     if low.startswith("port:"):
         return [r for r in rows if str(r["port"]) == low[5:].strip()]
-    return [r for r in rows if low and low in r["cmdline"].lower()]
+    # A name is the exact -DevAuthToolName=, never a substring [17tm466zeq0].
+    from unreal_agent_player import instance_scope
+    return [r for r in rows if instance_scope.name_matches(sel, r["cmdline"])]

@@ -62,7 +62,7 @@ def test_editor_with_pie_still_allowed(monkeypatch):
 
 def test_console_instance_game_sends_net_command(monkeypatch, capsys):
     sent = _fake(monkeypatch)
-    monkeypatch.setattr(cli, "_resolve_instance_target", lambda i, p: GAME)
+    monkeypatch.setattr(cli, "_resolve_instance_target", lambda i, p, *_a: GAME)
     monkeypatch.setattr(cli, "_standalone_instance_selected", lambda a, t: True)
     assert cli.main(["console", "net", "PktLag=100", "--instance", "pid:4242"]) == 0
     assert sent == [("ExecuteConsoleCommand", {"Command": "net PktLag=100"})]
@@ -88,7 +88,7 @@ def test_net_refused_on_editor_without_pie(monkeypatch, capsys):
 
 def test_net_instance_game_no_pie_check(monkeypatch, capsys):
     sent = _fake(monkeypatch)
-    monkeypatch.setattr(cli, "_resolve_instance_target", lambda i, p: GAME)
+    monkeypatch.setattr(cli, "_resolve_instance_target", lambda i, p, *_a: GAME)
     monkeypatch.setattr(cli, "_standalone_instance_selected", lambda a, t: True)
     assert cli.main(["net", "timeout", "--instance", "pid:4242"]) == 0
     assert all(f != "IsInPIE" for f, _ in sent)
