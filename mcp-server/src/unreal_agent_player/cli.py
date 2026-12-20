@@ -1822,6 +1822,8 @@ def _exec(args) -> int:
     net = net or _automation_pie_refusal(code, args.project, scan=True)
     if not net and not getattr(args, "unsafe_level_load", False)             and getattr(args, "level_guard", "refuse") != "warn":
         net = _exec_travel_refusal(code)
+    if not net and _EXEC_EDITOR_ONLY_RE.search(scan) and _standalone_instance_selected(args, None):
+        net = _exec_editor_only_refusal(scan)
     if net:
         body = {"ok": False, "error": net}
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
@@ -4958,6 +4960,26 @@ def _exec_matprop_loop_refusal(code: str) -> str | None:
             "use (e.g. MP_BASE_COLOR, MP_NORMAL), one explicit call each. The script was NOT run.")
 
 
+_EXEC_EDITOR_ONLY_RE = re.compile(
+    r"\b(EditorLevelLibrary|EditorAssetLibrary|EditorActorSubsystem|LevelEditorSubsystem|"
+    r"EditorUtilityLibrary|EditorFilterLibrary|EditorStaticMeshLibrary|UnrealEditorSubsystem)\b|"
+    r"\b(get_editor_subsystem)\s*\(\s*(?!(?:unreal\s*\.\s*)?UAP)\w")
+
+
+def _exec_editor_only_refusal(code: str) -> str | None:
+    """Refusal for editor-only Python modules aimed at a `-game` client [17tm466fbe0]. The classes
+    exist there (WITH_EDITOR is true) so a getattr guard passes, but the call dereferences editor
+    state that is absent and ends the client (EXCEPTION_ACCESS_VIOLATION in EvalString)."""
+    m = _EXEC_EDITOR_ONLY_RE.search(code or "")
+    if not m:
+        return None
+    name = m.group(1) or m.group(2)
+    return ("refusing: editor-only module `" + name + "` on a -game client crashes it "
+            "(access violation in FPythonScriptPlugin::EvalString, 17tm466fbe0). Read state with "
+            "`uap rc CallTestHelper` or the client -ABSLOG log instead; run this script on the "
+            "editor (no --instance, or --instance editor). The script was NOT run.")
+
+
 def _exec_travel_refusal(code: str) -> str | None:
     """Refusal for `open <map>` / `servertravel` console commands and their Python spellings."""
     tm = _EXEC_TRAVEL_RE.search(code or "")
@@ -5275,6 +5297,8 @@ DRIVE + OBSERVE
   uap console <command...>        run a console command in the game world (no Python); same as
                                   `uap rc ExecuteConsoleCommand Command="<command>"`
   uap exec "<python>"             run `import unreal; ...` in the editor (escape hatch)
+                                  REFUSED on a -game --instance when it names editor-only modules
+                                  (EditorLevelLibrary, UnrealEditorSubsystem ...): they crash the client.
   uap read-ui                     dump on-screen UMG: [{text, x, y}, ...] + focused
                                   A hit means the widget EXISTS and its own visibility is on, NOT
                                   that it is drawn: a widget inside a Collapsed/Hidden parent can
