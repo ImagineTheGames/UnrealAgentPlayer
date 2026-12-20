@@ -194,3 +194,35 @@ def test_cli_exposes_shared_globals_flag():
     assert p.parse_args(["exec", "1", "--shared-globals"]).shared_globals is True
     assert p.parse_args(["exec-file", "x.txt", "--shared-globals"]).shared_globals is True
     assert p.parse_args(["exec", "1"]).shared_globals is False
+
+
+@pytest.mark.parametrize("path", ["isolated", "client"])
+def test_unreal_wrappers_dropped_even_when_namespace_is_a_cycle(fake_unreal, path):
+    """A script that defines a function (ns -> func -> ns cycle) must not leave its unreal
+    wrappers alive after the run: they are freed by refcount, not by the later cyclic collect
+    UE runs before every GC [17tm467hjjq]. Plain data and callables the script made stay."""
+    import gc
+    import weakref
+
+    wrapper_cls = type("Actor", (), {"__module__": "unreal"})
+    fake_unreal.Actor = wrapper_cls
+    refs: list = []
+
+    def make():
+        a = wrapper_cls()
+        refs.append(weakref.ref(a))
+        return a
+
+    fake_unreal.make_actor = make
+    build = _builders()[path]
+    shared: dict = {}
+    gc.disable()
+    try:
+        _console_run(build(
+            "import unreal\n"
+            "actor = unreal.make_actor()\n"
+            "keep = 5\n"
+            "def helper():\n    return actor\n"), shared)
+        assert refs and refs[0]() is None
+    finally:
+        gc.enable()

@@ -205,6 +205,15 @@ else:
                                 "--shared-globals to use it)" % (_uap_e, _uap_nm)) from None
             raise
     finally:
+        # Drop the script's UObject/struct wrappers NOW [17tm467hjjq]: a script that defines a
+        # function or hits an exception leaves its namespace in a reference cycle, so its actor
+        # and component wrappers outlive the run and are only reaped by the full cyclic collect
+        # UE triggers before every garbage collection, possibly after PIE moved on.
+        if _uap_ns is not globals():
+            for _uap_k in [k for k, v in list(_uap_ns.items()) if (
+                    not k.startswith("__") and type(v).__module__ == "unreal"
+                    and not isinstance(v, type) and not callable(v))]:
+                del _uap_ns[_uap_k]
         _uap_cleanup()
 '''
 
@@ -291,6 +300,12 @@ __UAP_SCAN_INDENTED__
                             "but uap exec / exec-file runs isolated by default: re-run with "
                             "--shared-globals to use it)" % (_uap_e, _uap_nm)) from None
         raise
+    finally:
+        # Same as the client preamble [17tm467hjjq]: free the script's unreal wrappers by refcount.
+        for _uap_k in [k for k, v in list(_uap_ns.items()) if (
+                not k.startswith("__") and type(v).__module__ == "unreal"
+                and not isinstance(v, type) and not callable(v))]:
+            del _uap_ns[_uap_k]
 
 
 try:
