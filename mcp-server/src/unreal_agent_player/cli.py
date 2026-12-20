@@ -441,6 +441,43 @@ def _parse_perf(unit_text: str, fps_text: str, rhi_text: str = "") -> dict:
     return perf
 
 
+def _diag_loads(raw) -> dict | None:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _diag_from_game(tgt: dict, project: str | None) -> dict | None:
+    """`report diag --instance <standalone -game client>`: world and perf from THAT process,
+    over its own RC port. One synchronous read per value, no polling."""
+    _RC_TARGET[0] = tgt
+    try:
+        ver = _rc_call("GetPluginVersion", {}, project)
+        clients = _rc_json("ListClients", {}, project,
+                           needs="reading the world of a -game client")
+        rows = [c for c in (clients.get("clients") or []) if isinstance(c, dict)]
+        row = next((c for c in rows if c.get("default")), rows[0] if rows else None)
+        diag: dict = {"plugin_version": ver if isinstance(ver, str) else None,
+                      "world": (row or {}).get("world"), "is_in_pie": False,
+                      "unit": "", "fps": "", "rhi": ""}
+        try:
+            for grp in ("unit", "fps", "rhi"):
+                raw = _rc_call("GetStatGroupText", {"GroupName": grp}, project)
+                diag[grp] = raw if isinstance(raw, str) else ""
+        except AgentError as exc:
+            diag["unit"] = diag["fps"] = diag["rhi"] = ""
+            diag["perf_unavailable"] = (f"this -game client's runtime preset has no stat route "
+                                        f"({exc}); no perf was recorded, not the editor's")
+        if not diag["world"]:
+            return None
+        return diag
+    finally:
+        _RC_TARGET[0] = None
+
+
 def _report_diag(args) -> int:
     """Capture editor diagnostics (env + perf/frame timing) into the active report. Sourced
     via `exec` (targets the editor by project name) so it is accurate even when another editor
@@ -467,17 +504,24 @@ def _report_diag(args) -> int:
         "'rhi': ss.get_stat_group_text('rhi')})\n"
     )
     body: dict = {"ok": True}
+    sel = (getattr(args, "instance", None) or "").strip()
+    target_note: dict = {"instance": sel or "editor", "process": "editor"}
     try:
-        client = PythonRemoteExecClient(node_project_substr=args.project)
-        raw = client.eval_quiet(code)
         diag = None
-        if isinstance(raw, str):
-            try:
-                diag = json.loads(raw)
-            except json.JSONDecodeError:
-                diag = None
-        if not isinstance(diag, dict):
-            diag = None
+        if sel and sel.lower() != "editor":
+            # --instance names a process. Resolve it with the verbs' own resolver; never fall
+            # back to the editor (ClickUp 17tm466v5z2: Map_Boot / 60 fps recorded for a client
+            # that ran L_DevTest at 144+ Hz).
+            tgt = _resolve_instance_target(sel, args.project)
+            target_note.update({"pid": tgt.get("pid"), "process": tgt.get("role") or "game"})
+            if tgt.get("role") == "game":
+                diag = _diag_from_game(tgt, args.project)
+            else:
+                client = PythonRemoteExecClient(node_project_substr=args.project, node_instance=sel)
+                diag = _diag_loads(client.eval_quiet(code))
+        else:
+            client = PythonRemoteExecClient(node_project_substr=args.project)
+            diag = _diag_loads(client.eval_quiet(code))
         if diag is None:
             body = {"ok": False, "error": "no diagnostics returned from editor"}
         else:
@@ -487,7 +531,10 @@ def _report_diag(args) -> int:
                 "is_in_pie": diag.get("is_in_pie"),
                 "project": args.project,
                 "bridge": {"remote_exec_reachable": True},
+                "target": target_note,
             }
+            if diag.get("perf_unavailable"):
+                env["perf_unavailable"] = diag["perf_unavailable"]
             perf = _parse_perf(diag.get("unit", ""), diag.get("fps", ""), diag.get("rhi", ""))
             env["rhi"] = _parse_rhi(diag.get("rhi", ""))
             s.set_env(env)
@@ -495,6 +542,9 @@ def _report_diag(args) -> int:
                 s.set_perf(perf)
             body["env"] = env
             body["perf"] = perf
+            body["target"] = target_note
+            if diag.get("perf_unavailable"):
+                body["perf_unavailable"] = diag["perf_unavailable"]
             # A ~3 fps reading is the editor's not-foreground throttle, not the game. Say so
             # HERE, in the output the agent is reading. The HTML report says it too, but
             # render.py re-derives it from these same numbers rather than us writing a note --
