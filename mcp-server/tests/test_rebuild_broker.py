@@ -581,3 +581,20 @@ def test_status_leaves_a_live_runners_run_alone(proj_root, spawns, clock):
     res = rb.status(P)
     assert "reaped" not in res and spawns == []
     assert _state()["runs"][0]["result"] == "running"
+
+
+def test_status_reaps_orphan_runs_even_when_a_new_runner_is_alive(proj_root, spawns, clock):
+    """2026-12-20 01:33: a late request spawned a new runner before anyone reaped; the two runs
+    of the dead runner stayed `running` next to the live runner's own run."""
+    rb.request(P, agent="a1", task="x")
+    with rb._locked(P):
+        st = rb._load(P)
+        st["runner"] = {"pid": os.getpid(), "state": "running", "run_id": "r3",
+                        "heartbeat_at": clock.t}
+        st["runs"] = [{"id": i, "result": "running", "log": None, "batch": []}
+                      for i in ("r1", "r2", "r3")]
+        rb._save(P, st)
+    res = rb.status(P)
+    assert res["reaped"]["runs"] == ["r1", "r2"]
+    assert [r["result"] for r in _state()["runs"]] == ["failed", "failed", "running"]
+    assert _state()["runner"]["pid"] == os.getpid()

@@ -270,7 +270,7 @@ def _reap_dead_runner(st: dict) -> dict | None:
     live_run = (r or {}).get("run_id") if alive else None
     orphans = [x for x in st.get("runs", [])
                if x.get("result") == "running" and x.get("id") != live_run]
-    if alive or not (orphans or r):
+    if not orphans and (alive or not r):
         return None
     now = _now()
     agents: list[str] = []
@@ -279,7 +279,8 @@ def _reap_dead_runner(st: dict) -> dict | None:
                   "error": "the runner process died mid-run (pid gone or heartbeat stale); "
                            "reaped by the broker. Its requests stay pending and are re-served."})
         agents += _stale_rebuild_agents(x.get("log"))
-    st["runner"] = None
+    if not alive:
+        st["runner"] = None
     return {"runs": [x.get("id") for x in orphans], "agents": list(dict.fromkeys(agents))}
 
 
