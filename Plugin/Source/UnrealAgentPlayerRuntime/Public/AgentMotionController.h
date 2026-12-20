@@ -123,6 +123,7 @@ private:
         // Head only: what the ticker did with it.
         TWeakObjectPtr<UActorComponent> Target;   // the pawn's ReplicatedVRCameraComponent it last wrote
         int32 ApplyCount = 0;
+        bool bLeanApplied = false;                 // the opt-in uap.XRHeadKeepLean wrote the full pose last apply
         bool bEverApplied = false;                 // once true, losing the client's world ends the injection
         FString Note;                              // why it could not apply, if it could not
     };

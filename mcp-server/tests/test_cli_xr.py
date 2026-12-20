@@ -459,3 +459,38 @@ def test_throw_hand_is_required_and_head_is_not_a_hand(monkeypatch, capsys):
 
 def test_throw_rides_the_client_flag(monkeypatch, capsys):
     assert "ThrowXRController" in cli._CLIENT_VERBS and "ThrowXRController" in cli._RC_FOREGROUND
+
+
+# --- --keep-lean (17tm467e9u6): opt-in, the plugin keeps the X/Y lean on a non-roomscale pawn -----
+
+def test_head_pose_keep_lean_sets_the_cvar_before_injecting(monkeypatch, capsys):
+    sent = []
+    _head_fake(monkeypatch, sent)
+    assert cli.main(["xr", "pose", "head", "10", "5", "160", "--keep-lean"]) == 0
+    funcs = [c[0] for c in sent]
+    cmd = [p for f, p in sent if f == "ExecuteConsoleCommand"]
+    assert cmd == [{"Command": "uap.XRHeadKeepLean 1"}]
+    assert funcs.index("ExecuteConsoleCommand") < funcs.index("InjectXRControllerPose")
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["keep_lean"] is True
+
+
+def test_head_pose_without_keep_lean_touches_no_cvar(monkeypatch, capsys):
+    sent = []
+    _head_fake(monkeypatch, sent)
+    assert cli.main(["xr", "pose", "head", "10", "5", "160"]) == 0
+    assert not [c for c in sent if c[0] == "ExecuteConsoleCommand"]
+    assert "keep_lean" not in json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+
+def test_clear_head_switches_keep_lean_off(monkeypatch, capsys):
+    sent = []
+    _head_fake(monkeypatch, sent)
+    assert cli.main(["xr", "clear", "head"]) == 0
+    assert [p for f, p in sent if f == "ExecuteConsoleCommand"] == [{"Command": "uap.XRHeadKeepLean 0"}]
+
+
+def test_clear_hands_leaves_keep_lean_alone(monkeypatch, capsys):
+    sent = []
+    _head_fake(monkeypatch, sent)
+    assert cli.main(["xr", "clear", "left"]) == 0
+    assert not [c for c in sent if c[0] == "ExecuteConsoleCommand"]

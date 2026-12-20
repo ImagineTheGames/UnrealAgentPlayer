@@ -2996,6 +2996,10 @@ def _xr(args) -> int:
             pitch, yaw, roll = _xr_rotation(args)
             if hand == "Head":
                 _xr_require_head_support(args.project)
+                if getattr(args, "keep_lean", False):
+                    # Opt-in (17tm467e9u6): VRE zeroes the camera's X/Y on a pawn that does not retain
+                    # roomscale; this makes the plugin write the full pose back after its OnRep.
+                    _rc_call("ExecuteConsoleCommand", {"Command": "uap.XRHeadKeepLean 1"}, args.project)
             params = {"Hand": hand,
                       "Position": {"X": args.x, "Y": args.y, "Z": args.z},
                       "Orientation": {"Pitch": pitch, "Yaw": yaw, "Roll": roll},
@@ -3014,6 +3018,8 @@ def _xr(args) -> int:
                                 "moves like it does with a real headset. `uap xr state` shows "
                                 "head.applied_to / head.apply_count; `uap xr clear head` stops it "
                                 "(the head stays where it was last put).")
+            if hand == "Head" and getattr(args, "keep_lean", False):
+                body["keep_lean"] = True
             if hand in ("Left", "Right"):
                 body.update(_xr_grip_status(args.project, hand))
             if not applied:
@@ -3021,6 +3027,8 @@ def _xr(args) -> int:
                 body["error"] = "InjectXRControllerPose returned false (no such PIE client - `uap input clients` lists them - or the agent motion controller is missing; the log names which)"
         elif sub == "clear" and args.hand in ("head", "all"):
             _xr_require_head_support(args.project)
+            # Back to VRE's own camera placement (the --keep-lean opt-in is per head injection).
+            _rc_call("ExecuteConsoleCommand", {"Command": "uap.XRHeadKeepLean 0"}, args.project)
             cleared = {}
             for hand in _xr_hands(args.hand):
                 cleared[hand] = bool(_rc_call("ClearXRControllerOverride", {"Hand": hand}, args.project))
@@ -6275,6 +6283,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="all three angles at once (degrees); overrides --pitch/--yaw/--roll")
     xp.add_argument("--untracked", action="store_true",
                     help="report the pose as NOT tracked (a real device then wins, if one exists)")
+    xp.add_argument("--keep-lean", action="store_true", dest="keep_lean",
+                    help="head only, opt-in: keep the X/Y of the pose on the camera even when the pawn "
+                         "does not retain roomscale (VRExpansion otherwise zeroes them, so a swing/lean "
+                         "read off the camera sees only Z). `xr clear head` switches it off")
     xp.set_defaults(func=_xr)
     xc = xrs.add_parser("clear", parents=[proj], help="drop the injected pose (default: both hands; "
                                                        "head = the HMD, all = hands + head)")

@@ -13,6 +13,26 @@
 
 static const FName GAgentMCDeviceType = TEXT("UAPAgentController");
 
+// Opt-in [17tm467e9u6]: keep the injected head's X/Y lean on a pawn that does not retain roomscale.
+// VRExpansion's OnRep_ReplicatedCameraTransform zeroes the camera's relative X/Y in that case (it
+// offsets by the capsule instead), so `xr pose head x y z` moved only Z and a swing/lean read off the
+// camera never saw the lean. 1 = after the OnRep call write the FULL pose to the camera's relative
+// transform. 0 (default) = unchanged behaviour. Set by `uap xr pose head --keep-lean`.
+static TAutoConsoleVariable<int32> CVarUAPXRHeadKeepLean(
+    TEXT("uap.XRHeadKeepLean"), 0,
+    TEXT("1 = after the OnRep, write the injected head pose's full X/Y/Z to the VR camera's relative "
+         "location when the pawn does not retain roomscale (VRE otherwise zeroes X/Y). 0 = off (default)."),
+    ECVF_Default);
+
+namespace
+{
+    // The whole decision, pure so a test can pin it: only when asked AND VRE would have zeroed X/Y.
+    bool UAPHeadKeepLeanApplies(int32 CVarValue, bool bPawnRetainsRoomscale)
+    {
+        return CVarValue != 0 && !bPawnRetainsRoomscale;
+    }
+}
+
 FAgentMotionController::FAgentMotionController() {}
 FAgentMotionController::~FAgentMotionController() { Unregister(); }
 
@@ -230,6 +250,24 @@ void FAgentMotionController::ApplyHead(UWorld* World, FHandState& Head)
     if (SmoothProp && bSmooth) { SmoothProp->SetPropertyValue_InContainer(Cam, false); }
     Cam->ProcessEvent(OnRep, nullptr);
     if (SmoothProp && bSmooth) { SmoothProp->SetPropertyValue_InContainer(Cam, true); }
+
+    // Opt-in lean: VRE's OnRep zeroed camera X/Y because the pawn does not retain roomscale. Put the
+    // injected pose back, so the camera (and anything reading its relative location) sees the lean.
+    // A pawn without the property is treated as not retaining, which is what VRE does for a null one.
+    bool bRetain = false;
+    if (const FBoolProperty* RetainProp = CastField<FBoolProperty>(Pawn->GetClass()->FindPropertyByName(TEXT("bRetainRoomscale"))))
+    {
+        bRetain = RetainProp->GetPropertyValue_InContainer(Pawn);
+    }
+    Head.bLeanApplied = false;
+    if (UAPHeadKeepLeanApplies(CVarUAPXRHeadKeepLean.GetValueOnGameThread(), bRetain))
+    {
+        if (USceneComponent* SceneCam = Cast<USceneComponent>(Cam))
+        {
+            SceneCam->SetRelativeLocationAndRotation(Head.Pose.Position, Head.Pose.Orientation);
+            Head.bLeanApplied = true;
+        }
+    }
 
     ++Head.ApplyCount;
     Head.bEverApplied = true;
@@ -597,11 +635,11 @@ FString FAgentMotionController::OneClientStateJson(int32 Slot) const
     const UActorComponent* HeadTarget = Hd.Target.Get();
     const FString HeadTargetJson = HeadTarget ? FString::Printf(TEXT("\"%s\""), *HeadTarget->GetPathName().Replace(TEXT("\\"), TEXT("\\\\")).Replace(TEXT("\""), TEXT("\\\""))) : FString(TEXT("null"));
     const FString HeadNoteJson = Hd.Note.Replace(TEXT("\\"), TEXT("\\\\")).Replace(TEXT("\""), TEXT("\\\""));
-    const FString HeadJson = FString::Printf(TEXT("{\"active\":%s,\"tracked\":%s,\"pos\":%s,\"rot\":%s,\"applied_to\":%s,\"apply_count\":%d,\"note\":\"%s\"}"),
+    const FString HeadJson = FString::Printf(TEXT("{\"active\":%s,\"tracked\":%s,\"pos\":%s,\"rot\":%s,\"applied_to\":%s,\"apply_count\":%d,\"keep_lean\":%s,\"note\":\"%s\"}"),
         Hd.bActive ? TEXT("true") : TEXT("false"),
         (Hd.bActive && Hd.Pose.bTracked) ? TEXT("true") : TEXT("false"),
         *UAPVecJson(Hd.Pose.Position), *UAPRotJson(Hd.Pose.Orientation),
-        *HeadTargetJson, Hd.ApplyCount, *HeadNoteJson);
+        *HeadTargetJson, Hd.ApplyCount, Hd.bLeanApplied ? TEXT("true") : TEXT("false"), *HeadNoteJson);
     return FString::Printf(TEXT("{\"ok\":true,\"client\":%d,\"registered\":%s,\"aim_emulation\":%s,\"right_grip_to_aim\":{\"loc\":%s,\"rot\":%s},\"hands\":{%s},\"head\":%s,\"throws\":[%s],\"note\":\"%s\"}"),
         Slot,
         bRegistered ? TEXT("true") : TEXT("false"),
