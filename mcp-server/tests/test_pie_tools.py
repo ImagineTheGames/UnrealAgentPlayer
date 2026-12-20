@@ -57,15 +57,14 @@ async def test_pie_start_that_never_comes_up_fails_instead_of_acking(httpx_mock:
 
 
 @pytest.mark.asyncio
-async def test_pie_start_with_map_and_location(httpx_mock: HTTPXMock):
+async def test_pie_start_with_location(httpx_mock: HTTPXMock):
     httpx_mock.add_response(json={"ReturnValue": "Playing"})
     httpx_mock.add_response(json={"ReturnValue": 0.0})
     rc = RemoteControlClient()
     py = FakePy()
-    await pie_start(rc=rc, py_exec=py, mode="PlayInViewport",
-                    map_path="/Game/Maps/Test", start_location=[10, 20, 30])
-    assert any("load_map" in c and "/Game/Maps/Test" in c for c in py.calls)
+    await pie_start(rc=rc, py_exec=py, mode="PlayInViewport", start_location=[10, 20, 30])
     assert any("10" in c and "20" in c and "30" in c for c in py.calls)
+    assert not any("load_map" in c for c in py.calls)
     await rc.aclose()
 
 
