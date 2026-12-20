@@ -1508,6 +1508,7 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
     ppid0 = os.getppid()
     ppid0_start = _proc_start(ppid0)
     polls = 0
+    lock_misses = 0
     while True:
         polls += 1
         if not first and _orphaned(ppid0, ppid0_start):
@@ -1534,7 +1535,31 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
         # Is Remote Control answering? Probed OUTSIDE the lock (seconds when it is hung) and
         # only for an exclusive call, so shared readers never pay for it.
         rc = rc_reachable(project) if mode == "exclusive" else None
-        _acquire_filelock(project)
+        try:
+            _acquire_filelock(project)
+        except LeaseUnavailable as exc:
+            # One lock timeout under contention (N waiters x polls x hold time) must not drop
+            # this waiter: its queue entry is untouched (nothing was read or written), so skip
+            # to the next poll and try again. Never decide without the lock.
+            lock_misses += 1
+            if _now() >= deadline:
+                raise      # budget spent: surface it (the CLI reports coordination_unsafe)
+            if parking and _now() >= block_deadline:
+                return {"ok": False, "granted": False, "held": False, "still_waiting": True,
+                        "state": "WAITING", "busy": True, "agent": agent, "mode": mode,
+                        "holder": holder, "position": position, "queue_position": position,
+                        "queue_length": queue_len, "queue_ahead": ahead,
+                        "lock_timeouts": lock_misses,
+                        "waited_seconds": round(_now() - started, 1),
+                        "parked_seconds": round(_park_ttl()),
+                        "give_up_in_seconds": max(0, round(deadline - _now())),
+                        "resume": f"uap lease wait --agent {agent}",
+                        "hint": "coordination lock was busy; your place is KEPT. Resume."}
+            if parking:
+                time.sleep(min(POLL_SECONDS, max(0.05, block_deadline - _now())))
+            else:
+                time.sleep(POLL_SECONDS)
+            continue
         evicted = None
         try:
             state, evicted = _refresh(project, rc)
