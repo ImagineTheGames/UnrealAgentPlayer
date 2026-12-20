@@ -572,6 +572,12 @@ def _report_diag(args) -> int:
 
 
 def _report_finish(args) -> int:
+    pos, flag = args.summary, getattr(args, "summary_flag", None)
+    if (pos is None) == (flag is None):
+        print("report finish: give the summary exactly once, as the positional or --summary TEXT "
+              "(the report was NOT finished, still open)", file=sys.stderr)
+        return 2
+    summary = flag if flag is not None else pos
     s = _require_active(getattr(args, "agent", None))
     if s is None:
         return 2
@@ -628,7 +634,7 @@ def _report_finish(args) -> int:
         except Exception:
             pass
 
-    s.finish(args.verdict, args.summary)
+    s.finish(args.verdict, summary)
     html_path = s.run_dir / "index.html"
     try:
         html_path.write_text(render(s.to_dict()), encoding="utf-8")
@@ -6077,7 +6083,9 @@ def build_parser() -> argparse.ArgumentParser:
     rsh.set_defaults(func=_report_screenshot)
     rf = rep.add_parser("finish", parents=[common])
     rf.add_argument("verdict", choices=["pass", "fail"])
-    rf.add_argument("summary")
+    rf.add_argument("summary", nargs="?", default=None)
+    rf.add_argument("--summary", dest="summary_flag", default=None, metavar="TEXT",
+                    help="alias for the positional summary")
     rf.add_argument("--keep-pie", action="store_true",
                     help="do not auto-stop PIE on finish (default: stop it so a finished test "
                          "never leaves the editor stuck in Play-In-Editor)")
