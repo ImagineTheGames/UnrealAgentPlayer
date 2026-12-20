@@ -49,6 +49,8 @@ __UAP_GUARD__
 
 __UAP_PICK__
 
+__UAP_SCAN__
+
 
 def _uap_cleanup():
     # Remote exec keeps module globals between calls, and a Python wrapper of a UWorld in them
@@ -186,7 +188,22 @@ else:
         _uap_ns = __UAP_NS__
         _uap_ns["UAP_CLIENT"] = UAP_CLIENT
         _uap_ns["UAP_WORLD"] = UAP_WORLD
-        exec(compile(_uap_code, "<uap exec --client>", "exec"), _uap_ns)
+        if _uap_ns is not globals():
+            for _uap_w in _uap_scan(_uap_code, globals()):
+                print("WARNING uap exec: this script reads the global %r through globals(); it is "
+                      "defined in the shared console dict (set by an earlier run) but this run is "
+                      "isolated, so it will NOT see it and takes its default. Re-run with "
+                      "--shared-globals, or set it in this same call." % _uap_w)
+        try:
+            exec(compile(_uap_code, "<uap exec --client>", "exec"), _uap_ns)
+        except NameError as _uap_e:
+            _uap_nm = getattr(_uap_e, "name", None)
+            if (_uap_ns is not globals() and _uap_nm and not _uap_nm.startswith("_uap_")
+                    and _uap_nm in globals() and _uap_nm not in _uap_ns):
+                raise NameError("%s (name %r exists in the shared console dict from an earlier run, "
+                                "but uap exec / exec-file runs isolated by default: re-run with "
+                                "--shared-globals to use it)" % (_uap_e, _uap_nm)) from None
+            raise
     finally:
         _uap_cleanup()
 '''
@@ -212,6 +229,41 @@ AUTO = "auto"
 _NS_SEED = (
     "{'__name__': '__main__', '__file__': %s, 'unreal': _uap_u, '__builtins__': __builtins__}")
 
+
+def scan_shared_reads(code, shared):
+    """Names `code` reads through globals() (globals().get('X') / .pop('X') / globals()['X'] /
+    'X' in globals()) that are defined in `shared`. Best effort; a syntax error answers []."""
+    import ast
+    try:
+        tree = ast.parse(code)
+    except Exception:
+        return []
+
+    def _is_g(n):
+        return (isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                and n.func.id == "globals" and not n.args)
+
+    def _lit(n):
+        return n.value if isinstance(n, ast.Constant) and isinstance(n.value, str) else None
+
+    found = []
+    for n in ast.walk(tree):
+        name = None
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and n.func.attr in ("get", "pop", "setdefault") and _is_g(n.func.value) and n.args):
+            name = _lit(n.args[0])
+        elif isinstance(n, ast.Subscript) and _is_g(n.value):
+            name = _lit(n.slice)
+        elif (isinstance(n, ast.Compare) and len(n.ops) == 1
+                and isinstance(n.ops[0], (ast.In, ast.NotIn)) and _is_g(n.comparators[0])):
+            name = _lit(n.left)
+        if name and name in shared and not name.startswith("_uap_") and name not in found:
+            found.append(name)
+    return found
+
+
+_SCAN_SRC = inspect.getsource(scan_shared_reads).replace("def scan_shared_reads(", "def _uap_scan(", 1)
+
 # Wrapper for runs with no client preamble (a -game standalone client, or --client 0 against one).
 # Everything lives in a function so the console globals gain no names at all.
 _ISOLATE = r'''
@@ -220,10 +272,25 @@ def _uap_run_isolated():
         import unreal as _uap_u
     except Exception:
         _uap_u = None
+__UAP_SCAN_INDENTED__
     _uap_ns = {"__name__": "__main__", "__file__": __UAP_FILE__, "__builtins__": __builtins__}
     if _uap_u is not None:
         _uap_ns["unreal"] = _uap_u
-    exec(compile(__UAP_USER__, "<uap exec>", "exec"), _uap_ns)
+    for _uap_w in _uap_scan(__UAP_USER__, globals()):
+        print("WARNING uap exec: this script reads the global %r through globals(); it is "
+              "defined in the shared console dict (set by an earlier run) but this run is "
+              "isolated, so it will NOT see it and takes its default. Re-run with "
+              "--shared-globals, or set it in this same call." % _uap_w)
+    try:
+        exec(compile(__UAP_USER__, "<uap exec>", "exec"), _uap_ns)
+    except NameError as _uap_e:
+        _uap_nm = getattr(_uap_e, "name", None)
+        if (_uap_nm and not _uap_nm.startswith("_uap_") and _uap_nm in globals()
+                and _uap_nm not in _uap_ns):
+            raise NameError("%s (name %r exists in the shared console dict from an earlier run, "
+                            "but uap exec / exec-file runs isolated by default: re-run with "
+                            "--shared-globals to use it)" % (_uap_e, _uap_nm)) from None
+        raise
 
 
 try:
@@ -233,7 +300,7 @@ finally:
 '''
 
 
-def build_isolated_code(code: str, file_path: str | None = None) -> str:
+def build_isolated_code(code: str, file_path: str | None = None, shared_globals: bool = False) -> str:
     """Wrap `code` so it runs in its OWN globals dict [17tm466r7xu].
 
     UE's remote exec runs every script in one shared console dict (PyConsoleGlobalDict), so
@@ -242,12 +309,21 @@ def build_isolated_code(code: str, file_path: str | None = None) -> str:
     `__name__` ("__main__", so `if __name__ == "__main__"` blocks still run), `__file__` (the
     script path, or None for inline code) and `unreal`. Nothing persists between calls: a script
     needing state across calls must re-derive it (or keep it in the game, not in Python).
-    Callbacks registered by the script keep their namespace alive through their own globals."""
-    text = _ISOLATE.replace("__UAP_FILE__", repr(file_path)).replace("__UAP_USER__", repr(code))
+    Callbacks registered by the script keep their namespace alive through their own globals.
+
+    `shared_globals=True` (`--shared-globals`) skips the isolation: the code runs as written in the
+    shared console dict, the pre-isolation behaviour. An isolated run that reads a name which only
+    the shared dict has says so (NameError hint; a warning for globals().get('X') reads)."""
+    if shared_globals:
+        return guard_py_path_trigger(code)
+    scan = "\n".join(("    " + ln) if ln else ln for ln in _SCAN_SRC.rstrip().splitlines())
+    text = (_ISOLATE.replace("__UAP_SCAN_INDENTED__", scan)
+            .replace("__UAP_FILE__", repr(file_path)).replace("__UAP_USER__", repr(code)))
     return guard_py_path_trigger(text)
 
 
-def build_client_code(code: str, selector: str, owner: str = "", file_path: str | None = None) -> str:
+def build_client_code(code: str, selector: str, owner: str = "", file_path: str | None = None,
+                      shared_globals: bool = False) -> str:
     """Wrap `code` so it runs against client `selector`'s PIE world. See the module docstring.
 
     `selector` AUTO (no --client given) targets the SERVER world (index 0) explicitly when any PIE
@@ -258,7 +334,8 @@ def build_client_code(code: str, selector: str, owner: str = "", file_path: str 
     # Guard first: the user's code is substituted LAST so a marker inside it is never rewritten.
     pick = inspect.getsource(pick_client_worlds).replace("def pick_client_worlds(", "def _uap_pick(", 1)
     text = (_PREAMBLE.replace("__UAP_GUARD__", guard_source(owner)).replace("__UAP_PICK__", pick)
-            .replace("__UAP_SEL__", str(idx)).replace("__UAP_NS__", _NS_SEED % repr(file_path))
+            .replace("__UAP_SEL__", str(idx)).replace("__UAP_NS__", "globals()" if shared_globals else _NS_SEED % repr(file_path))
+            .replace("__UAP_SCAN__", _SCAN_SRC)
             .replace("__UAP_USER__", repr(code)))
     return guard_py_path_trigger(text)
 

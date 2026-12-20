@@ -181,7 +181,7 @@ def test_exec_passes_agent_token_as_owner(monkeypatch):
     seen = []
     real = xc.build_client_code
     monkeypatch.setattr(xc, "build_client_code",
-                        lambda code, sel, owner="", file_path=None: (
+                        lambda code, sel, owner="", file_path=None, **_kw: (
                             seen.append(owner) or real(code, sel, owner, file_path)))
 
     class _Client:

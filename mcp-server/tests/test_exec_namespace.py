@@ -109,3 +109,88 @@ def test_py_path_trigger_still_guarded_and_script_runs(fake_unreal, path):
 def test_client_preamble_world_globals_reach_the_script(fake_unreal):
     out = _console_run(xc.build_client_code("print(UAP_CLIENT, UAP_WORLD)", "auto"), {})
     assert out.strip() == "None None"
+
+
+# --- --shared-globals and the cross-call hints ------------------------------------------------
+
+
+def _builders_shared(file_path=None):
+    return {
+        "isolated": lambda code: xc.build_isolated_code(code, file_path, shared_globals=True),
+        "client": lambda code: xc.build_client_code(code, "auto", "", file_path, shared_globals=True),
+    }
+
+
+@pytest.mark.parametrize("path", ["isolated", "client"])
+def test_shared_globals_persist_between_runs(fake_unreal, path):
+    build = _builders_shared()[path]
+    shared: dict = {}
+    _console_run(build("AO_TEXTURE_MODE = 'refresh'\ndef run():\n    return 5"), shared)
+    out = _console_run(build("print(AO_TEXTURE_MODE, run())"), shared)
+    assert out.strip() == "refresh 5"
+    assert shared["AO_TEXTURE_MODE"] == "refresh"
+
+
+@pytest.mark.parametrize("path", ["isolated", "client"])
+def test_shared_globals_still_clean_up_uap_names(fake_unreal, path):
+    shared: dict = {}
+    _console_run(_builders_shared()[path]("y = 2"), shared)
+    assert [k for k in shared if k.startswith("_uap_") or k in ("UAP_WORLD", "UAP_CLIENT")] == []
+
+
+@pytest.mark.parametrize("path", ["isolated", "client"])
+def test_nameerror_names_shared_dict_and_flag(fake_unreal, path):
+    build = _builders()[path]
+    shared: dict = {"run": lambda: 1}  # defined by an earlier --shared-globals run
+    with pytest.raises(NameError) as ei:
+        _console_run(build("run()"), shared)
+    msg = str(ei.value)
+    assert "'run'" in msg and "--shared-globals" in msg
+
+
+@pytest.mark.parametrize("path", ["isolated", "client"])
+def test_nameerror_for_unknown_name_is_untouched(fake_unreal, path):
+    with pytest.raises(NameError) as ei:
+        _console_run(_builders()[path]("nothing_here()"), {"other": 1})
+    assert "--shared-globals" not in str(ei.value)
+
+
+@pytest.mark.parametrize("path", ["isolated", "client"])
+def test_silent_globals_get_read_warns(fake_unreal, path):
+    build = _builders()[path]
+    shared: dict = {"AO_TEXTURE_MODE": "refresh"}
+    out = _console_run(build(
+        "mode = globals().get('AO_TEXTURE_MODE', 'init')\nprint('mode', mode)"), shared)
+    assert "mode init" in out
+    assert "WARNING uap exec" in out and "'AO_TEXTURE_MODE'" in out and "--shared-globals" in out
+
+
+@pytest.mark.parametrize("code", [
+    "globals().pop('HS_SAVE', False)",
+    "x = 'HS_SAVE' in globals()",
+    "x = globals()['HS_SAVE']",
+])
+def test_scan_detects_global_reads(code):
+    assert xc.scan_shared_reads(code, {"HS_SAVE": True}) == ["HS_SAVE"]
+
+
+def test_scan_ignores_absent_names_and_bad_code():
+    assert xc.scan_shared_reads("globals().get('HS_SAVE')", {}) == []
+    assert xc.scan_shared_reads("def (", {"HS_SAVE": 1}) == []
+    assert xc.scan_shared_reads("globals().get(name)", {"name": 1}) == []
+
+
+@pytest.mark.parametrize("path", ["isolated", "client"])
+def test_no_warning_when_name_not_in_shared(fake_unreal, path):
+    out = _console_run(_builders()[path]("print(globals().get('AO_TEXTURE_MODE', 'init'))"), {})
+    assert out.strip() == "init"
+
+
+def test_cli_exposes_shared_globals_flag():
+    from unreal_agent_player import cli
+    p = cli.build_parser() if hasattr(cli, "build_parser") else None
+    if p is None:
+        pytest.skip("no build_parser")
+    assert p.parse_args(["exec", "1", "--shared-globals"]).shared_globals is True
+    assert p.parse_args(["exec-file", "x.txt", "--shared-globals"]).shared_globals is True
+    assert p.parse_args(["exec", "1"]).shared_globals is False
