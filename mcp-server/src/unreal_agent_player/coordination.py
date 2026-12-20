@@ -1349,6 +1349,32 @@ _EDITOR_DOWN_HINT = ("editor_down: the editor process is up but Remote Control h
 _POSITION_NOTE_EVERY = 20.0     # seconds between "still waiting" lines on stderr
 
 
+def _exclusive_busy_note(project: str | None, holder, agent: str) -> dict:
+    """Extra fields for a busy refusal caused by ANOTHER agent's exclusive lease. [17tm466fyvy]
+
+    A refused `shared` acquire read as "the editor is unreachable" while the editor was fine, so
+    the agent stopped. The refusal now says what it is: the lease is held, a shared lease is not
+    compatible with another agent's exclusive one, and every lease-guarded verb waits behind it
+    too (only `status`, `screenshot --window` and a standalone `--instance` are exempt). Whether
+    Remote Control answers is reported separately (`editor_reachable`, None = cannot tell).
+    """
+    if not holder or holder.get("agent") in (None, agent) or holder.get("agent") == REAPER_AGENT:
+        return {}
+    try:
+        reach = rc_reachable(project)
+    except Exception:
+        reach = None
+    return {"blocked_by": holder.get("agent"), "blocked_reason": holder.get("reason"),
+            "editor_reachable": reach,
+            "lease_hint": ("the editor is NOT unreachable: it is reserved. "
+                           f"{holder.get('agent')} holds the exclusive lease "
+                           f"({holder.get('reason') or 'no reason given'}); shared and exclusive "
+                           "leases exclude each other, and every lease-guarded verb "
+                           "(exec, rc, input, pie, ...) waits behind it as well. Only "
+                           "`status`, `screenshot --window` and a standalone `--instance` "
+                           "client run meanwhile. Wait for the holder, or ask it to release.")}
+
+
 def progress_enabled() -> bool:
     """Wait-progress lines are printed only when asked for: `--progress` / $UAP_LEASE_PROGRESS=1,
     or stderr is an interactive terminal. Scripted callers (launchers, Jenkins) stay silent."""
@@ -1647,6 +1673,8 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
             if editor_down:
                 res.update({"editor_down": True, "rc_down_seconds": down_for,
                             "hint": _EDITOR_DOWN_HINT.format(n=down_for)})
+            if not editor_down:
+                res.update(_exclusive_busy_note(project, holder, agent))
             return res
         if _now() >= deadline:
             # Give the slot back: a caller that has stopped waiting must not hold up the queue
@@ -1684,6 +1712,8 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
             if editor_down:
                 res.update({"editor_down": True, "rc_down_seconds": down_for,
                             "hint": _EDITOR_DOWN_HINT.format(n=down_for)})
+            if not editor_down:
+                res.update(_exclusive_busy_note(project, holder, agent))
             return res
         if wait > 0 and holder is not None and _now() >= next_note and progress_enabled():
             next_note = _now() + _POSITION_NOTE_EVERY
