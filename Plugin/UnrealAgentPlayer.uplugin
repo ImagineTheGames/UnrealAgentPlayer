@@ -17,6 +17,12 @@
   "SupportedTargetPlatforms": [ "Win64" ],
   "Modules": [
     {
+      "Name": "UnrealAgentPlayerEarly",
+      "Type": "DeveloperTool",
+      "LoadingPhase": "PostConfigInit",
+      "PlatformAllowList": [ "Win64" ]
+    },
+    {
       "Name": "UnrealAgentPlayerRuntime",
       "Type": "DeveloperTool",
       "LoadingPhase": "PostEngineInit",
