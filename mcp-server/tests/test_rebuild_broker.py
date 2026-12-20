@@ -535,3 +535,49 @@ def test_cli_cancel(proj_root, spawns, capsys, clock):
     body = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert body["restart_skipped"] is True
     assert cli.main(["rebuild", "cancel", "--project", P, "--agent", "cli-c"]) == 1
+
+
+# --- a dead runner's run is reaped, its lease freed, pending requests get a fresh runner ------
+
+def test_status_reaps_dead_runner_run_and_restarts_pending(proj_root, spawns, clock, monkeypatch):
+    """2026-12-20: runner pid 80404 died mid-run (log stopped waiting on an editor lease). Its run
+    stayed `running` forever, an older run stayed `running` too, the rebuild-<pid> lease showed
+    STILL HELD, and two pending requests sat unserved because only request/wait ever spawned a
+    runner and nobody called either. status now heals all of it."""
+    dead = 999_999_999
+    log = rb.logs_dir() / "BrokerProj-dead.log"
+    log.write_text(f"[Restart-Editor] The rebuild lease (rebuild-{dead}) is STILL HELD\n",
+                   encoding="utf-8")
+    rb.request(P, agent="a1", task="x")
+    released = []
+    monkeypatch.setattr(coord, "release", lambda proj, agent=None: released.append(agent) or {})
+    with rb._locked(P):
+        st = rb._load(P)
+        st["runner"] = {"pid": dead, "state": "running", "run_id": "r2",
+                        "heartbeat_at": clock.t - 1000}
+        st["runs"] = [{"id": "r1", "result": "running", "log": str(log), "batch": []},
+                      {"id": "r2", "result": "running", "log": str(log), "batch": []}]
+        rb._save(P, st)
+    spawns.clear()
+    res = rb.status(P)
+    assert res["reaped"]["runs"] == ["r1", "r2"]
+    assert released == [f"rebuild-{dead}"]
+    assert spawns == [P] and res["runner_started"] is True
+    st = _state()
+    assert [r["result"] for r in st["runs"]] == ["failed", "failed"]
+    assert "runner process died" in st["runs"][0]["error"]
+    assert [q["served_by"] for q in st["requests"]] == [None]       # still pending: re-served
+
+
+def test_status_leaves_a_live_runners_run_alone(proj_root, spawns, clock):
+    rb.request(P, agent="a1", task="x")
+    with rb._locked(P):
+        st = rb._load(P)
+        st["runner"] = {"pid": os.getpid(), "state": "running", "run_id": "r1",
+                        "heartbeat_at": clock.t}
+        st["runs"] = [{"id": "r1", "result": "running", "log": None, "batch": []}]
+        rb._save(P, st)
+    spawns.clear()
+    res = rb.status(P)
+    assert "reaped" not in res and spawns == []
+    assert _state()["runs"][0]["result"] == "running"

@@ -53,6 +53,7 @@ import contextlib
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -235,6 +236,62 @@ def _runner_alive(r: dict | None) -> bool:
     if now - float(r.get("heartbeat_at") or 0) > RUNNER_STALE:
         return False
     return _coord._pid_alive(int(r.get("pid") or 0))
+
+
+_REAP_LOG_TAIL = 65536
+
+
+def _stale_rebuild_agents(log: str | None) -> list[str]:
+    """`rebuild-<pid>` lease tokens named in a run's log whose pid is dead (Restart-Editor takes
+    its lease as rebuild-$PID; a killed restart leaves that hold until its TTL)."""
+    if not log:
+        return []
+    try:
+        with open(log, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - _REAP_LOG_TAIL))
+            text = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    agents = []
+    for pid in dict.fromkeys(re.findall(r"\brebuild-(\d+)\b", text)):
+        if not _coord._pid_alive(int(pid)):
+            agents.append(f"rebuild-{pid}")
+    return agents
+
+
+def _reap_dead_runner(st: dict) -> dict | None:
+    """Under the lock: when the runner is dead (pid gone or heartbeat stale), mark every run still
+    `running` as failed with a note, clear the runner and return {runs, agents}. A run that is
+    `running` but is not the live runner's own run_id is an orphan of an earlier dead runner.
+    The run's requests stay pending, so the next runner serves them. None = nothing to reap."""
+    r = st.get("runner")
+    alive = _runner_alive(r)
+    live_run = (r or {}).get("run_id") if alive else None
+    orphans = [x for x in st.get("runs", [])
+               if x.get("result") == "running" and x.get("id") != live_run]
+    if alive or not (orphans or r):
+        return None
+    now = _now()
+    agents: list[str] = []
+    for x in orphans:
+        x.update({"result": "failed", "finished_at": now, "editor_up": None,
+                  "error": "the runner process died mid-run (pid gone or heartbeat stale); "
+                           "reaped by the broker. Its requests stay pending and are re-served."})
+        agents += _stale_rebuild_agents(x.get("log"))
+    st["runner"] = None
+    return {"runs": [x.get("id") for x in orphans], "agents": list(dict.fromkeys(agents))}
+
+
+def _release_stale_leases(project: str | None, reaped: dict | None) -> list[dict]:
+    """Outside the broker lock: release the rebuild leases a dead restart left behind."""
+    out = []
+    for agent in (reaped or {}).get("agents", []):
+        try:
+            out.append(_coord.release(project, agent=agent))
+        except Exception as exc:                       # best effort: the lease TTL still reclaims it
+            out.append({"agent": agent, "error": str(exc)})
+    return out
 
 
 def _pending(st: dict) -> list[dict]:
@@ -426,11 +483,13 @@ def request(project: str | None, *, agent: str, task: str = "", reason: str = ""
         st = _load(project)
         _prune(st)
         st["requests"].append(rec)
+        reaped = _reap_dead_runner(st)
         claimed = _claim_runner(st)
         _save(project, st)
         pend = len(_pending(st))
         fa = fires_at(st)
         runner = dict(st.get("runner") or {})
+    _release_stale_leases(project, reaped)
     res = {"ok": True, "requested": True, "request_id": rec["id"], "agent": agent,
            "pending": pend, "runner_state": runner.get("state"),
            "fires_in_s": max(0, round(fa - _now())) if fa else None,
@@ -517,6 +576,9 @@ def wait(project: str | None, *, agent: str, seconds: float = 110.0,
     while True:
         with _locked(project):
             st = _load(project)
+            reaped = _reap_dead_runner(st)
+            if reaped:
+                _save(project, st)
             mine = [r for r in st.get("requests", []) if r.get("agent") == agent]
             req = max(mine, key=lambda r: float(r.get("requested_at") or 0)) if mine else None
             claimed = False
@@ -531,6 +593,7 @@ def wait(project: str | None, *, agent: str, seconds: float = 110.0,
             runner = dict(st.get("runner") or {})
             fa = fires_at(st)
             pend = len(_pending(st))
+        _release_stale_leases(project, reaped)
         if req is None:
             return {"ok": False, "done": False, "not_requested": True, "agent": agent,
                     "error": "no rebuild request from this agent. `uap rebuild request --agent "
@@ -568,11 +631,26 @@ def wait(project: str | None, *, agent: str, seconds: float = 110.0,
 
 
 def status(project: str | None) -> dict:
+    """Also heals: a dead runner's runs are failed, its stale leases released, and a fresh runner
+    is started when requests are pending (nothing else would, until someone filed another)."""
+    with _locked(project):
+        st = _load(project)
+        reaped = _reap_dead_runner(st)
+        claimed = bool(_pending(st)) and _claim_runner(st)
+        if reaped or claimed:
+            _save(project, st)
+    leases = _release_stale_leases(project, reaped)
+    extra = _ensure_runner(project, claimed)
     with _locked(project):
         st = _load(project)
     runner = st.get("runner")
     fa = fires_at(st)
-    return {"ok": True, "project": _key(project),
+    heal = {}
+    if reaped:
+        heal["reaped"] = {**reaped, "released_leases": leases}
+    if claimed:
+        heal.update(extra)
+    return {"ok": True, "project": _key(project), **heal,
             "pending": [{k: r.get(k) for k in ("id", "agent", "task", "reason", "requested_at")}
                         for r in _pending(st)],
             "runner": runner, "runner_alive": _runner_alive(runner),
@@ -645,9 +723,13 @@ def serve(project: str | None, *, window: float | None = None, retry: float | No
         r = st.get("runner")
         if r and r.get("pid") and int(r["pid"]) != me and _runner_alive(r):
             return {"ok": True, "served_runs": 0, "already_running": r.get("pid")}
+        reaped = None
+        if not (r and int(r.get("pid") or 0) == me):
+            reaped = _reap_dead_runner(st)
         st["runner"] = {"pid": me, "state": "window", "started_at": _now(),
                         "heartbeat_at": _now(), "deferrals": 0}
         _save(project, st)
+    _release_stale_leases(project, reaped)
     runs_done = 0
 
     def _beat(**fields) -> None:
