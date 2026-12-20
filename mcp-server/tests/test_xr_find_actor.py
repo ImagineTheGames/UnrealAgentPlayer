@@ -78,11 +78,12 @@ def test_result_cached_within_call():
     assert calls["find"] == 1
 
 
-def test_fallback_scan_uses_names_not_labels_when_name_matches():
+def test_no_whole_actor_fallback_when_no_class_filter():
     a = _Actor("BP_Lighter_C_0")
     ns, calls = _env([a, _Actor("Other_1")])
-    assert ns["_find_actor"]("BP_Lighter_C_0") == (a, [])
-    assert calls["labels"] == 0
+    assert ns["_find_actor"]("BP_Lighter_C_0") == (None, [])
+    assert calls["all"] == [] and calls["labels"] == 0
+    assert "class tried: none" in ns["_fa_fail"]("BP_Lighter_C_0", [])
 
 
 def test_native_class_derived_from_name_filters_enumeration():
@@ -92,18 +93,21 @@ def test_native_class_derived_from_name_filters_enumeration():
     assert calls["all"] == [_Static]
 
 
-def test_label_match_still_works():
+def test_label_match_no_longer_resolves():
     a = _Actor("BP_X_C_3", label="Lighter")
     ns, calls = _env([a, _Actor("Other_1")])
-    assert ns["_find_actor"]("Lighter") == (a, [])
+    assert ns["_find_actor"]("Lighter") == (None, [])
+    assert calls["all"] == [] and calls["labels"] == 0
 
 
-def test_partial_and_ambiguous_behaviour_unchanged():
-    a, b = _Actor("Cap_1"), _Actor("Cap_2")
+def test_class_filter_partial_ambiguous_and_miss():
+    a, b = _Static("StaticMeshActor_11"), _Static("StaticMeshActor_12")
     ns, _ = _env([a, b])
-    act, amb = ns["_find_actor"]("Cap")
-    assert act is None and amb == ["Cap_1", "Cap_2"]
+    act, amb = ns["_find_actor"]("StaticMeshActor_1")
+    assert act is None and amb == ["StaticMeshActor_11", "StaticMeshActor_12"]
     ns, _ = _env([a, b])
-    assert ns["_find_actor"]("cap_2")[0] is b
-    ns, _ = _env([a, b])
-    assert ns["_find_actor"]("nothing") == (None, [])
+    assert ns["_find_actor"]("StaticMeshActor_12")[0] is b
+    ns, calls = _env([a, b])
+    assert ns["_find_actor"]("StaticMeshActor_99") == (None, [])
+    assert calls["all"] == [_Static] and calls["labels"] == 0
+    assert "class filter _Static" in ns["_fa_fail"]("StaticMeshActor_99", [])

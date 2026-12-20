@@ -132,7 +132,7 @@ async def test_pie_start_refuses_map_path():
     assert py.calls == []
 
 
-def _run_place_probe(has_direct):
+def _run_place_probe(has_direct, actor="Door_C_1", native=False):
     """Run pawn_move.place_code against a mocked unreal; return (printed output, enumeration calls)."""
     from unreal_agent_player import pawn_move
 
@@ -180,6 +180,8 @@ def _run_place_probe(has_direct):
         return []
 
     u.Actor = Actor
+    if native:
+        u.StaticMeshActor = type("StaticMeshActor", (Actor,), {})
     u.NetRole = types.SimpleNamespace(ROLE_AUTHORITY="AUTH")
     u.Vector = lambda x, y, z: types.SimpleNamespace(x=x, y=y, z=z)
     u.Rotator = lambda p, y, r: types.SimpleNamespace(pitch=p, yaw=y, roll=r)
@@ -195,7 +197,7 @@ def _run_place_probe(has_direct):
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf):
-            exec(pawn_move.place_code("Door_C_1", 50.0), {"UAP_WORLD": world})
+            exec(pawn_move.place_code(actor, 50.0), {"UAP_WORLD": world})
     finally:
         if saved is None:
             del sys.modules["unreal"]
@@ -210,9 +212,20 @@ def test_pawn_place_exact_name_does_no_actor_enumeration():
     assert json.loads(out.split("@@UAP_XR_PROBE@@")[1])["ok"] is True
 
 
-def test_pawn_place_without_direct_hit_falls_back_to_scan():
-    _out, enum_calls = _run_place_probe(False)
-    assert enum_calls
+def test_pawn_place_without_direct_hit_does_no_whole_actor_scan():
+    out, enum_calls = _run_place_probe(False)
+    assert enum_calls == []
+    res = json.loads(out.split("@@UAP_XR_PROBE@@")[1])
+    assert res["ok"] is False
+    assert "Door_C_1" in res["error"] and "class tried: none" in res["error"]
+
+
+def test_pawn_place_class_filter_miss_names_class_and_never_scans_actor():
+    out, enum_calls = _run_place_probe(False, actor="StaticMeshActor_12", native=True)
+    assert [c.__name__ for c in enum_calls] == ["StaticMeshActor"]
+    res = json.loads(out.split("@@UAP_XR_PROBE@@")[1])
+    assert res["ok"] is False
+    assert "StaticMeshActor_12" in res["error"] and "class filter StaticMeshActor" in res["error"]
 
 
 def test_pawn_move_probes_have_no_all_actor_scan_of_their_own():
