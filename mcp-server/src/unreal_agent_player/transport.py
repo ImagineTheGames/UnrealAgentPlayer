@@ -23,6 +23,7 @@ from typing import Any
 
 import httpx
 
+from unreal_agent_player import instance_scope as _scope
 from unreal_agent_player.errors import AgentError, ErrorCode
 
 # --- proven-node cache (ClickUp 17tm466ft35) ---------------------------------------------------
@@ -392,7 +393,11 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
 
     def __init__(self, discovery_timeout: float = 3.0, exec_timeout: float = 30.0,
                  command_ip: str = "127.0.0.1", node_project_substr: str | None = None,
-                 node_instance: str | None = None):
+                 node_instance: str | None = None, agent: str | None = None,
+                 any_agent: bool = False):
+        # Who is calling, for --instance <name> ownership scoping (17tm466zeq0).
+        self._agent = agent
+        self._any_agent = any_agent
         self._discovery_timeout = discovery_timeout
         self._exec_timeout = exec_timeout
         self._command_ip = command_ip
@@ -402,8 +407,8 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
         # WHICH INSTANCE of that project. Every verb in this package assumes the editor, so
         # "editor" is the default and the only implicit target: a `-game` standalone client of
         # the same project is a different process with no editor world, and answering from it
-        # is a wrong answer, not a degraded one. Other selectors: "pid:<n>", or a substring
-        # matched against the node's command line (e.g. "Context_2").
+        # is a wrong answer, not a degraded one. Other selectors: "pid:<n>", or the
+        # client's exact -DevAuthToolName= (e.g. "Context_2").
         self._node_instance = (node_instance or "editor").strip()
         self._node_id = uuid.uuid4().hex
         # What the last selection actually resolved to, and everything discovery saw, so a
@@ -763,6 +768,7 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
                 recoverable=False,
             )
         if matches:
+            _scope.check_owner(matches[0], self._node_instance, self._agent, self._any_agent)
             self.last_target = matches[0]
             return str(matches[0]["node"])
         return None
@@ -830,8 +836,9 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
                 return int(sel.split(":", 1)[1]) == int(info.get("pid"))
             except (TypeError, ValueError):
                 return False
-        hay = f"{info.get('cmdline') or ''} {info.get('project') or ''}".lower()
-        return sel.lower() in hay
+        # A name is the client's -DevAuthToolName=, EXACT. It used to be a substring of the whole
+        # command line, so Context_1 reached another agent's client [17tm466zeq0].
+        return _scope.name_matches(sel, info.get("cmdline"))
 
     @staticmethod
     def describe_node(info: dict[str, Any]) -> str:

@@ -22,7 +22,7 @@ def _out(capsys):
 def test_close_calls_plugin_verb(monkeypatch, capsys):
     calls = []
     monkeypatch.setattr(cli, "_resolve_instance_target",
-                        lambda i, p: {"port": 30121, "preset": "x", "pid": 1, "role": "game"})
+                        lambda i, p, *_a: {"port": 30121, "preset": "x", "pid": 1, "role": "game"})
 
     def fake(func, params, project=None):
         calls.append(func)
@@ -44,7 +44,7 @@ def test_close_refuses_without_instance(monkeypatch, capsys):
 
 def test_close_relays_plugin_refusal(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_resolve_instance_target",
-                        lambda i, p: {"port": 1, "preset": "x", "pid": 1, "role": "game"})
+                        lambda i, p, *_a: {"port": 1, "preset": "x", "pid": 1, "role": "game"})
     monkeypatch.setattr(cli, "_rc_call", lambda *a, **k: json.dumps({"ok": False, "error": "editor"}))
     rc = cli.main(["game", "close", "--instance", "pid:1"])
     assert rc == 1 and _out(capsys)["error"] == "editor"
@@ -52,7 +52,7 @@ def test_close_relays_plugin_refusal(monkeypatch, capsys):
 
 def test_reach_on_game_client_uses_runtime_probe(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_resolve_instance_target",
-                        lambda i, p: {"port": 1, "preset": "x", "pid": 1, "role": "game"})
+                        lambda i, p, *_a: {"port": 1, "preset": "x", "pid": 1, "role": "game"})
     monkeypatch.setattr(cli, "_exec_probe", lambda *a, **k: pytest.fail("no editor python in -game"))
     monkeypatch.setattr(cli, "_REACH_SETTLE_S", 0)
     state = {"grab": [10.0, 0.0, 0.0]}
@@ -80,7 +80,7 @@ def test_reach_on_game_client_uses_runtime_probe(monkeypatch, capsys):
 
 def test_reach_game_probe_passes_offset(monkeypatch, capsys):
     monkeypatch.setattr(cli, "_resolve_instance_target",
-                        lambda i, p: {"port": 1, "preset": "x", "pid": 1, "role": "game"})
+                        lambda i, p, *_a: {"port": 1, "preset": "x", "pid": 1, "role": "game"})
     seen = {}
 
     def probe(func, params, project=None, *, needs=None):
@@ -102,7 +102,7 @@ def test_close_waits_for_seamless_travel_before_closing(monkeypatch, capsys, tmp
         "LogInit: Command Line: -game -UAPRCPort=30133\nLogWorld: SeamlessTravel to: /Game/Maps/Hub\n",
         encoding="utf-8")
     monkeypatch.setattr(cli, "_resolve_instance_target",
-                        lambda i, p: {"port": 30133, "preset": "x", "pid": os.getpid(), "role": "game"})
+                        lambda i, p, *_a: {"port": 30133, "preset": "x", "pid": os.getpid(), "role": "game"})
     from unreal_agent_player import client_shutdown as cs
     order = []
     reads = {"n": 0}
