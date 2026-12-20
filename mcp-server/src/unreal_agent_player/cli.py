@@ -17,6 +17,7 @@ from datetime import timezone
 
 from unreal_agent_player import coordination as _coord
 from unreal_agent_player import imaging
+from unreal_agent_player import instance_scope as _instance_scope
 from unreal_agent_player import packaged_scan as _packaged_scan
 from unreal_agent_player import social_guard as _social
 from unreal_agent_player import throttle as _throttle
@@ -808,7 +809,8 @@ _INSTANCE_RC_CMDS = frozenset({"input", "xr", "pawn", "actor", "click", "tab", "
 _EDITOR_ONLY_CMDS = frozenset({"status", "pie", "level"})
 
 
-def _resolve_instance_target(instance: str | None, project: str | None) -> dict | None:
+def _resolve_instance_target(instance: str | None, project: str | None,
+                             agent: str | None = None, any_agent: bool = False) -> dict | None:
     """Where --instance <sel> points: the RC port + preset of that standalone client.
 
     None for no selector / 'editor' (the editor, as always). Raises AgentError, naming the fix,
@@ -822,10 +824,14 @@ def _resolve_instance_target(instance: str | None, project: str | None) -> dict 
     probe = PythonRemoteExecClient(node_project_substr=project or "", node_instance=sel)
     nodes = [n for n in probe.list_nodes()
              if probe._matches_project(n) and probe._matches_instance(n)]
+    for n in nodes:
+        _instance_scope.check_owner(n, sel, agent, any_agent)
     if not nodes:
         # A PACKAGED client has no Python, so it never answers discovery. Find it by its RC port
         # on the OS command line instead [17tm467d432].
         packaged = _packaged_scan.select_packaged(_packaged_scan.scan_packaged_clients(), sel)
+        for r in packaged:
+            _instance_scope.check_owner(r, sel, agent, any_agent)
         if len(packaged) == 1:
             return {"port": packaged[0]["port"], "preset": _RUNTIME_PRESET,
                     "pid": packaged[0]["pid"], "role": "game", "discovery": "os-process-scan"}
@@ -1810,7 +1816,9 @@ def _exec(args) -> int:
             _emit(busy)
             return 1
     client = PythonRemoteExecClient(node_project_substr=args.project,
-                                    node_instance=getattr(args, "instance", None))
+                                    node_instance=getattr(args, "instance", None),
+                                    agent=_agent_token(getattr(args, "agent", None)),
+                                    any_agent=getattr(args, "any_agent", False))
     try:
         # --client N: run with client N's PIE world as the target world. It used to be IGNORED
         # here, so a 2-client "client reads" script read the host twice [17tm466zztw].
@@ -3256,7 +3264,9 @@ def _exec_probe(code: str, args) -> dict:
     from unreal_agent_player import exec_client as _xc
     from unreal_agent_player import xr_reach as _xrr
     client = PythonRemoteExecClient(node_project_substr=args.project,
-                                    node_instance=getattr(args, "instance", None))
+                                    node_instance=getattr(args, "instance", None),
+                                    agent=_agent_token(getattr(args, "agent", None)),
+                                    any_agent=getattr(args, "any_agent", False))
     wrapped = _xc.build_client_code(code, _client_tag() or "auto",
                                     _agent_token(getattr(args, "agent", None)))
     res = client.exec_python(wrapped)
@@ -5949,8 +5959,11 @@ def build_parser() -> argparse.ArgumentParser:
     # this flag is how you ask for something else on purpose.
     proj.add_argument("--instance", default=os.environ.get("UAP_INSTANCE") or None,
                       help="which instance of that project: 'editor' (default), 'pid:<n>', or "
-                           "a substring of the process command line (e.g. Context_2). "
-                           "`uap instances` lists what is answering.")
+                           "the client's exact -DevAuthToolName= (e.g. Context_2; never a "
+                           "substring). A named client another agent launched is refused unless "
+                           "--any-agent. `uap instances` lists what is answering.")
+    proj.add_argument("--any-agent", dest="any_agent", action="store_true", default=False,
+                      help="let --instance <name> reach a client launched by a DIFFERENT agent.")
     # Which PIE client of a multi-client session (PlayNumberOfClients > 1). Without it every
     # verb acts on the FIRST game world, so a net client could never be driven. In-engine
     # injection: it needs no focus and never raises a window. [17tm466z4a6]
@@ -7153,7 +7166,9 @@ def _run_parsed(args) -> int:
     if cmd in _INSTANCE_RC_CMDS and (getattr(args, "instance", None) or "").strip().lower() \
             not in ("", "editor"):
         try:
-            _INSTANCE_TARGET[0] = _resolve_instance_target(args.instance, getattr(args, "project", None))
+            _INSTANCE_TARGET[0] = _resolve_instance_target(
+                args.instance, getattr(args, "project", None),
+                _agent_token(getattr(args, "agent", None)), getattr(args, "any_agent", False))
         except AgentError as exc:
             _emit(_err(exc))
             return 1

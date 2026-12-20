@@ -118,3 +118,9 @@ def _no_busy_gate(monkeypatch):
     (cli._exec_editor_busy_refusal). A test must neither hear a developer's real editor nor
     talk to its RC port; tests of the gate itself set UAP_BUSY_GATE=1 and fake the pieces."""
     monkeypatch.setenv("UAP_BUSY_GATE", "0")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_launch_registry(tmp_path_factory, monkeypatch):
+    """--instance <name> reads the launch registry for ownership; never the developer's real one."""
+    monkeypatch.setenv("SOVR_LAUNCH_REGISTRY", str(tmp_path_factory.mktemp("launch-registry")))
