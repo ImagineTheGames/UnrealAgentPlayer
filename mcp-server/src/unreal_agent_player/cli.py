@@ -1789,6 +1789,13 @@ def _exec(args) -> int:
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
         _emit(body)
         return 1
+    from unreal_agent_player.asset_rename import exec_rename_refusal as _exec_rename_refusal
+    rn = _exec_rename_refusal(getattr(args, "scan_code", None) or code)
+    if rn:
+        body = {"ok": False, "error": rn}
+        _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
+        _emit(body)
+        return 1
     mp = _exec_matprop_loop_refusal(code)
     if mp:
         body = {"ok": False, "error": mp}
@@ -5082,6 +5089,37 @@ def _level_open(args) -> dict:
     return out
 
 
+def _asset_rename_body(args) -> dict:
+    from unreal_agent_player import asset_rename as _ar
+    for label, path in (("old", args.old), ("new", args.new)):
+        if not str(path).startswith("/"):
+            raise AgentError(ErrorCode.SCHEMA_VALIDATION,
+                             f"{label} must be a /Game/... asset path, got {path!r}.")
+    client = PythonRemoteExecClient(node_project_substr=args.project,
+                                    node_instance=getattr(args, "instance", None),
+                                    agent=_agent_token(getattr(args, "agent", None)),
+                                    any_agent=getattr(args, "any_agent", False))
+    res = client.exec_python(_ar.build_rename_code(args.old, args.new))
+    lines = [o.get("output", "") for o in (res.get("output") or [])]
+    body = _ar.rename_body(_ar.parse_marker(lines))
+    if not res.get("success", True) and body.get("ok"):
+        body.update(ok=False, renamed=False, error="exec returned success=false; see output")
+    return body
+
+
+def _asset(args) -> int:
+    """`uap asset rename <old> <new>`: rename with a read-back; never ok:true on a no-op."""
+    t0 = time.monotonic()
+    try:
+        body = _asset_rename_body(args)
+    except AgentError as exc:
+        body = _err(exc)
+    _capture("asset", {k: v for k, v in vars(args).items() if k not in ("func",)}, body,
+             int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body.get("ok") else 1
+
+
 def _level(args) -> int:
     """`uap level open <map> [--discard]` / `uap level current`."""
     t0 = time.monotonic()
@@ -5698,7 +5736,7 @@ def _help(args) -> int:
 
 
 # Editor-touching verbs auto-wait while another agent is rebuilding this editor (see main()).
-_REBUILD_GUARDED = {"status", "rc", "rc-batch", "exec", "exec-file", "pie", "level",
+_REBUILD_GUARDED = {"status", "rc", "rc-batch", "exec", "exec-file", "pie", "level", "asset",
                     "read-ui", "click", "tab", "nav", "stat", "screenshot", "viewport",
                     "input", "xr", "pawn", "actor", "sample", "log", "audio", "helpers"}
 
@@ -6177,6 +6215,14 @@ def build_parser() -> argparse.ArgumentParser:
                          "an isolated run that reads a name only the shared dict has gets a NameError "
                          "hint (or a WARNING for globals().get('X')) pointing here.")
     exf.set_defaults(func=_exec_file)
+    asp = sub.add_parser("asset", help="asset operations that verify their result")
+    assub = asp.add_subparsers(dest="asset_cmd", required=True)
+    asr = assub.add_parser("rename", parents=[proj],
+                           help="rename an asset and read the state back: ok:false (never a silent "
+                                "ok:true) when the engine's CDO-reference modal auto-cancelled it")
+    asr.add_argument("old", help="/Game/... asset path to rename")
+    asr.add_argument("new", help="/Game/... asset path to rename to")
+    asr.set_defaults(func=_asset)
     lv = sub.add_parser("level", help="open / read the editor level SAFELY (never load_level from Python)")
     lvs = lv.add_subparsers(dest="level_cmd", required=True)
     lvo = lvs.add_parser("open", parents=[proj],
