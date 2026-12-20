@@ -23,11 +23,20 @@ def test_scan_finds_only_newer_compiled_sources(proj_root):
     _touch(proj_root / "Source" / "Mod" / "New.h", t + 100)
     _touch(proj_root / "Source" / "Mod" / "New.cpp", t + 50)
     _touch(proj_root / "Plugins" / "Plug" / "Source" / "P.h", t + 200)
+    _touch(proj_root / "Source" / "Mod" / "Mod.Build.cs", t + 60)
+    _touch(proj_root / "Source" / "Mod" / "Other.cs", t + 70)               # plain .cs: not a layout input
     _touch(proj_root / "Source" / "Mod" / "notes.txt", t + 300)             # not compiled
     _touch(proj_root / "Source" / "Intermediate" / "Gen.h", t + 400)        # skipped dir
     _touch(proj_root / "Content" / "Stray.h", t + 500)                      # outside roots
     hits = [os.path.basename(p) for p in rb.sources_changed_since(t)]
-    assert hits == ["P.h", "New.h", "New.cpp"]                              # newest first
+    assert hits == ["P.h", "New.h", "Mod.Build.cs"]                         # newest first, no .cpp
+
+
+def test_cpp_only_change_does_not_trigger_rerun(proj_root, spawns, clock):
+    t = 1_000_000.0
+    _touch(proj_root / "Source" / "Mod" / "Edited.cpp", t + 500)
+    _touch(proj_root / "Plugins" / "Plug" / "Source" / "P.cpp", t + 500)
+    assert rb.sources_changed_since(t) == []
 
 
 def test_scan_slack_and_no_root(proj_root, monkeypatch):

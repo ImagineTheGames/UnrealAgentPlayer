@@ -692,7 +692,9 @@ def _classify(code: int) -> tuple[str, dict]:
 # trust a build that raced an edit: if any compiled source is newer than the moment the restart
 # started, the build is stale, the run is repeated (a full restart again) and only a run that saw a
 # quiet tree is reported ok.
-LAYOUT_EXTS = (".h", ".hpp", ".inl", ".cpp", ".cs")
+# Only headers and build rules can change a class layout or module defines; a .cpp-only edit cannot
+# mix layouts between modules, and agents edit .cpp all night (it would rerun 3 times, then fail).
+LAYOUT_EXTS = (".h", ".hpp", ".inl", ".build.cs", ".target.cs")
 LAYOUT_SLACK = 2.0                  # seconds: coarse filesystem mtimes
 MAX_STALE_RERUNS = 3
 _SKIP_DIRS = {"intermediate", "binaries", "saved", ".git"}
@@ -712,7 +714,7 @@ def _scan_roots() -> list[pathlib.Path]:
 
 
 def sources_changed_since(since: float, limit: int = 8) -> list[str]:
-    """Compiled sources (Source/ and Plugins/*/Source, .h/.cpp/.cs ...) modified after `since`
+    """Compiled sources (Source/ and Plugins/*/Source, .h/.hpp/.inl/*.Build.cs/*.Target.cs) modified after `since`
     (epoch seconds). Returns up to `limit` paths, newest first; [] when none or no project root."""
     cutoff = since + LAYOUT_SLACK
     hits: list[tuple[float, str]] = []
