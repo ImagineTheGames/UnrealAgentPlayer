@@ -4292,6 +4292,18 @@ def _window_screenshot(args) -> int:
             body["warning"] = ("every frame in the burst is IDENTICAL -- no motion was captured. "
                                "If you meant to show animation, the client may be paused, "
                                "frozen or not rendering.")
+    if frames > 1:
+        offs = [f["offset_ms"] for f in out_frames]
+        gaps = sorted(b - a for a, b in zip(offs, offs[1:]))
+        achieved = gaps[len(gaps) // 2]
+        body["requested_interval_ms"] = interval_ms
+        body["achieved_interval_ms"] = achieved
+        if achieved > interval_ms * 1.25 and achieved - interval_ms > 10:
+            body["warning_interval"] = (
+                f"achieved interval {achieved} ms > requested {interval_ms} ms: capturing one "
+                f"frame of this window takes longer than the interval, so the burst cannot keep "
+                f"the pace. Raise --interval-ms or shrink the window. Spacing is in "
+                f"frames[].offset_ms, not file mtimes.")
     if not target.info.get("project"):
         body["warning_provenance"] = (
             "could not tell which project this window belongs to (no .uproject on its command "
@@ -5012,7 +5024,8 @@ COMMON MISTAKES (don't)
   * Not done until `uap report finish` emits the HTML report. Read concrete state, not pixels.
   * Standalone `-game` clients (launch_2p_standalone.ps1) are NOT in the editor viewport: capture
     them with `uap screenshot <abs.png> --window Context_2` (or pid:<n> / a title substring);
-    `--frames 8 --interval-ms 250` saves a stamped burst as motion proof.
+    `--frames 8 --interval-ms 250` saves a stamped burst as motion proof. Read spacing from
+    frames[].offset_ms / achieved_interval_ms, NOT file mtimes (frames are encoded after capture).
   * A PASS requires a screenshot FROM THE EDITOR UNDER TEST -- `uap screenshot <abs.png>` via this
     project's uap.ps1 (it stamps the source editor). A shot of ANOTHER editor, or a manual attach
     of unknown origin, auto-FAILS the pass. And pixels aren't proof unless you read what they show
@@ -6164,7 +6177,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="eye height for --head-at/--head, tracking-space cm (default 170)")
     _add_level_pose_args(sc)
     sc.add_argument("--interval-ms", dest="interval_ms", type=int, default=500,
-                    help="with --window --frames: milliseconds between frames (default 500)")
+                    help="with --window --frames: milliseconds between frame CAPTURES (default 500). "
+                         "Real spacing is frames[].offset_ms / achieved_interval_ms (warning_interval "
+                         "is set when capture is slower than asked). File mtimes are NOT the spacing: "
+                         "all frames are grabbed first, then encoded and written afterwards.")
     sc.set_defaults(func=_screenshot)
     vp = sub.add_parser("viewport", help="level editor viewport pose (same pane `screenshot` captures)")
     vps = vp.add_subparsers(dest="viewport_cmd", required=True)
