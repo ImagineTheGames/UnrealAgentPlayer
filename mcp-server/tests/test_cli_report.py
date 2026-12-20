@@ -165,3 +165,36 @@ def test_report_finish_non_owner_no_pie_is_quiet(tmp_path, monkeypatch, capsys):
     assert "StopPIEEx" not in calls
     body = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert body["pie_stopped"] is False and "pie_left_running" not in body
+
+
+def _finish_html(tmp_path):
+    runs = [p for p in tmp_path.iterdir() if p.is_dir() and not p.name.startswith(".")]
+    return (runs[0] / "index.html").read_text(encoding="utf-8")
+
+
+def test_report_finish_summary_flag_alias(tmp_path, monkeypatch):
+    monkeypatch.setenv("UAP_REPORTS_DIR", str(tmp_path))
+    monkeypatch.setenv("UAP_RC_PORT", "1")
+    assert main(["report", "start", "t"]) == 0
+    long = "LONGSUMMARY " + "x" * 4000
+    assert main(["report", "finish", "pass", "--summary", long]) == 0
+    assert long in _finish_html(tmp_path)
+
+
+def test_report_finish_summary_flag_leading_dash(tmp_path, monkeypatch):
+    monkeypatch.setenv("UAP_REPORTS_DIR", str(tmp_path))
+    monkeypatch.setenv("UAP_RC_PORT", "1")
+    assert main(["report", "start", "t"]) == 0
+    assert main(["report", "finish", "fail", "--summary=-dashy text"]) == 0
+    assert "-dashy text" in _finish_html(tmp_path)
+
+
+def test_report_finish_summary_missing_or_twice_keeps_report_open(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("UAP_REPORTS_DIR", str(tmp_path))
+    monkeypatch.setenv("UAP_RC_PORT", "1")
+    assert main(["report", "start", "t"]) == 0
+    assert main(["report", "finish", "pass"]) == 2
+    assert main(["report", "finish", "pass", "a", "--summary", "b"]) == 2
+    assert "NOT finished" in capsys.readouterr().err
+    assert (tmp_path / ".active").exists()
+    assert main(["report", "finish", "pass", "ok"]) == 0
