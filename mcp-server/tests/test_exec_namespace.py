@@ -226,3 +226,37 @@ def test_unreal_wrappers_dropped_even_when_namespace_is_a_cycle(fake_unreal, pat
         assert refs and refs[0]() is None
     finally:
         gc.enable()
+
+
+@pytest.mark.parametrize("path", ["isolated", "client"])
+def test_unreal_wrappers_in_containers_dropped_and_cycle_reaped(fake_unreal, path):
+    """A wrapper cached in a dict/list (xr_reach keeps `_FA_CACHE = {name: (actor, [])}`) must die
+    at the end of the run too, and the run's cyclic garbage is collected in the same call, so
+    nothing is left for the full cyclic collect UE runs before the next engine GC [17tm467hjjq]."""
+    import gc
+    import weakref
+
+    wrapper_cls = type("Actor", (), {"__module__": "unreal"})
+    fake_unreal.Actor = wrapper_cls
+    refs: list = []
+
+    def make():
+        a = wrapper_cls()
+        refs.append(weakref.ref(a))
+        return a
+
+    fake_unreal.make_actor = make
+    build = _builders()[path]
+    shared: dict = {}
+    gc.disable()
+    try:
+        _console_run(build(
+            "import unreal\n"
+            "cache = {}\n"
+            "cache['a'] = (unreal.make_actor(), [])\n"
+            "pool = [unreal.make_actor()]\n"
+            "plain = {'n': 1}\n"
+            "def helper():\n    return cache\n"), shared)
+        assert len(refs) == 2 and all(r() is None for r in refs)
+    finally:
+        gc.enable()

@@ -52,6 +52,31 @@ __UAP_PICK__
 __UAP_SCAN__
 
 
+def _uap_holds_unreal(v, d=0):
+    # True for an unreal wrapper (actor, component, world, struct) or a small list/tuple/set/dict
+    # holding one, up to 3 levels deep [17tm467hjjq]. Types and callables do not count.
+    if type(v).__module__ == "unreal" and not isinstance(v, type) and not callable(v):
+        return True
+    if d >= 3:
+        return False
+    if isinstance(v, dict):
+        v = list(v.values())
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return any(_uap_holds_unreal(x, d + 1) for x in list(v)[:500])
+    return False
+
+
+def _uap_collect_now():
+    # The run's namespace is usually a reference cycle (a def, or a traceback). Reap it HERE, on
+    # the game thread, while the world it touched still exists, instead of leaving it for the full
+    # cyclic collect UE runs before the next engine GC [17tm467hjjq].
+    try:
+        import gc as _uap_gc
+        _uap_gc.collect()
+    except Exception:
+        pass
+
+
 def _uap_cleanup():
     # Remote exec keeps module globals between calls, and a Python wrapper of a UWorld in them
     # roots that world: a PIE world still referenced after PIE ends is a 'World Memory Leaks'
@@ -210,10 +235,11 @@ else:
         # and component wrappers outlive the run and are only reaped by the full cyclic collect
         # UE triggers before every garbage collection, possibly after PIE moved on.
         if _uap_ns is not globals():
-            for _uap_k in [k for k, v in list(_uap_ns.items()) if (
-                    not k.startswith("__") and type(v).__module__ == "unreal"
-                    and not isinstance(v, type) and not callable(v))]:
+            for _uap_k in [k for k, v in list(_uap_ns.items())
+                           if not k.startswith("__") and _uap_holds_unreal(v)]:
                 del _uap_ns[_uap_k]
+            _uap_ns = None
+            _uap_collect_now()
         _uap_cleanup()
 '''
 
@@ -282,6 +308,31 @@ def _uap_run_isolated():
     except Exception:
         _uap_u = None
 __UAP_SCAN_INDENTED__
+    def _uap_holds_unreal(v, d=0):
+        # True for an unreal wrapper (actor, component, world, struct) or a small list/tuple/set/dict
+        # holding one, up to 3 levels deep [17tm467hjjq]. Types and callables do not count.
+        if type(v).__module__ == "unreal" and not isinstance(v, type) and not callable(v):
+            return True
+        if d >= 3:
+            return False
+        if isinstance(v, dict):
+            v = list(v.values())
+        if isinstance(v, (list, tuple, set, frozenset)):
+            return any(_uap_holds_unreal(x, d + 1) for x in list(v)[:500])
+        return False
+
+
+    def _uap_collect_now():
+        # The run's namespace is usually a reference cycle (a def, or a traceback). Reap it HERE, on
+        # the game thread, while the world it touched still exists, instead of leaving it for the full
+        # cyclic collect UE runs before the next engine GC [17tm467hjjq].
+        try:
+            import gc as _uap_gc
+            _uap_gc.collect()
+        except Exception:
+            pass
+
+
     _uap_ns = {"__name__": "__main__", "__file__": __UAP_FILE__, "__builtins__": __builtins__}
     if _uap_u is not None:
         _uap_ns["unreal"] = _uap_u
@@ -302,10 +353,11 @@ __UAP_SCAN_INDENTED__
         raise
     finally:
         # Same as the client preamble [17tm467hjjq]: free the script's unreal wrappers by refcount.
-        for _uap_k in [k for k, v in list(_uap_ns.items()) if (
-                not k.startswith("__") and type(v).__module__ == "unreal"
-                and not isinstance(v, type) and not callable(v))]:
+        for _uap_k in [k for k, v in list(_uap_ns.items())
+                       if not k.startswith("__") and _uap_holds_unreal(v)]:
             del _uap_ns[_uap_k]
+        _uap_ns = None
+        _uap_collect_now()
 
 
 try:
