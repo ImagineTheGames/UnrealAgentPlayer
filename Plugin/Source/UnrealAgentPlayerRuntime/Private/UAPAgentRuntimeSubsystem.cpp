@@ -411,11 +411,15 @@ FString UUAPAgentRuntimeSubsystem::GetLogsSince(
     }
     TArray<FAgentLogEntry> Entries;
     int64 Cursor = AfterCursor;
+    int64 Floor = 0;
+    int64 HeadCursor = 0;
     FName CatName = CategoryFilter.IsEmpty() ? NAME_None : FName(*CategoryFilter);
-    LogCapture->ReadSince(AfterCursor, MaxLines, CatName, MinVerbosity, Entries, Cursor);
+    LogCapture->ReadSince(AfterCursor, MaxLines, CatName, MinVerbosity, Entries, Cursor, Floor, HeadCursor);
 
     TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
     Root->SetNumberField(TEXT("cursor"), (double)Cursor);
+    Root->SetNumberField(TEXT("floor"), (double)Floor);
+    Root->SetNumberField(TEXT("head"), (double)HeadCursor);
     TArray<TSharedPtr<FJsonValue>> Arr;
     for (const FAgentLogEntry& E : Entries)
     {
