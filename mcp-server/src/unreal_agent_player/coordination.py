@@ -49,14 +49,16 @@ import time
 import uuid
 from collections.abc import Callable
 
+from .atomic_io import SHARING_RETRIES, SHARING_RETRY_SLEEP, atomic_write_text
+
 POLL_SECONDS = 2.0
 DEFAULT_WAIT_CAP = 900          # 15 min -- covers a full rebuild
 _FILELOCK_TIMEOUT = 10.0
 _FILELOCK_STALE = 30.0
 # Windows sharing violations on the lock/state files are transient (another process has the file
 # open for a few milliseconds). Ride them out for up to ~2s before calling it an error.
-_SHARING_RETRIES = 100
-_SHARING_RETRY_SLEEP = 0.02
+_SHARING_RETRIES = SHARING_RETRIES
+_SHARING_RETRY_SLEEP = SHARING_RETRY_SLEEP
 # TTL is "how long after the holder's LAST uap call before the lease is reclaimed" -- every
 # editor op by the holder heartbeats it (see cli.main), so an actively-working agent keeps its
 # hold indefinitely without manual heartbeating.
@@ -523,27 +525,7 @@ def _save(project: str | None, state: dict) -> None:
     on both Windows and POSIX, so a reader now sees either the previous state or the new one,
     never a partial one.
     """
-    p = _lease_path(project)
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-    try:
-        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-        for attempt in range(_SHARING_RETRIES):
-            try:
-                os.replace(tmp, p)
-                break
-            except PermissionError:
-                # WinError 5: a reader has the target open without FILE_SHARE_DELETE. Each editor's
-                # overlay reads these files once a second exactly like that (UE's default
-                # OpenRead), so this is routine, not exceptional. Retry briefly; only a reader
-                # that never lets go surfaces as an error.
-                if attempt == _SHARING_RETRIES - 1:
-                    raise
-                time.sleep(_SHARING_RETRY_SLEEP)
-    finally:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass                     # already renamed into place, or never created
+    atomic_write_text(_lease_path(project), json.dumps(state, indent=2))
 
 
 def _holder_alive(h: dict) -> bool:

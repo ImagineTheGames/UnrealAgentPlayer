@@ -9,6 +9,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..atomic_io import atomic_write_text
+
 
 class ReportSession:
     def __init__(self, *, task: str, run_dir: Path, quote: str,
@@ -208,8 +210,7 @@ class ReportSession:
         }
 
     def _persist(self) -> None:
-        (self.run_dir / "data.json").write_text(
-            json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        atomic_write_text(self.run_dir / "data.json", json.dumps(self.to_dict(), indent=2))
 
     @classmethod
     def load(cls, run_dir) -> ReportSession:
@@ -295,10 +296,9 @@ def set_active_run(run_dir, agent: str | None = None) -> None:
     """Claim the report slot of `agent` (tokenless = the shared anonymous slot)."""
     p = _slot_path(agent)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps({"run_dir": str(run_dir), "agent": (agent or "").strip() or None,
+    atomic_write_text(p, json.dumps({"run_dir": str(run_dir), "agent": (agent or "").strip() or None,
                              "pid": os.getpid(),
-                             "claimed": datetime.now().isoformat(timespec="seconds")}),
-                 encoding="utf-8")
+                             "claimed": datetime.now().isoformat(timespec="seconds")}))
     _mirror_legacy_pointer()
 
 
@@ -314,7 +314,7 @@ def _mirror_legacy_pointer() -> None:
                 recs.append(rec)
     if recs:
         newest = max(recs, key=lambda r: r.get("claimed") or "")
-        lp.write_text(json.dumps(newest), encoding="utf-8")
+        atomic_write_text(lp, json.dumps(newest))
     else:
         lp.unlink(missing_ok=True)
 
