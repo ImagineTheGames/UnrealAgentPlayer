@@ -34,12 +34,28 @@ async def helper_call(
     name: str, args: dict[str, Any] | None = None,
     _object_path: str = SUBSYSTEM_OBJECT_PATH,
 ) -> dict[str, Any]:
+    # Same resolver as `uap rc CallTestHelper` (cli.py); imported lazily, cli is heavy.
+    from unreal_agent_player.cli import _decorate_helper_unknown, _resolve_helper_name
+
+    if "::" not in name:
+        listed = await rc.call_function(_object_path, "ListTestHelpers", parameters={})
+        helpers = [{"name": d.get("Name")} for d in (listed.get("ReturnValue") or [])]
+        kind, val = _resolve_helper_name(name, helpers)
+        if kind == "ambiguous":
+            return {"ok": False, "error": {
+                "code": "HELPER_AMBIGUOUS", "domain": "mcp", "recoverable": True,
+                "retry_hint": None,
+                "message": (f"`{name}` matches {len(val)} helpers; use the full "
+                            "Class::Function name: " + ", ".join(val)),
+                "candidates": val}}
+        if kind == "resolved":
+            name = val
     resp = await rc.call_function(
         _object_path, "CallTestHelper",
         parameters={"Name": name, "JsonArgs": json.dumps(args or {})},
     )
     raw = str(resp.get("ReturnValue", "{}"))
-    body = json.loads(raw)
+    body = _decorate_helper_unknown(json.loads(raw))
     if body.get("ok") is False:
         err = body.get("error", {})
         # Fill in missing envelope fields the C++ side doesn't populate.
