@@ -3063,6 +3063,20 @@ def _xr(args) -> int:
     return 0 if body.get("ok") else 1
 
 
+def _game_close_prewait() -> list[str]:
+    """17tm467bnqy: never close a client mid seamless travel (engine crash on exit). Wait on the client's
+    own log markers for the travel to finish; the bounded timeout is only the fallback that closes anyway."""
+    from unreal_agent_player import client_shutdown as _cs
+    from unreal_agent_player.coordination import _pid_alive
+    from unreal_agent_player.tools import game as _game_tools
+    target = _RC_TARGET[0] or _INSTANCE_TARGET[0] or {}
+    pid = target.get("pid")
+    log = _cs.find_client_log(target.get("port"), _game_tools.client_logs_dir())
+    # shutdown_timeout=0: a close request is about to START the shutdown, so only travel is waited on.
+    return asyncio.run(_cs.settle_before_stop(log, lambda: _pid_alive(int(pid)) if pid else True,
+                                              shutdown_timeout=0))
+
+
 def _game(args) -> int:
     """`uap game close --instance <pid:N|name>`: close a standalone -game client's window IN-ENGINE.
 
@@ -3079,8 +3093,11 @@ def _game(args) -> int:
                     "error": "game close needs --instance <pid:N|name> naming a standalone -game client "
                              "(`uap instances` lists them); it never closes the editor"}
         else:
+            notes = _game_close_prewait()
             body.update(_rc_json("CloseGameWindow", {}, args.project,
                                  needs="in-engine window close for a -game client"))
+            if notes:
+                body["notes"] = notes
     except AgentError as exc:
         body = _err(exc)
     _capture("game:close", {"instance": getattr(args, "instance", None)}, body,

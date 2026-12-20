@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from unreal_agent_player import client_shutdown as _shutdown
 from unreal_agent_player import coordination as _coord
 from unreal_agent_player import launch_registry as _reg
 from unreal_agent_player import steam_session as _steam_session
@@ -46,6 +47,11 @@ def project_launch_args() -> list[str]:
 def _project_dir() -> str:
     uproject = os.environ.get("UAP_UPROJECT", r"E:\ImagineGames\SchoolsOutVR\SchoolsOut.uproject")
     return os.path.dirname(uproject)
+
+
+def client_logs_dir() -> str:
+    """Saved/Logs of the project: where a uap-launched client writes its SchoolsOut_<n>.log."""
+    return os.path.join(_project_dir(), "Saved", "Logs")
 
 
 def project_preflight() -> list[str]:
@@ -239,12 +245,22 @@ async def game_stop(
 ) -> dict[str, Any]:
     if registry.get(instance_id) is None:
         return error_response(ErrorCode.INSTANCE_NOT_FOUND, f"Unknown instance {instance_id!r}.")
+    info = registry.get(instance_id) or {}
     proc = _PROCS.pop(instance_id, None)
+    notes: list[str] = []
     if proc:
+        # 17tm467bnqy: terminating a client mid seamless travel or mid its own shutdown crashes it
+        # (WorldPartitionSubsystem destroyed while initialised). Wait on its log markers first.
+        notes = await _shutdown.settle_before_stop(
+            _shutdown.find_client_log(info.get("port"), client_logs_dir()),
+            lambda: proc.poll() is None)
         try:
             proc.terminate()
         except Exception:
             pass
     _reg.unregister_launch(_REG_FILES.pop(instance_id, None))
     registry.remove(instance_id)
-    return ok_response({"stopped": instance_id})
+    out: dict[str, Any] = {"stopped": instance_id}
+    if notes:
+        out["notes"] = notes
+    return ok_response(out)
