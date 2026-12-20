@@ -1845,10 +1845,18 @@ def _exec(args) -> int:
         if not (auto and _standalone_instance_selected(args, None))                 and not _exec_client_is_noop(args, sel):
             from unreal_agent_player import exec_client as _xc
             try:
-                code = _xc.build_client_code(code, sel, _agent_token(getattr(args, "agent", None)))
+                code = _xc.build_client_code(code, sel, _agent_token(getattr(args, "agent", None)),
+                                             _script_file(args),
+                                             shared_globals=bool(getattr(args, "shared_globals", False)))
             except ValueError as exc:
                 raise AgentError(ErrorCode.SCHEMA_VALIDATION, str(exc)) from exc
             wrapped = True
+        else:
+            # -game standalone client: no client preamble, but the shared console dict is the same
+            # one, so isolate the run [17tm466r7xu].
+            from unreal_agent_player import exec_client as _xc
+            code = _xc.build_isolated_code(code, _script_file(args),
+                                           shared_globals=bool(getattr(args, "shared_globals", False)))
         res = client.exec_python(code)
         body["result"] = res.get("result")
         body["output"] = [o.get("output", "") for o in (res.get("output") or [])]
@@ -1897,6 +1905,12 @@ def _exec(args) -> int:
     _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
     _emit(body)
     return 0 if body["ok"] else 1
+
+
+def _script_file(args) -> str | None:
+    """Absolute path of the script `exec-file` runs (its `__file__`), None for inline code."""
+    path = getattr(args, "script_path", None)
+    return os.path.abspath(path) if path else None
 
 
 def _exec_client_is_noop(args, sel: str) -> bool:
@@ -1983,7 +1997,8 @@ def _exec_file(args) -> int:
                                     level_guard="warn", agent=getattr(args, "agent", None),
                                     script_path=args.path,
                                     allow_pie_writes=getattr(args, "allow_pie_writes", False),
-                                    allow_pie_transition=getattr(args, "allow_pie_transition", False)))
+                                    allow_pie_transition=getattr(args, "allow_pie_transition", False),
+                                    shared_globals=getattr(args, "shared_globals", False)))
 
 
 def _pie_net_wanted(args) -> tuple[str, int, bool] | None:
@@ -6125,6 +6140,13 @@ def build_parser() -> argparse.ArgumentParser:
                          "script guard, so Server RPCs it triggers go over the network. Python cannot be "
                          "deferred this way. exec warns (EXEC_NET_LOCAL) when plain Python runs in a "
                          "non-Standalone world, because its RPCs run locally.")
+    ex.add_argument("--shared-globals", action="store_true", default=False,
+                    help="run in the editor's ONE shared console globals dict (the old behaviour) "
+                         "instead of a private namespace per run. Use it for a script that defines "
+                         "helpers / sets config globals (AO_TEXTURE_MODE, HS_SAVE ...) in one call "
+                         "and reads them in a later call; pass it on BOTH calls. Default is isolated: "
+                         "an isolated run that reads a name only the shared dict has gets a NameError "
+                         "hint (or a WARNING for globals().get('X')) pointing here.")
     ex.set_defaults(func=_exec)
     exf = sub.add_parser("exec-file", parents=[proj])
     exf.add_argument("path")
@@ -6139,6 +6161,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="run even while PIE is starting/stopping. Refused by default (waits up to "
                          "$UAP_PIE_TRANSITION_WAIT, 30s): editor Python during a PIE transition "
                          "crashes the shared editor (TaskGraph RecursionGuard).")
+    exf.add_argument("--shared-globals", action="store_true", default=False,
+                    help="run in the editor's ONE shared console globals dict (the old behaviour) "
+                         "instead of a private namespace per run. Use it for a script that defines "
+                         "helpers / sets config globals (AO_TEXTURE_MODE, HS_SAVE ...) in one call "
+                         "and reads them in a later call; pass it on BOTH calls. Default is isolated: "
+                         "an isolated run that reads a name only the shared dict has gets a NameError "
+                         "hint (or a WARNING for globals().get('X')) pointing here.")
     exf.set_defaults(func=_exec_file)
     lv = sub.add_parser("level", help="open / read the editor level SAFELY (never load_level from Python)")
     lvs = lv.add_subparsers(dest="level_cmd", required=True)

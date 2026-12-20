@@ -40,7 +40,8 @@ def test_exec_file_reads_and_runs(tmp_path, monkeypatch):
     f = tmp_path / "snippet.py"
     f.write_text("print('hi from file')", encoding="utf-8")
     assert cli.main(["exec-file", str(f)]) == 0
-    assert "print('hi from file')" in captured["code"]
+    # the script is sent inside the private-namespace runner [17tm466r7xu], as a literal
+    assert "hi from file" in captured["code"]
 
 
 def test_parse_rc_params_keyvalue_and_json():
@@ -117,8 +118,8 @@ def test_exec_file_with_py_comment_first_line_sends_no_path_trigger(tmp_path, mo
     fake.ObjectIterator = lambda cls: iter([])  # no PIE: the default-world preamble is a no-op
     monkeypatch.setitem(sys.modules, "unreal", fake)
     g: dict = {}
-    exec(captured["code"], g)  # noqa: S102
-    assert g["answer"] == 42
+    exec(captured["code"], g)  # noqa: S102     # ran without error; names stay private
+    assert "answer" not in g
 
 
 # --- 17tm46708ew: status shows why the editor is down -------------------------------------------
