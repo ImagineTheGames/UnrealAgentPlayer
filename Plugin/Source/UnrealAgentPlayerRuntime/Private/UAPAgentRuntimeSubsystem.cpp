@@ -211,7 +211,7 @@ FString UUAPAgentRuntimeSubsystem::ClickMouse(EAgentMouseButton Button, FString 
     return FAgentInput::ForEachClientJson(Client, [&]() { return FAgentInput::ClickMouseJson(Button, X, Y); });
 }
 
-FString UUAP%s::ClickWorldWidget(FString Label, FString Index, FString Action, FString Client)
+FString UUAPAgentRuntimeSubsystem::ClickWorldWidget(FString Label, FString Index, FString Action, FString Client)
 {
     UAP_ACTIVITY(TEXT("click-world"), Label);
     return FAgentInput::ForEachClientJson(Client, [&]() { return FAgentWorldWidget::ClickJson(Label, Index, Action); });
