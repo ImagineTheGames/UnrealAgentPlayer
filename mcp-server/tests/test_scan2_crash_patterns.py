@@ -130,3 +130,92 @@ async def test_pie_start_refuses_map_path():
         await pie_start(rc=None, py_exec=py, map_path="/Game/Maps/X")
     assert "uap level open" in str(ei.value)
     assert py.calls == []
+
+
+def _run_place_probe(has_direct):
+    """Run pawn_move.place_code against a mocked unreal; return (printed output, enumeration calls)."""
+    from unreal_agent_player import pawn_move
+
+    enum_calls = []
+    u = types.ModuleType("unreal")
+
+    class Actor:
+        def __init__(self, name):
+            self.n = name
+
+        def get_name(self):
+            return self.n
+
+        def get_fname(self):
+            return self.n
+
+        def get_actor_location(self):
+            return types.SimpleNamespace(x=100.0, y=0.0, z=5.0)
+
+        def get_actor_label(self):
+            return self.n
+
+    class Pawn(Actor):
+        def get_local_role(self):
+            return "AUTH"
+
+        def teleport(self, loc, rot):
+            return True
+
+        def get_actor_rotation(self):
+            return types.SimpleNamespace(yaw=0.0)
+
+    class Pc:
+        def get_controlled_pawn(self):
+            return pawn
+
+        def set_control_rotation(self, r):
+            pass
+
+    pawn = Pawn("Pawn_0")
+    direct_actor = Actor("Door_C_1") if has_direct else None
+
+    def get_all(world, cls):
+        enum_calls.append(cls)
+        return []
+
+    u.Actor = Actor
+    u.NetRole = types.SimpleNamespace(ROLE_AUTHORITY="AUTH")
+    u.Vector = lambda x, y, z: types.SimpleNamespace(x=x, y=y, z=z)
+    u.Rotator = lambda p, y, r: types.SimpleNamespace(pitch=p, yaw=y, roll=r)
+    u.log = lambda *_a: None
+    u.find_object = lambda lvl, name: direct_actor if direct_actor and name == direct_actor.n else None
+    u.GameplayStatics = types.SimpleNamespace(get_player_controller=lambda w, i: Pc(),
+                                              get_all_actors_of_class=get_all)
+    world = types.SimpleNamespace(persistent_level=object(),
+                                  get_outer=lambda: types.SimpleNamespace(get_name=lambda: "UEDPIE_0_M"),
+                                  get_name=lambda: "M")
+    saved = sys.modules.get("unreal")
+    sys.modules["unreal"] = u
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            exec(pawn_move.place_code("Door_C_1", 50.0), {"UAP_WORLD": world})
+    finally:
+        if saved is None:
+            del sys.modules["unreal"]
+        else:
+            sys.modules["unreal"] = saved
+    return buf.getvalue(), enum_calls
+
+
+def test_pawn_place_exact_name_does_no_actor_enumeration():
+    out, enum_calls = _run_place_probe(True)
+    assert enum_calls == []
+    assert json.loads(out.split("@@UAP_XR_PROBE@@")[1])["ok"] is True
+
+
+def test_pawn_place_without_direct_hit_falls_back_to_scan():
+    _out, enum_calls = _run_place_probe(False)
+    assert enum_calls
+
+
+def test_pawn_move_probes_have_no_all_actor_scan_of_their_own():
+    from unreal_agent_player import pawn_move
+    assert "get_all_level_actors" not in pawn_move._PLACE + pawn_move._TELEPORT
+    assert "get_all_actors_of_class" not in pawn_move._PLACE + pawn_move._TELEPORT
