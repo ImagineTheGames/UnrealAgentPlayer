@@ -1775,10 +1775,16 @@ def _exec(args) -> int:
         if not (auto and _standalone_instance_selected(args, None))                 and not _exec_client_is_noop(args, sel):
             from unreal_agent_player import exec_client as _xc
             try:
-                code = _xc.build_client_code(code, sel, _agent_token(getattr(args, "agent", None)))
+                code = _xc.build_client_code(code, sel, _agent_token(getattr(args, "agent", None)),
+                                             _script_file(args))
             except ValueError as exc:
                 raise AgentError(ErrorCode.SCHEMA_VALIDATION, str(exc)) from exc
             wrapped = True
+        else:
+            # -game standalone client: no client preamble, but the shared console dict is the same
+            # one, so isolate the run [17tm466r7xu].
+            from unreal_agent_player import exec_client as _xc
+            code = _xc.build_isolated_code(code, _script_file(args))
         res = client.exec_python(code)
         body["result"] = res.get("result")
         body["output"] = [o.get("output", "") for o in (res.get("output") or [])]
@@ -1827,6 +1833,12 @@ def _exec(args) -> int:
     _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
     _emit(body)
     return 0 if body["ok"] else 1
+
+
+def _script_file(args) -> str | None:
+    """Absolute path of the script `exec-file` runs (its `__file__`), None for inline code."""
+    path = getattr(args, "script_path", None)
+    return os.path.abspath(path) if path else None
 
 
 def _exec_client_is_noop(args, sel: str) -> bool:

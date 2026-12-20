@@ -1,0 +1,111 @@
+# ruff: noqa: S102
+"""Each `uap exec` / `exec-file` run gets its own globals dict [17tm466r7xu].
+
+Remote exec used to run every script in the one shared console dict, so two scripts crossed each
+other's top-level names. Both generated-code paths are exercised here: the client preamble
+(editor) and the plain isolation wrapper (-game standalone client)."""
+
+import contextlib
+import io
+import sys
+import types
+
+import pytest
+
+from unreal_agent_player import exec_client as xc
+
+
+def _console_run(text, g):
+    """Run generated text in the shared dict `g`, like the console dict of one process."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        exec(compile(text, "<test>", "exec"), g)
+    return "".join(ln + "\n" for ln in buf.getvalue().splitlines() if not ln.startswith("@@UAP_"))
+
+
+@pytest.fixture
+def fake_unreal(monkeypatch):
+    mod = types.ModuleType("unreal")
+    mod.World = type("World", (), {})
+    mod.ObjectIterator = lambda cls: iter([])
+    mod.get_editor_subsystem = lambda cls: types.SimpleNamespace(get_game_world=lambda: None)
+    mod.UnrealEditorSubsystem = object
+    monkeypatch.setitem(sys.modules, "unreal", mod)
+    return mod
+
+
+def _builders(file_path=None):
+    return {
+        "isolated": lambda code: xc.build_isolated_code(code, file_path),
+        "client": lambda code: xc.build_client_code(code, "auto", "", file_path),
+    }
+
+
+@pytest.mark.parametrize("path", ["isolated", "client"])
+def test_second_run_does_not_see_first_runs_names(fake_unreal, path):
+    build = _builders()[path]
+    shared: dict = {}
+    _console_run(build("x = 41\ndef helper():\n    return 'a'\nimport json"), shared)
+    out = _console_run(build(
+        "for n in ('x', 'helper', 'json'):\n"
+        "    print(n, n in globals())"), shared)
+    assert out.splitlines() == ["x False", "helper False", "json False"]
+    with pytest.raises(NameError):
+        _console_run(build("print(x)"), shared)
+
+
+@pytest.mark.parametrize("path", ["isolated", "client"])
+def test_two_runs_do_not_overwrite_each_other(fake_unreal, path):
+    build = _builders()[path]
+    shared: dict = {}
+    out_a = _console_run(build("x = 'A'\nprint('a', x)"), shared)
+    out_b = _console_run(build("x = 'B'\nprint('b', x)"), shared)
+    assert out_a.strip() == "a A" and out_b.strip() == "b B"
+    assert "x" not in shared
+
+
+@pytest.mark.parametrize("path", ["isolated", "client"])
+def test_console_globals_gain_no_user_or_uap_names(fake_unreal, path):
+    shared: dict = {"keep": 1}
+    _console_run(_builders()[path]("y = 2\ndef f():\n    return y"), shared)
+    leaked = [k for k in shared if k not in ("keep", "__builtins__")]
+    assert leaked == []
+
+
+@pytest.mark.parametrize("path", ["isolated", "client"])
+def test_namespace_is_seeded(fake_unreal, path):
+    build = _builders(file_path="C:/x/script_a.txt")[path]
+    out = _console_run(build(
+        "print(__name__)\nprint(__file__)\nprint(unreal is not None)\n"
+        "def f():\n    return __name__\nprint(f())"), {})
+    assert out.splitlines() == ["__main__", "C:/x/script_a.txt", "True", "__main__"]
+
+
+@pytest.mark.parametrize("path", ["isolated", "client"])
+def test_inline_code_has_no_file(fake_unreal, path):
+    out = _console_run(_builders()[path]("print(__file__)"), {})
+    assert out.strip() == "None"
+
+
+@pytest.mark.parametrize("path", ["isolated", "client"])
+def test_function_keeps_its_own_namespace_alive(fake_unreal, path):
+    """A callback defined by one run still reads that run's names after the run ends."""
+    shared: dict = {}
+    _console_run(_builders()[path]("v = 7\ndef cb():\n    return v\nimport builtins\nbuiltins._cb = cb"), shared)
+    try:
+        assert sys.modules["builtins"]._cb() == 7
+    finally:
+        del sys.modules["builtins"]._cb
+
+
+@pytest.mark.parametrize("path", ["isolated", "client"])
+def test_py_path_trigger_still_guarded_and_script_runs(fake_unreal, path):
+    import re
+    text = _builders()[path]("print('a.py ok')")
+    assert not re.search(r"\.py", text, re.IGNORECASE)
+    assert _console_run(text, {}).strip() == "a.py ok"
+
+
+def test_client_preamble_world_globals_reach_the_script(fake_unreal):
+    out = _console_run(xc.build_client_code("print(UAP_CLIENT, UAP_WORLD)", "auto"), {})
+    assert out.strip() == "None None"

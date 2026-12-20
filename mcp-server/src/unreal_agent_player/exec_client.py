@@ -181,7 +181,12 @@ else:
             _uap_nm = "Unknown (multi-client PIE: networked)"
         print("@@UAP_NET_MODE@@ " + _uap_nm)
     try:
-        exec(compile(_uap_code, "<uap exec --client>", "exec"))
+        # A PRIVATE namespace per run [17tm466r7xu]: remote exec otherwise runs every script in
+        # the one shared console dict, so two scripts saw and overwrote each other's names.
+        _uap_ns = __UAP_NS__
+        _uap_ns["UAP_CLIENT"] = UAP_CLIENT
+        _uap_ns["UAP_WORLD"] = UAP_WORLD
+        exec(compile(_uap_code, "<uap exec --client>", "exec"), _uap_ns)
     finally:
         _uap_cleanup()
 '''
@@ -204,7 +209,45 @@ def client_index(selector: str) -> int:
 AUTO = "auto"
 
 
-def build_client_code(code: str, selector: str, owner: str = "") -> str:
+_NS_SEED = (
+    "{'__name__': '__main__', '__file__': %s, 'unreal': _uap_u, '__builtins__': __builtins__}")
+
+# Wrapper for runs with no client preamble (a -game standalone client, or --client 0 against one).
+# Everything lives in a function so the console globals gain no names at all.
+_ISOLATE = r'''
+def _uap_run_isolated():
+    try:
+        import unreal as _uap_u
+    except Exception:
+        _uap_u = None
+    _uap_ns = {"__name__": "__main__", "__file__": __UAP_FILE__, "__builtins__": __builtins__}
+    if _uap_u is not None:
+        _uap_ns["unreal"] = _uap_u
+    exec(compile(__UAP_USER__, "<uap exec>", "exec"), _uap_ns)
+
+
+try:
+    _uap_run_isolated()
+finally:
+    del _uap_run_isolated
+'''
+
+
+def build_isolated_code(code: str, file_path: str | None = None) -> str:
+    """Wrap `code` so it runs in its OWN globals dict [17tm466r7xu].
+
+    UE's remote exec runs every script in one shared console dict (PyConsoleGlobalDict), so
+    top-level names, helper defs and imports of one `uap exec` / `exec-file` were visible to, and
+    overwritten by, the next (two concurrent scripts crossed each other's `x`). The dict holds
+    `__name__` ("__main__", so `if __name__ == "__main__"` blocks still run), `__file__` (the
+    script path, or None for inline code) and `unreal`. Nothing persists between calls: a script
+    needing state across calls must re-derive it (or keep it in the game, not in Python).
+    Callbacks registered by the script keep their namespace alive through their own globals."""
+    text = _ISOLATE.replace("__UAP_FILE__", repr(file_path)).replace("__UAP_USER__", repr(code))
+    return guard_py_path_trigger(text)
+
+
+def build_client_code(code: str, selector: str, owner: str = "", file_path: str | None = None) -> str:
     """Wrap `code` so it runs against client `selector`'s PIE world. See the module docstring.
 
     `selector` AUTO (no --client given) targets the SERVER world (index 0) explicitly when any PIE
@@ -215,7 +258,8 @@ def build_client_code(code: str, selector: str, owner: str = "") -> str:
     # Guard first: the user's code is substituted LAST so a marker inside it is never rewritten.
     pick = inspect.getsource(pick_client_worlds).replace("def pick_client_worlds(", "def _uap_pick(", 1)
     text = (_PREAMBLE.replace("__UAP_GUARD__", guard_source(owner)).replace("__UAP_PICK__", pick)
-            .replace("__UAP_SEL__", str(idx)).replace("__UAP_USER__", repr(code)))
+            .replace("__UAP_SEL__", str(idx)).replace("__UAP_NS__", _NS_SEED % repr(file_path))
+            .replace("__UAP_USER__", repr(code)))
     return guard_py_path_trigger(text)
 
 

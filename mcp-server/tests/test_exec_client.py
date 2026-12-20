@@ -115,7 +115,7 @@ def test_get_game_world_is_refused_when_it_would_read_the_host(monkeypatch):
 def test_get_game_world_is_fine_when_it_already_is_the_selected_client(monkeypatch):
     code = "import unreal\nran = True\nw = unreal.EditorLevelLibrary.get_game_world()"
     lines, g, _ = _run(code, "0", _two_clients(), monkeypatch)
-    assert g.get("ran") is True
+    assert "ran" not in g          # the script's names live in its own namespace now
     assert xc.parse_client_output(lines)[1]["index"] == 0
 
 
@@ -139,8 +139,8 @@ def test_late_joined_client_two_resolves_by_index_not_order(monkeypatch):
     clients = {0: _World("Map", "/Game/Maps/UEDPIE_0_Map"),
                2: _World("Map", "/Game/Maps/UEDPIE_2_Map"),
                1: _World("Map", "/Game/Maps/UEDPIE_1_Map")}
-    _lines, g, _ = _run("got = UAP_WORLD", "2", clients, monkeypatch)
-    assert g["got"] is clients[2]
+    lines, _g, _ = _run("print('W', id(UAP_WORLD))", "2", clients, monkeypatch)
+    assert f"W {id(clients[2])}" in lines
 
 
 def test_client_all_and_garbage_are_refused():
@@ -256,11 +256,16 @@ def test_auto_with_no_pie_runs_the_editor_script_as_written(monkeypatch):
     assert "ed None" in out and "-1|none" in out
 
 
+def _is_isolated(ran, code):
+    """A standalone run is sent wrapped in the private-namespace runner [17tm466r7xu]."""
+    return len(ran) == 1 and ran[0] == xc.build_isolated_code(code, None)
+
+
 def test_cli_exec_auto_on_standalone_is_passed_through(_cli, capsys, monkeypatch):
     monkeypatch.setattr(cli, "_standalone_instance_selected", lambda a, t: True)
     rc, body = _exec_json(capsys, "print('plain')")
     assert rc == 0 and "client" not in body
-    assert _FakeExec.instances[0].ran == ["print('plain')"]
+    assert _is_isolated(_FakeExec.instances[0].ran, "print('plain')")
 
 
 def test_cli_exec_client_whose_preamble_never_reports_is_not_trusted(_cli, capsys, monkeypatch):
@@ -279,7 +284,7 @@ def test_cli_exec_client_zero_on_standalone_is_passed_through(_cli, capsys, monk
     monkeypatch.setattr(cli, "_standalone_instance_selected", lambda a, t: True)
     rc, body = _exec_json(capsys, "print('plain')")
     assert rc == 0 and "client" not in body
-    assert _FakeExec.instances[0].ran == ["print('plain')"]
+    assert _is_isolated(_FakeExec.instances[0].ran, "print('plain')")
 
 
 def test_agent_error_type_is_importable():
@@ -292,7 +297,7 @@ def test_no_world_reference_is_left_in_the_exec_globals(monkeypatch):
     _, g, _ = _run("keep = 1", "1", _two_clients(), monkeypatch)
     leftovers = [k for k in g if k.startswith("_uap_") or k in ("UAP_WORLD", "UAP_CLIENT")]
     assert leftovers == []
-    assert g["keep"] == 1                       # the script's own globals are its own business
+    assert "keep" not in g                      # and the script's names never reach the shared dict
     _, g2, _ = _run("x = 1", "7", _two_clients(), monkeypatch)       # refused path
     assert [k for k in g2 if k.startswith(("_uap_", "UAP_"))] == []
 
