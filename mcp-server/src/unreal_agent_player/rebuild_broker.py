@@ -683,6 +683,62 @@ def _classify(code: int) -> tuple[str, dict]:
     return "failed", {"editor_up": None, "error": f"restart exited {code}"}
 
 
+# --- the layout guard (ClickUp 17tm467hhqf) ------------------------------------------------------
+# A restart builds for minutes while other agents keep editing headers. UBT compiles each object at
+# its own moment, so a header saved mid-build can leave the DLL with some objects compiled against
+# the old class layout and some against the new: the editor then crashes at the first tick over the
+# mismatched object (FWeakObjectPtr in a tickable, 2026-12-20). The restart script always does a
+# full kill -> build -> relaunch, so there is no hot relink to divert; the guard instead refuses to
+# trust a build that raced an edit: if any compiled source is newer than the moment the restart
+# started, the build is stale, the run is repeated (a full restart again) and only a run that saw a
+# quiet tree is reported ok.
+LAYOUT_EXTS = (".h", ".hpp", ".inl", ".cpp", ".cs")
+LAYOUT_SLACK = 2.0                  # seconds: coarse filesystem mtimes
+MAX_STALE_RERUNS = 3
+_SKIP_DIRS = {"intermediate", "binaries", "saved", ".git"}
+
+
+def _scan_roots() -> list[pathlib.Path]:
+    root = project_root()
+    if root is None:
+        return []
+    roots = [root / "Source"]
+    plugins = root / "Plugins"
+    try:
+        roots += [p / "Source" for p in plugins.iterdir() if p.is_dir()]
+    except OSError:
+        pass
+    return [r for r in roots if r.is_dir()]
+
+
+def sources_changed_since(since: float, limit: int = 8) -> list[str]:
+    """Compiled sources (Source/ and Plugins/*/Source, .h/.cpp/.cs ...) modified after `since`
+    (epoch seconds). Returns up to `limit` paths, newest first; [] when none or no project root."""
+    cutoff = since + LAYOUT_SLACK
+    hits: list[tuple[float, str]] = []
+    for base in _scan_roots():
+        for dirpath, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if d.lower() not in _SKIP_DIRS]
+            for f in files:
+                if not f.lower().endswith(LAYOUT_EXTS):
+                    continue
+                fp = os.path.join(dirpath, f)
+                try:
+                    m = os.stat(fp).st_mtime
+                except OSError:
+                    continue
+                if m > cutoff:
+                    hits.append((m, fp))
+    hits.sort(reverse=True)
+    return [p for _, p in hits[:limit]]
+
+
+def _log_note(log_path, text: str) -> None:
+    with contextlib.suppress(OSError):
+        with open(log_path, "ab") as f:
+            f.write(("\n[uap rebuild broker] " + text + "\n").encode("utf-8", "replace"))
+
+
 def down_note() -> dict | None:
     """The note Restart-Editor.ps1 left when it exited 1/5 and left the editor DOWN on purpose
     (Saved/Logs/RestartEditor-LastFailure.txt): path, age and the first lines (file:line and the
@@ -806,13 +862,38 @@ def serve(project: str | None, *, window: float | None = None, retry: float | No
                 tasks = [q.get("task") or q.get("agent") for q in pend]
                 env["UAP_TASK"] = _coord.sanitize_label(
                     f"rebuild broker: {len(batch)} request(s): " + ", ".join(tasks))
-                try:
-                    code, extra_err = run(cmd, env, log, _beat), None
-                except Exception as exc:
-                    code, extra_err = -1, f"could not run the restart: {exc}"
+                stale_reruns, stale_files = 0, []
+                while True:
+                    started = _now()
+                    try:
+                        code, extra_err = run(cmd, env, log, _beat), None
+                    except Exception as exc:
+                        code, extra_err = -1, f"could not run the restart: {exc}"
+                    if code not in (EXIT_OK, EXIT_SLOW):
+                        break
+                    stale_files = sources_changed_since(started)
+                    if not stale_files:
+                        break
+                    if stale_reruns >= MAX_STALE_RERUNS:
+                        break
+                    stale_reruns += 1
+                    _log_note(log, f"STALE BUILD: {len(stale_files)}+ source file(s) changed after "
+                                   f"the restart started (e.g. {stale_files[0]}); the DLL may mix "
+                                   f"class layouts. Running a full restart again "
+                                   f"({stale_reruns}/{MAX_STALE_RERUNS}).")
             result, extra = _classify(code)
             if extra_err:
                 extra["error"] = extra_err
+            if cmd is not None:
+                if stale_reruns:
+                    extra["stale_reruns"] = stale_reruns
+                if stale_files and code in (EXIT_OK, EXIT_SLOW):
+                    result = "failed"
+                    extra["editor_up"] = True
+                    extra["error"] = (f"sources kept changing during {stale_reruns + 1} restarts "
+                                      f"(e.g. {stale_files[0]}): the DLL may mix class layouts "
+                                      f"(ClickUp 17tm467hhqf). Do NOT play on it; request a rebuild "
+                                      f"again once edits settle.")
             with _locked(project):
                 st = _load(project)
                 rr = st.get("runner") or {}
