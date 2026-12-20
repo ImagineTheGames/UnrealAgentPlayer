@@ -5775,9 +5775,12 @@ def _lease_inner(args) -> int:
             # teammate's `pie start` hold belongs to); anyone else frees only its OWN hold. It was
             # project-wide for every caller, so a bystander's `lease release` -- with the editor
             # too busy to answer the PIE check -- freed the holder's machine turn mid-session.
+            # An evicted note (`lease_evicted`) means the caller's lease was already voided, so it
+            # owns no project turn: it frees only its own hold, never another agent's (a restart
+            # evicted `highlight`, whose release then freed `carryjitter`'s machine turn).
             res["machine"] = _coord.release_machine(
                 agent=res["agent"], project=proj,
-                project_wide=bool(res.get("was_exclusive") or res.get("lease_evicted")))
+                project_wide=bool(res.get("was_exclusive")))
     elif cmd == "heartbeat":
         res = _coord.heartbeat(proj, agent=args.agent, task=_task_label(args))
         # ...and the machine hold that went with the lease. A `2p` session is driven through
