@@ -1518,6 +1518,49 @@ _CONSOLE_ALIASES = frozenset({"execconsole", "execute_console", "executeconsole"
                               "execconsolecommand", "consolecommand"})
 
 
+_HELPER_UNKNOWN_HINT = ("helper not found: use Class::Function; list them with `uap helpers` "
+                        "(a bare function name works when exactly one helper has it)")
+
+
+def _resolve_helper_name(name: str, helpers: list) -> tuple:
+    """Map a bare helper function name onto its full `Class::Function` name.
+
+    Returns (kind, value): ("full", name) when the name already has `::` or nothing matched
+    (the plugin decides), ("resolved", full) for exactly one match, ("ambiguous", [full, ...])
+    for several. Only the part after the last `::` is compared, exactly (case-sensitive) first,
+    then case-insensitively when the exact pass found nothing.
+    """
+    if "::" in name:
+        return "full", name
+    fulls = [str(h.get("name") or "") for h in helpers]
+    for fold in (False, True):
+        key = name.lower() if fold else name
+        hits = [f for f in fulls
+                if f and (f.rsplit("::", 1)[-1].lower() if fold else f.rsplit("::", 1)[-1]) == key]
+        if len(hits) == 1:
+            return "resolved", hits[0]
+        if hits:
+            return "ambiguous", sorted(hits)
+    return "full", name
+
+
+def _decorate_helper_unknown(result):
+    """Give the plugin's terse HELPER_UNKNOWN the same actionable text (older plugins say only
+    'helper not found'). Leaves every other result untouched."""
+    raw = result
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except ValueError:
+            return raw
+    if (isinstance(result, dict) and result.get("ok") is False
+            and isinstance(result.get("error"), dict)
+            and result["error"].get("code") == "HELPER_UNKNOWN"):
+        result["error"]["message"] = _HELPER_UNKNOWN_HINT
+        return result
+    return raw
+
+
 def _rc(args) -> int:
     """The raw UFUNCTION passthrough -- and the one verb whose parameters arrive as untyped
     shell text, so it is where a mistyped argument gets silently dropped by RemoteControl. It
@@ -1562,6 +1605,21 @@ def _rc(args) -> int:
             _emit({"ok": False, "error": net})
             return 1
 
+    if func == "CallTestHelper" and isinstance(params.get("Name"), str):
+        try:
+            kind, val = _resolve_helper_name(params["Name"], _helpers_payload(args.project))
+        except (AgentError, json.JSONDecodeError):
+            kind, val = "full", params["Name"]  # cannot list: send as given, plugin decides
+        if kind == "ambiguous":
+            _emit({"ok": False, "error": {
+                "code": "HELPER_AMBIGUOUS", "domain": "cli", "recoverable": True,
+                "message": (f"`{params['Name']}` matches {len(val)} helpers; use the full "
+                            "Class::Function name: " + ", ".join(val)),
+                "candidates": val}})
+            return 1
+        if kind == "resolved":
+            params["Name"] = val
+
     t0 = time.monotonic()
     body: dict = {"ok": True}
     twin = _RC_JSON_TWINS.get(func) if not params else None
@@ -1571,6 +1629,8 @@ def _rc(args) -> int:
             body["via"] = twin
         else:
             body["result"] = _rc_call(func, params, args.project)
+            if func == "CallTestHelper":
+                body["result"] = _decorate_helper_unknown(body["result"])
     except (AgentError, json.JSONDecodeError) as exc:
         body = _err(exc)
     if guessed and body.get("ok"):
