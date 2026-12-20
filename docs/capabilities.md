@@ -336,7 +336,7 @@ involved, and it does not wait on the editor lease or machine lock.
 - **Blank check:** a frame that is >=99.5% black or one flat colour fails the call and is not
   attached. A minimised window is refused (restore it; focus is not needed).
 - **Burst:** `--frames N --interval-ms M` (N <= 60) writes `<stem>_f01.png`...; the result reports
-  `changed_from_previous` per frame and warns when every frame is identical.
+  `changed_from_previous` per frame and warns when every frame is identical. Spacing is `frames[].offset_ms` (capture time since the first grab; `achieved_interval_ms` is the median gap, `requested_interval_ms` what you asked). File mtimes are NOT the spacing: every frame is captured first, then encoded and written afterwards. If one capture takes longer than the interval the result sets `warning_interval` ("achieved interval X ms > requested Y ms").
 
 ### `uap screenshot <abs.png>` with NO PIE: the LEVEL EDITOR viewport [17tm466fv84 / 17tm466ft2k]
 With no PIE running, `uap screenshot` captures the **level editor viewport**. The plugin
