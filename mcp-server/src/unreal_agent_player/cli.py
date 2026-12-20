@@ -1337,7 +1337,8 @@ def _rc_batch(args) -> int:
     """
     cmds = list(args.commands)
     for c in cmds:
-        net = _quit_console_refusal(str(c)) or _net_emulation_refusal(str(c), args.project, scan=False)
+        net = (_quit_console_refusal(str(c)) or _net_emulation_refusal(str(c), args.project, scan=False)
+               or _automation_pie_refusal(str(c), args.project, scan=False))
         if net:
             _emit({"ok": False, "error": net})
             return 1
@@ -1470,7 +1471,8 @@ def _rc(args) -> int:
 
     if func == "ExecuteConsoleCommand":
         net = (_quit_console_refusal(str(params.get("Command", "")))
-               or _net_emulation_refusal(str(params.get("Command", "")), args.project, scan=False))
+               or _net_emulation_refusal(str(params.get("Command", "")), args.project, scan=False)
+               or _automation_pie_refusal(str(params.get("Command", "")), args.project, scan=False))
         if net:
             _emit({"ok": False, "error": net})
             return 1
@@ -1672,6 +1674,7 @@ def _exec(args) -> int:
     from unreal_agent_player.tools import console as _console
     net = _console.NONE_WORLD_REFUSAL if _console.none_world_console_call(code) else None
     net = net or _net_emulation_refusal(code, args.project, scan=True)
+    net = net or _automation_pie_refusal(code, args.project, scan=True)
     if not net and not getattr(args, "unsafe_level_load", False)             and getattr(args, "level_guard", "refuse") != "warn":
         net = _exec_travel_refusal(code)
     if net:
@@ -4780,6 +4783,22 @@ def _net_emulation_refusal(text: str, project: str | None, *, scan: bool) -> str
     except (AgentError, json.JSONDecodeError):
         return None  # editor unreachable: nothing to crash, the real call will report that
     return _console.NET_EMULATION_REFUSAL if scan else _console.WORLD_COMMAND_REFUSAL
+
+
+def _automation_pie_refusal(text: str, project: str | None, *, scan: bool) -> str | None:
+    """Refusal for an `Automation RunTests ...` console command while PIE is live in the target
+    editor (Iris teardown crash 17tm467hhep). `scan` searches inside Python text. A standalone
+    -game target has no editor PIE, so it is never refused. Editor unreachable: not refused (the
+    real call reports that)."""
+    from unreal_agent_player.tools import console as _console
+    tgt = _RC_TARGET[0]
+    if tgt and tgt.get("role") == "game":
+        return None
+    hit = _console.AUTOMATION_SCAN_RE.search(text or "") if scan else _console.is_automation_run_command(text)
+    if not hit:
+        return None
+    in_pie, _how = _pie_state_for_lease(project)
+    return _console.AUTOMATION_PIE_REFUSAL if in_pie else None
 
 
 _LEVEL_OPEN_TIMEOUT = 180.0
