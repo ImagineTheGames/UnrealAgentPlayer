@@ -64,42 +64,33 @@ def _fa_direct(spec):
 
 
 def _fa_scan(spec, want):
-    # Same exact-then-partial rule as before, but names come from get_fname (no labels) first and
-    # the actor list is dropped before returning, so few transient wrappers outlive the call.
+    # Class-filtered lookup ONLY (no whole-Actor scan: it crashed python on stale component refs).
+    # Returns (hits, why); why names the class tried when nothing matched.
     exact, part, pool = [], [], None
     try:
         cls = _fa_actor_class(spec)
-        if cls is not None:
-            pool = _u.GameplayStatics.get_all_actors_of_class(_w, cls)
-            for a in pool:
-                if str(a.get_fname()).lower() == want:
-                    exact.append(a)
-            if not exact:
-                pool = None
-        if not exact:
-            pool = _u.GameplayStatics.get_all_actors_of_class(_w, _u.Actor)
-            for a in pool:
-                n = str(a.get_fname()).lower()
-                if n == want:
-                    exact.append(a)
-                elif want in n:
-                    part.append(a)
-            if not exact:
-                for a in pool:
-                    if a in part:
-                        continue
-                    try:
-                        lab = a.get_actor_label().lower()
-                    except Exception:
-                        continue
-                    if lab == want:
-                        exact.append(a)
-                    elif want in lab:
-                        part.append(a)
+        if cls is None:
+            return [], "actor %r not found: no exact object in the persistent level and no native class filter derivable from the name (class tried: none); whole-actor scan is disabled, pass the exact actor name" % spec
+        pool = _u.GameplayStatics.get_all_actors_of_class(_w, cls)
+        for a in pool:
+            n = str(a.get_fname()).lower()
+            if n == want:
+                exact.append(a)
+            elif want in n:
+                part.append(a)
         hits = exact or part
-        return [(h, h.get_name()) for h in hits]
+        if not hits:
+            return [], "actor %r not found by exact name or by class filter %s; whole-actor scan is disabled" % (spec, cls.__name__)
+        return [(h, h.get_name()) for h in hits], ""
     finally:
         del pool
+
+
+_FA_WHY = {}
+
+
+def _fa_fail(spec, amb):
+    return _FA_WHY.get(spec.lower()) or "actor %r matched %d actors: %s" % (spec, len(amb), amb)
 
 
 def _find_actor(spec):
@@ -110,8 +101,10 @@ def _find_actor(spec):
     if direct is not None:
         res = (direct, [])
     else:
-        hits = _fa_scan(spec, want)
+        hits, why = _fa_scan(spec, want)
         res = (hits[0][0], []) if len(hits) == 1 else (None, [n for _h, n in hits][:8])
+        if why:
+            _FA_WHY[want] = why
         del hits
     _FA_CACHE[want] = res
     return res
@@ -127,7 +120,7 @@ else:
     _an, _cn = (_spec.split(".", 1) + [""])[:2]
     _act, _amb = _find_actor(_an)
     if _act is None:
-        _emit({"ok": False, "error": "target actor %r matched %d actors: %s" % (_an, len(_amb), _amb)})
+        _emit({"ok": False, "error": _fa_fail(_an, _amb)})
     else:
         _tp = None
         _how = "actor location"
@@ -216,7 +209,7 @@ else:
         _spec, _cn = (_spec.split(".", 1) + [""])[:2]
         _act, _amb = _find_actor(_spec)
         if _act is None:
-            _emit({"ok": False, "error": "look-at actor %r matched %d actors: %s" % (_spec, len(_amb), _amb)})
+            _emit({"ok": False, "error": _fa_fail(_spec, _amb)})
         else:
             _tp = _act.get_actor_location()
             if _cn:

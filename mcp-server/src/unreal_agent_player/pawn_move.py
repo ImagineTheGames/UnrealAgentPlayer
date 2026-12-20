@@ -53,7 +53,7 @@ _TELEPORT = _HEAD + r'''    _dest = (__X__, __Y__, __Z__)
 
 _PLACE = _HEAD + r'''    _act, _amb = _find_actor("__ACTOR__")
     if _act is None:
-        _emit({"ok": False, "error": "actor %r matched %d actors: %s" % ("__ACTOR__", len(_amb), _amb)})
+        _emit({"ok": False, "error": _fa_fail("__ACTOR__", _amb)})
     else:
         import math as _m
         _al = _act.get_actor_location()
