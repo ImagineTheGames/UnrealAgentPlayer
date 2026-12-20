@@ -386,7 +386,15 @@ def _report_screenshot(args) -> int:
         return 2
     imaging.set_png_mode(bool(getattr(args, "png", False)))
     rel = s.add_screenshot(args.file, args.caption, keep_png=imaging.PNG_MODE)
-    _emit({"ok": rel is not None, "attached": rel, "file": args.file})
+    body = {"ok": rel is not None, "attached": rel, "file": args.file}
+    if rel is not None:
+        # A file attach has provenance=None; `report finish pass` downgrades a pass whose only
+        # screenshots are such attaches. Say so now, not at finish.
+        body["warning_provenance"] = (
+            "attached from disk, provenance=None: this will NOT count as pass proof and "
+            "`report finish pass` will downgrade to fail if it is the only screenshot. "
+            "Capture with `uap screenshot` during the run instead.")
+    _emit(body)
     return 0 if rel is not None else 1
 
 

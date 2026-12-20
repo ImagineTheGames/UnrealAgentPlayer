@@ -202,3 +202,22 @@ def test_screenshot_body_fails_with_reason_when_missing():
     assert b["ok"] is False
     assert b["exists"] is False
     assert "PIE" in b["error"]
+
+
+def test_report_screenshot_disk_attach_warns_no_provenance(monkeypatch, capsys, tmp_path):
+    import json
+    from types import SimpleNamespace
+    from unreal_agent_player import cli
+
+    class FakeSession:
+        def add_screenshot(self, path, caption, keep_png=False):
+            return "shots/0.jpg"
+
+    monkeypatch.setattr(cli, "_require_active", lambda agent=None: FakeSession())
+    args = SimpleNamespace(source=None, file=str(tmp_path / "a.jpg"), caption="", png=False,
+                           agent=None)
+    assert cli._report_screenshot(args) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert body["ok"] is True
+    assert "will NOT count as pass proof" in body["warning_provenance"]
+    assert "uap screenshot" in body["warning_provenance"]
