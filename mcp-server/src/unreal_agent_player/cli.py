@@ -768,6 +768,7 @@ _CLIENT: list = [None]
 # or read the UI of a game world. Anything else is not per-client and never gets the field.
 _CLIENT_VERBS = frozenset({
     "InjectKey", "InjectMouseMove", "InjectMouseButton", "SetMousePosition", "ClickMouse",
+    "ClickWorldWidget",
     "InjectAxis", "InjectGamepad", "InjectXRButton", "HoldKey", "HoldAxis", "ReleaseHeldInput",
     "GetHeldInput", "DumpViewportUI", "RunInputSequence", "GetInputSequenceLog",
     # The Slate key route [17tm467crcd]: the plugin checks that THIS client's viewport holds the
@@ -4158,11 +4159,53 @@ def _find_clickable(elements: list, label: str) -> dict | None:
     return subs[0] if subs else None
 
 
+_NEEDS_WORLD_CLICK = ("pressing a world-space (VR menu) widget with no headset: `click --world` needs "
+                      "the ClickWorldWidget verb [17tm467hjmt]")
+
+
+def _click_world(args) -> int:
+    """Press a WORLD-SPACE widget (a VR menu kiosk chip) on the flat pawn, in-engine.
+
+    `click` aims the 2D Slate viewport layer, so a UWidgetComponent menu is invisible to it
+    (hit=""). This verb has the plugin aim its own UWidgetInteractionComponent at the control
+    that reads LABEL and send the laser press/release -- the same route a trigger pull takes, no
+    headset, no OS input, no window focus. `--list` prints every addressable text first."""
+    t0 = time.monotonic()
+    action = "list" if args.list_world else ("hover" if args.hover else "click")
+    label = args.label or ""
+    if action != "list" and not label:
+        body = {"ok": False, "clicked": False, "error": "give the LABEL of the control (or --list)"}
+    elif _client_tag() == "all":
+        body = {"ok": False, "clicked": False,
+                "error": "--client all makes no sense for a click: name one client (--client 0 / 1)"}
+    elif action == "click" and _social.guarded_label(label):
+        # The social guard needs the on-screen frame to count seeded rows; a world-space
+        # widget has no such frame to check, so the guarded buttons are not pressed here.
+        body = {"ok": False, "clicked": False, "refused": "social-guard",
+                "error": f"{label!r} is a guarded social button; `click --world` cannot verify the "
+                         "seeded rows, so nothing was sent."}
+    else:
+        try:
+            params = {"Label": label, "Index": "" if args.index is None else str(args.index),
+                      "Action": action}
+            body = _rc_json("ClickWorldWidget", params, args.project, needs=_NEEDS_WORLD_CLICK)
+        except (AgentError, json.JSONDecodeError) as exc:
+            body = _err(exc)
+    _capture("click", {"label": label, "world": True}, body, int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body.get("ok") else 1
+
+
 def _click(args) -> int:
     """Click an on-screen UMG element by its visible text -- read-ui to find it, then inject a
     real mouse move+down+up at its position. The easy path that used to require composing
     read-ui + InjectMouse* by hand. (Clicks the element's reported position; a future read-ui
     center coord will improve precision for large widgets -- see docs/agent-discoverability.md.)"""
+    if getattr(args, "world", False):
+        return _click_world(args)
+    if not args.label:
+        _emit({"ok": False, "clicked": False, "error": "give the LABEL of the element to click"})
+        return 1
     t0 = time.monotonic()
     body: dict = {"ok": True, "label": args.label}
     if _client_tag() == "all":
@@ -6408,7 +6451,17 @@ def build_parser() -> argparse.ArgumentParser:
     stt.add_argument("group", help="unit | fps | gpu | draw | rhi")
     stt.set_defaults(func=_stat)
     cl = sub.add_parser("click", parents=[proj], help="click an on-screen UMG element by its text")
-    cl.add_argument("label", help="visible text of the element to click")
+    cl.add_argument("label", nargs="?", default=None, help="visible text of the element to click")
+    cl.add_argument("--world", action="store_true",
+                    help="press a WORLD-SPACE (VR menu / kiosk) widget instead of the 2D viewport "
+                         "layer: the plugin aims its own widget-interaction laser at LABEL and "
+                         "presses it, no headset needed. In-engine only")
+    cl.add_argument("--index", type=int, default=None,
+                    help="with --world: which match when several widgets read LABEL (the index "
+                         "`--world --list` prints)")
+    cl.add_argument("--hover", action="store_true", help="with --world: aim only, do not press")
+    cl.add_argument("--list", dest="list_world", action="store_true",
+                    help="with --world: list every addressable world-space text and exit")
     cl.add_argument("--seeded-ids", dest="seeded_ids", default=None, metavar="ID,ID",
                     help="REQUIRED to click Accept / Accept all / Decline all / Remove / Block on "
                          "a social screen (friends, requests, party, crew): every fake id your "

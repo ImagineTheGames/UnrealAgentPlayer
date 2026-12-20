@@ -141,6 +141,12 @@ public:
     UFUNCTION(BlueprintCallable, Category="Agent|Input")
     FString ClickMouse(EAgentMouseButton Button, FString X, FString Y, FString Client);
 
+    // Press a WORLD-SPACE widget (VR menu kiosk) with no headset: aims an own UWidgetInteractionComponent
+    // at the control reading Label and sends the laser press/release. Action: click (default) | hover | list.
+    // Index is a string so omitted != 0. See AgentWorldWidget.h. [17tm467hjmt]
+    UFUNCTION(BlueprintCallable, Category="Agent|Input")
+    FString ClickWorldWidget(FString Label, FString Index, FString Action, FString Client);
+
     // SlateUser: "" (or omitted) resolves the target Slate user automatically; "0"/"1"/... targets
     // one explicitly and REFUSES LOUDLY if Slate has no such user. It is a string because
     // RemoteControl zero-initialises the argument struct: an omitted int32 would arrive as 0,

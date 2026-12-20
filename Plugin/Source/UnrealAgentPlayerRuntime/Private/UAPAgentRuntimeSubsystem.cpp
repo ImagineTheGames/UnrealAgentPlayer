@@ -3,6 +3,7 @@
 #include "UnrealAgentPlayerRuntimeModule.h"
 #include "AgentActivity.h"
 #include "AgentInput.h"
+#include "AgentWorldWidget.h"
 #include "AgentLogCapture.h"
 #include "AgentHelperDiscovery.h"
 #include "AgentSampler.h"
@@ -208,6 +209,12 @@ FString UUAPAgentRuntimeSubsystem::ClickMouse(EAgentMouseButton Button, FString 
 {
     UAP_ACTIVITY(TEXT("click"), FString::Printf(TEXT("%s,%s"), *X, *Y));
     return FAgentInput::ForEachClientJson(Client, [&]() { return FAgentInput::ClickMouseJson(Button, X, Y); });
+}
+
+FString UUAP%s::ClickWorldWidget(FString Label, FString Index, FString Action, FString Client)
+{
+    UAP_ACTIVITY(TEXT("click-world"), Label);
+    return FAgentInput::ForEachClientJson(Client, [&]() { return FAgentWorldWidget::ClickJson(Label, Index, Action); });
 }
 
 bool UUAPAgentRuntimeSubsystem::InjectAxis(FString AxisName, float Value, FString SlateUser, FString Client)

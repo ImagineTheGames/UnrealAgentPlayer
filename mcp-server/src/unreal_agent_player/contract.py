@@ -106,6 +106,8 @@ PURPOSE = {
                         "viewport, which the OS cannot do (SetCursorPos is inert under capture)",
     "ClickMouse": "`input mouse click` / `click` -- a click stamped with a real position; the "
                   "legacy chain took its position from the pinned OS cursor and hit 0,0",
+    "ClickWorldWidget": "`click --world` -- pressing a world-space VR menu widget on the flat pawn "
+                        "(viewport clicks and the xr poses cannot reach it)",
     "SelectTab": "`tab` -- selecting a CommonUI tab",
     "NavigateUI": "`nav` -- Slate focus navigation",
     "CaptureViewportWithUI": "`screenshot` -- capturing the composited game+UMG frame",

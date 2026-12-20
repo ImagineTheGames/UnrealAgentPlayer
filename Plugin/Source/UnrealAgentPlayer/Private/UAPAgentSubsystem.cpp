@@ -23,6 +23,7 @@
 #include "Misc/OutputDevice.h"
 #include "AgentActivity.h"
 #include "AgentInput.h"
+#include "AgentWorldWidget.h"
 #include "AgentWorld.h"
 #include "Editor/EditorPerformanceSettings.h"
 #include "AgentLogCapture.h"
@@ -619,6 +620,12 @@ FString UUAPAgentSubsystem::ClickMouse(EAgentMouseButton Button, FString X, FStr
 {
     UAP_ACTIVITY(TEXT("click"), FString::Printf(TEXT("%s,%s"), *X, *Y));
     return FAgentInput::ForEachClientJson(Client, [&]() { return FAgentInput::ClickMouseJson(Button, X, Y); });
+}
+
+FString UUAP%s::ClickWorldWidget(FString Label, FString Index, FString Action, FString Client)
+{
+    UAP_ACTIVITY(TEXT("click-world"), Label);
+    return FAgentInput::ForEachClientJson(Client, [&]() { return FAgentWorldWidget::ClickJson(Label, Index, Action); });
 }
 
 bool UUAPAgentSubsystem::InjectAxis(FString AxisName, float Value, FString SlateUser, FString Client)
