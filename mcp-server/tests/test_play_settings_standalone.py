@@ -141,3 +141,11 @@ def test_plugin_forces_standalone_one_client_and_saves():
     assert "SetPlayNetMode(PIE_Standalone)" in body
     assert "SetPlayNumberOfClients(1)" in body
     assert "SaveConfig()" in body
+
+
+def test_plugin_clears_additional_server_game_options():
+    root = pathlib.Path(__file__).resolve().parents[2]
+    cpp = (root / "Plugin/Source/UnrealAgentPlayer/Private/UAPAgentSubsystem.cpp").read_text()
+    body = cpp.split("UUAPAgentSubsystem::RestorePIENetObject()")[1].split("namespace")[0]
+    assert "AdditionalServerGameOptions.Empty()" in body
+    assert "bHadOptions" in body.split("const bool bChanged")[1].split("if (bChanged)")[0]

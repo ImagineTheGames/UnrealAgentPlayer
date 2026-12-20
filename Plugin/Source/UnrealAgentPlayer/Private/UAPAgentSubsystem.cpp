@@ -381,12 +381,18 @@ TSharedRef<FJsonObject> UUAPAgentSubsystem::RestorePIENetObject()
     Settings->GetPlayNumberOfClients(CurClients);
     Settings->GetRunUnderOneProcess(bCurOne);
     const bool bOneTarget = bHasSavedPIENet ? bSavedPIEOneProcess : bCurOne;
-    const bool bChanged = CurMode != PIE_Standalone || CurClients != 1 || bCurOne != bOneTarget;
+    // AdditionalServerGameOptions (e.g. ?Mode=PlayerJanitor?DetentionSec=180) is part of the same
+    // test layout: scripts leave it behind and the next agent's listen-server PIE starts in the
+    // wrong mode. The baseline is empty.
+    const bool bHadOptions = !Settings->AdditionalServerGameOptions.IsEmpty();
+    const bool bChanged = CurMode != PIE_Standalone || CurClients != 1 || bCurOne != bOneTarget
+        || bHadOptions;
     if (bChanged)
     {
         Settings->SetPlayNetMode(PIE_Standalone);
         Settings->SetPlayNumberOfClients(1);
         Settings->SetRunUnderOneProcess(bOneTarget);
+        Settings->AdditionalServerGameOptions.Empty();
         Settings->SaveConfig();
         UE_LOG(LogUAP, Log, TEXT("PIE play settings restored to Standalone / 1 client (was %s / %d clients)."),
                *UAPPIENetName(static_cast<int32>(CurMode)), CurClients);
