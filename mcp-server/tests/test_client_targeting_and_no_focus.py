@@ -198,6 +198,9 @@ def test_a_click_takes_the_pointer_capture_back_from_the_game_viewport():
     cpp = _plugin("UnrealAgentPlayerRuntime/Private/AgentInput.cpp")
     assert "UAPViewportHoldsPointerCapture" in cpp
     assert 'FName(TEXT("SViewport"))' in cpp
+    # flat PIE window viewport is an SPIEViewport subclass; exact SViewport compare missed it [17tm467gg29]
+    assert 'FName(TEXT("SPIEViewport"))' in cpp
+    assert "UAPIsGameViewportWidgetType(P.Widgets.Last().Widget->GetType())" in cpp
     body = cpp[cpp.index("bool FAgentInput::InjectMouseButtonAt"):]
     body = body[:body.index("FString FAgentInput::DescribeWidgetsAt")]
     assert "bViewportCaptured" in body
