@@ -111,88 +111,97 @@ def _find_actor(spec):
 '''
 
 _REACH = r'''
-_hand = "__HAND__"
-_spec = "__TARGET__"
-_off = __OFFSET__
-if _pawn is None:
-    _emit({"ok": False, "error": "client has no controlled pawn (no PIE, or the VR pawn is not possessed)"})
-else:
+def _reach_main(_hand, _spec, _off):
+    # EVERY unreal wrapper (actor, component, struct) lives in THIS frame, so refcounting frees them
+    # all the moment it returns, on the game thread, before the exec wrapper's gc.collect() runs.
+    # At module level they used to sit in the exec namespace, a reference cycle once any helper def
+    # existed, and were torn down inside the nested cyclic collect: two editor crashes in
+    # python311 (EXCEPTION_ACCESS_VIOLATION, no game frames, 2026-12-21). Only plain
+    # floats / strings leave this function.
+    if _pawn is None:
+        return {"ok": False, "error": "client has no controlled pawn (no PIE, or the VR pawn is not possessed)"}
     _an, _cn = (_spec.split(".", 1) + [""])[:2]
     _act, _amb = _find_actor(_an)
     if _act is None:
-        _emit({"ok": False, "error": _fa_fail(_an, _amb)})
+        return {"ok": False, "error": _fa_fail(_an, _amb)}
+    _tp = None
+    _how = "actor location"
+    _comp = None
+    if _cn:
+        for _c in _act.get_components_by_class(_u.SceneComponent):
+            if _c.get_name().lower() == _cn.lower():
+                _comp = _c
+                break
+        if _comp is None:
+            return {"ok": False, "error": "actor %s has no component %r" % (_act.get_name(), _cn)}
     else:
-        _tp = None
-        _how = "actor location"
-        _root = _act.get_component_by_class(_u.SceneComponent) if not _cn else None
-        _comp = None
-        if _cn:
-            for _c in _act.get_components_by_class(_u.SceneComponent):
-                if _c.get_name().lower() == _cn.lower():
-                    _comp = _c
+        _comp = _act.get_component_by_class(_u.PrimitiveComponent)
+    if _comp is not None:
+        try:
+            for _s in _comp.get_all_socket_names():
+                if any(k in str(_s).lower() for k in ("grip", "hand", "grab")):
+                    _tp = _v(_comp.get_socket_location(_s))
+                    _how = "socket " + str(_s)
                     break
-            if _comp is None:
-                _emit({"ok": False, "error": "actor %s has no component %r" % (_act.get_name(), _cn)})
-        else:
-            _comp = _act.get_component_by_class(_u.PrimitiveComponent)
-        if not (_cn and _comp is None):
-            if _comp is not None:
-                try:
-                    for _s in _comp.get_all_socket_names():
-                        if any(k in str(_s).lower() for k in ("grip", "hand", "grab")):
-                            _tp = _comp.get_socket_location(_s)
-                            _how = "socket " + str(_s)
-                            break
-                except Exception:
-                    pass
-            if _tp is None and _cn and _comp is not None:
-                _tp = _u.SystemLibrary.get_component_bounds(_comp)[0]
-                _how = "component bounds centre"
-            if _off is not None:
-                _btf = _comp.get_world_transform() if _comp is not None else _act.get_actor_transform()
-                _tp = _u.MathLibrary.transform_location(_btf, _u.Vector(_off[0], _off[1], _off[2]))
-                _how = "component local offset %s" % (_off,)
-            if _tp is None:
-                _tp = _act.get_actor_location()
-            _ctrl = None
-            _names = []
-            for _c in _pawn.get_components_by_class(_u.SceneComponent):
-                if _cname(_c) == "GripMotionControllerComponent":
-                    _names.append(_c.get_name())
-                    if _hand in _c.get_name().lower() and "aim" not in _c.get_name().lower():
-                        _ctrl = _c
-            if _ctrl is None:
-                _emit({"ok": False, "error": "no %s GripMotionControllerComponent on pawn %s (found %s)" % (_hand, _pawn.get_name(), _names)})
-            else:
-                _grab, _rad, _gname = _ctrl, 0.0, _ctrl.get_name()
-                for _c in _ctrl.get_children_components(True):
-                    if "SphereComponent" in _cname(_c) and "grab" in _c.get_name().lower():
-                        _grab, _gname = _c, _c.get_name()
-                        try:
-                            _rad = float(_c.get_editor_property("sphere_radius"))
-                        except Exception:
-                            pass
-                        break
-                _par = _ctrl.get_attach_parent()
-                _ptf = _par.get_world_transform() if _par else _u.Transform()
-                _gp = _grab.get_world_transform().translation
-                _ti = _u.MathLibrary.inverse_transform_location
-                _t1, _g1 = _ti(_ptf, _tp), _ti(_ptf, _gp)
-                _rl = _ctrl.relative_location
-                _rr = _ctrl.relative_rotation
-                _emit({"ok": True, "actor": _act.get_name(), "target_how": _how, "target": _v(_tp),
-                       "grab": _v(_gp), "grab_component": _gname, "grab_radius": _rad,
-                       "controller": _ctrl.get_name(),
-                       "delta_tracking": [_t1.x - _g1.x, _t1.y - _g1.y, _t1.z - _g1.z],
-                       "ctrl_rel_loc": _v(_rl), "ctrl_rel_rot": [_rr.pitch, _rr.yaw, _rr.roll]})
+        except Exception:
+            pass
+    if _tp is None and _cn and _comp is not None:
+        _tp = _v(_u.SystemLibrary.get_component_bounds(_comp)[0])
+        _how = "component bounds centre"
+    if _off is not None:
+        _btf = _comp.get_world_transform() if _comp is not None else _act.get_actor_transform()
+        _tp = _v(_u.MathLibrary.transform_location(_btf, _u.Vector(_off[0], _off[1], _off[2])))
+        _how = "component local offset %s" % (_off,)
+    if _tp is None:
+        _tp = _v(_act.get_actor_location())
+    _actor_name = _act.get_name()
+    _ctrl = None
+    _names = []
+    for _c in _pawn.get_components_by_class(_u.SceneComponent):
+        if _cname(_c) == "GripMotionControllerComponent":
+            _names.append(_c.get_name())
+            if _hand in _c.get_name().lower() and "aim" not in _c.get_name().lower():
+                _ctrl = _c
+    if _ctrl is None:
+        return {"ok": False, "error": "no %s GripMotionControllerComponent on pawn %s (found %s)" % (_hand, _pawn.get_name(), _names)}
+    _grab, _rad, _gname = _ctrl, 0.0, _ctrl.get_name()
+    for _c in _ctrl.get_children_components(True):
+        if "SphereComponent" in _cname(_c) and "grab" in _c.get_name().lower():
+            _grab, _gname = _c, _c.get_name()
+            try:
+                _rad = float(_c.get_editor_property("sphere_radius"))
+            except Exception:
+                pass
+            break
+    _par = _ctrl.get_attach_parent()
+    _ptf = _par.get_world_transform() if _par else _u.Transform()
+    _gp = _v(_grab.get_world_transform().translation)
+    _t1 = _v(_u.MathLibrary.inverse_transform_location(_ptf, _u.Vector(_tp[0], _tp[1], _tp[2])))
+    _g1 = _v(_u.MathLibrary.inverse_transform_location(_ptf, _u.Vector(_gp[0], _gp[1], _gp[2])))
+    _rl = _v(_ctrl.relative_location)
+    _rr = _ctrl.relative_rotation
+    _rot = [float(_rr.pitch), float(_rr.yaw), float(_rr.roll)]
+    return {"ok": True, "actor": _actor_name, "target_how": _how, "target": _tp,
+            "grab": _gp, "grab_component": _gname, "grab_radius": _rad,
+            "controller": str(_ctrl.get_name()),
+            "delta_tracking": [_t1[0] - _g1[0], _t1[1] - _g1[1], _t1[2] - _g1[2]],
+            "ctrl_rel_loc": _rl, "ctrl_rel_rot": _rot}
+
+
+_hand = "__HAND__"
+_spec = "__TARGET__"
+_off = __OFFSET__
+_emit(_reach_main(_hand, _spec, _off))
+_FA_CACHE.clear()
+_FA_WHY.clear()
+_pawn = _pc = _w = None
 '''
 
 _LOOK = r'''
-_spec = "__TARGET__"
-_eye = __EYE__
-if _pawn is None:
-    _emit({"ok": False, "error": "client has no controlled pawn (no PIE, or the VR pawn is not possessed)"})
-else:
+def _look_main(_spec, _eye):
+    # Same rule as _reach_main: wrappers stay in this frame, only plain values leave it.
+    if _pawn is None:
+        return {"ok": False, "error": "client has no controlled pawn (no PIE, or the VR pawn is not possessed)"}
     _cam = None
     for _c in _pawn.get_components_by_class(_u.SceneComponent):
         if "camera" in _cname(_c).lower() and "replicated" in _c.get_name().lower():
@@ -201,25 +210,30 @@ else:
         for _c in _pawn.get_components_by_class(_u.SceneComponent):
             if "camera" in _cname(_c).lower():
                 _cam = _c
-    _par = _cam.get_attach_parent() if _cam else None
-    _prot = _pawn.get_actor_rotation()
+    _prot_yaw = float(_pawn.get_actor_rotation().yaw)
     if not _spec:
-        _emit({"ok": True, "pitch": 0.0, "yaw": 0.0, "target": None})
-    else:
-        _spec, _cn = (_spec.split(".", 1) + [""])[:2]
-        _act, _amb = _find_actor(_spec)
-        if _act is None:
-            _emit({"ok": False, "error": _fa_fail(_spec, _amb)})
-        else:
-            _tp = _act.get_actor_location()
-            if _cn:
-                for _c in _act.get_components_by_class(_u.SceneComponent):
-                    if _c.get_name().lower() == _cn.lower():
-                        _tp = _c.get_world_transform().translation
-            _eyew = _cam.get_world_transform().translation
-            _lr = _u.MathLibrary.find_look_at_rotation(_eyew, _tp)
-            _yaw = (_lr.yaw - _prot.yaw + 180.0) % 360.0 - 180.0
-            _emit({"ok": True, "pitch": _lr.pitch, "yaw": _yaw, "target": _v(_tp), "actor": _act.get_name()})
+        return {"ok": True, "pitch": 0.0, "yaw": 0.0, "target": None}
+    _spec, _cn = (_spec.split(".", 1) + [""])[:2]
+    _act, _amb = _find_actor(_spec)
+    if _act is None:
+        return {"ok": False, "error": _fa_fail(_spec, _amb)}
+    _tp = _v(_act.get_actor_location())
+    if _cn:
+        for _c in _act.get_components_by_class(_u.SceneComponent):
+            if _c.get_name().lower() == _cn.lower():
+                _tp = _v(_c.get_world_transform().translation)
+    _eyew = _cam.get_world_transform().translation
+    _lr = _u.MathLibrary.find_look_at_rotation(_eyew, _u.Vector(_tp[0], _tp[1], _tp[2]))
+    _yaw = (float(_lr.yaw) - _prot_yaw + 180.0) % 360.0 - 180.0
+    return {"ok": True, "pitch": float(_lr.pitch), "yaw": _yaw, "target": _tp, "actor": _act.get_name()}
+
+
+_spec = "__TARGET__"
+_eye = __EYE__
+_emit(_look_main(_spec, _eye))
+_FA_CACHE.clear()
+_FA_WHY.clear()
+_pawn = _pc = _w = None
 '''
 
 
