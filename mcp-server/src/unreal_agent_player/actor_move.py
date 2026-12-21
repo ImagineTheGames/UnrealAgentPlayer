@@ -51,64 +51,68 @@ def _lookup(spec):
 '''
 
 _TELEPORT = r'''
-_spec = "__ACTOR__"
-_dx, _dy, _dz = __X__, __Y__, __Z__
-_yv = [__YAW__]
-_all = __ALL__
-if "UEDPIE" not in _w.get_outer().get_name():
-    _emit({"ok": False, "error": "refusing: world %s is not a PIE world (start PIE first)" % _w.get_outer().get_name()})
-else:
+def _actor_main(_spec, _dx, _dy, _dz, _yv, _all):
+    # EVERY unreal wrapper (actors, vectors, rotators, the world's outer) lives in THIS frame, so
+    # refcounting frees them when it returns, before the exec wrapper's gc.collect() runs. At module
+    # level they sat in the exec namespace and were torn down inside the nested cyclic collect (the
+    # editor crash `uap xr reach` hit in python311, 2026-12-21). Only plain values leave it.
+    if "UEDPIE" not in _w.get_outer().get_name():
+        return {"ok": False, "error": "refusing: world %s is not a PIE world (start PIE first)" % _w.get_outer().get_name()}
     _hits = _lookup(_spec)
     if not _hits:
-        _emit({"ok": False, "error": "no actor matches %r (name, label or class) in world %s" % (_spec, _w.get_name())})
-    elif len(_hits) > 1 and not _all:
-        _emit({"ok": False, "error": "actor %r matched %d actors (pass --all to move every one): %s"
-               % (_spec, len(_hits), [_h.get_name() for _h in _hits][:8])})
-    else:
-        _res = []
-        for _act in _hits:
-            _from = _act.get_actor_location()
-            _dest = _u.Vector(_from.x if _dx is None else _dx, _from.y if _dy is None else _dy,
-                              _from.z if _dz is None else _dz)
-            _yaw = _act.get_actor_rotation().yaw if _yv[0] is None else _yv[0]
-            _rot = _act.get_actor_rotation()
-            _ok = _act.teleport(_dest, _u.Rotator(_rot.roll, _rot.pitch, _yaw))
-            _stopped = []
-            if _ok:
+        return {"ok": False, "error": "no actor matches %r (name, label or class) in world %s" % (_spec, _w.get_name())}
+    if len(_hits) > 1 and not _all:
+        return {"ok": False, "error": "actor %r matched %d actors (pass --all to move every one): %s"
+                % (_spec, len(_hits), [_h.get_name() for _h in _hits][:8])}
+    _res = []
+    for _act in _hits:
+        _from = _act.get_actor_location()
+        _dest = _u.Vector(_from.x if _dx is None else _dx, _from.y if _dy is None else _dy,
+                          _from.z if _dz is None else _dz)
+        _yaw = _act.get_actor_rotation().yaw if _yv[0] is None else _yv[0]
+        _rot = _act.get_actor_rotation()
+        _ok = _act.teleport(_dest, _u.Rotator(_rot.roll, _rot.pitch, _yaw))
+        _stopped = []
+        if _ok:
+            try:
+                _ctl = _act.get_controller()
+            except Exception:
+                _ctl = None
+            if _ctl is not None:
                 try:
-                    _ctl = _act.get_controller()
+                    _ctl.stop_movement()
+                    _stopped.append("controller.stop_movement")
                 except Exception:
-                    _ctl = None
-                if _ctl is not None:
-                    try:
-                        _ctl.stop_movement()
-                        _stopped.append("controller.stop_movement")
-                    except Exception:
-                        pass
+                    pass
+            try:
+                _mc = _act.get_component_by_class(_u.MovementComponent)
+            except Exception:
+                _mc = None
+            if _mc is not None:
                 try:
-                    _mc = _act.get_component_by_class(_u.MovementComponent)
+                    _mc.stop_movement_immediately()
+                    _stopped.append("stop_movement_immediately")
                 except Exception:
-                    _mc = None
-                if _mc is not None:
-                    try:
-                        _mc.stop_movement_immediately()
-                        _stopped.append("stop_movement_immediately")
-                    except Exception:
-                        pass
-            _to = _act.get_actor_location()
-            _u.log("uap actor: %s %s -> %s yaw %.1f ok=%s world=%s stopped=%s" % (
-                _act.get_name(), _v(_from), _v(_to), _yaw, _ok, _w.get_name(), _stopped))
-            _res.append({"actor": _act.get_name(), "class": _cname(_act), "from": _v(_from), "to": _v(_to),
-                         "ok": bool(_ok), "stopped": _stopped})
-        _bad = [_r["actor"] for _r in _res if not _r["ok"]]
-        _emit({"ok": not _bad, "world": _w.get_name(), "moved": _res, "to": _res[0]["to"], "from": _res[0]["from"],
-               "yaw": _yv[0],
-               "error": None if not _bad else "K2_TeleportTo returned false (blocked at the destination?): %s" % _bad})
+                    pass
+        _to = _act.get_actor_location()
+        _u.log("uap actor: %s %s -> %s yaw %.1f ok=%s world=%s stopped=%s" % (
+            _act.get_name(), _v(_from), _v(_to), _yaw, _ok, _w.get_name(), _stopped))
+        _res.append({"actor": _act.get_name(), "class": _cname(_act), "from": _v(_from), "to": _v(_to),
+                     "ok": bool(_ok), "stopped": _stopped})
+    _bad = [_r["actor"] for _r in _res if not _r["ok"]]
+    return {"ok": not _bad, "world": _w.get_name(), "moved": _res, "to": _res[0]["to"], "from": _res[0]["from"],
+            "yaw": _yv[0],
+            "error": None if not _bad else "K2_TeleportTo returned false (blocked at the destination?): %s" % _bad}
 
-# Drop every actor / world reference before returning: none may outlive the probe in the shared
-# remote-exec namespace (stale wrappers crashed the editor on level teardown, 17tm467hj4r).
-_hits = _act = _ctl = _mc = _w = _pc = _pawn = None
-_res = _from = _to = _rot = _dest = None
+
+try:
+    _emit(_actor_main("__ACTOR__", __X__, __Y__, __Z__, [__YAW__], __ALL__))
+finally:
+    # Nothing unreal may outlive the probe in the shared remote-exec namespace (stale wrappers
+    # crashed the editor on level teardown, 17tm467hj4r).
+    _FA_CACHE.clear()
+    _FA_WHY.clear()
+    _pawn = _pc = _w = None
 '''
 
 
