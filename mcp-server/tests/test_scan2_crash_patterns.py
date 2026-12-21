@@ -30,7 +30,7 @@ def test_teleport_probe_has_no_whole_actor_scan_and_clears_refs():
     # parts must not.
     assert "get_all_actors_of_class(_w, _u.Actor)" not in actor_move._TELEPORT + actor_move._LOOKUP
     assert "find_object" in code and "_lookup(" in code
-    assert "_hits = _act = _ctl = _mc = _w = _pc = _pawn = None" in code
+    assert "def _actor_main(" in code and "_pawn = _pc = _w = None" in code  # function-scoped + finally clear
 
 
 def _fake_unreal(n_actors):
