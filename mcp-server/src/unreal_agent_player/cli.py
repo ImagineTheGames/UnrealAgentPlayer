@@ -3419,6 +3419,28 @@ def _reach_probe(args, offset, is_game: bool) -> dict:
 
 
 _REACH_SETTLE_S = 0.4
+_REACH_STALL_CM = 1.0  # a correction that moves the grab sphere less than this did not land
+_REACH_STABLE_CM = 0.5  # two reads this close = the hand has stopped moving
+_REACH_MAX_POLLS = 6
+
+
+def _vdist(a, b) -> float:
+    return sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
+
+
+def _reach_settled_probe(args, offset, is_game: bool) -> dict:
+    """Probe after a pose, repeating until two consecutive reads agree (the hand has stopped)."""
+    time.sleep(_REACH_SETTLE_S)
+    probe = _reach_probe(args, offset, is_game)
+    for _ in range(_REACH_MAX_POLLS):
+        if not probe.get("ok"):
+            return probe
+        time.sleep(_REACH_SETTLE_S / 2)
+        nxt = _reach_probe(args, offset, is_game)
+        if not nxt.get("ok") or _vdist(nxt["grab"], probe["grab"]) <= _REACH_STABLE_CM:
+            return nxt
+        probe = nxt
+    return probe
 
 
 def _reach_offset(args) -> tuple[float, float, float] | None:
@@ -3456,14 +3478,17 @@ def _xr_reach(args) -> int:
             pose = list(probe["ctrl_rel_loc"])
             rot = _xr_rotation(args) if getattr(args, "rotation", None) else probe["ctrl_rel_rot"]
             tried = 0
+            stalls = 0
+            stall_note = None
             while True:
-                dist = sum(c * c for c in (a - b for a, b in zip(probe["target"], probe["grab"]))) ** 0.5
+                dist = _vdist(probe["target"], probe["grab"])
                 done = dist <= args.tolerance
                 if tried and (done or tried >= args.iterations):
                     break
                 if not tried and done and getattr(args, "rotation", None) is None:
                     break
-                pose = [p + d for p, d in zip(pose, probe["delta_tracking"])]
+                step = list(probe["delta_tracking"])
+                pose = [p + d for p, d in zip(pose, step)]
                 ok = _rc_call("InjectXRControllerPose",
                               {"Hand": hand,
                                "Position": {"X": pose[0], "Y": pose[1], "Z": pose[2]},
@@ -3474,11 +3499,28 @@ def _xr_reach(args) -> int:
                                  "(no such PIE client, or the agent motion controller is missing)"})
                     break
                 tried += 1
-                time.sleep(_REACH_SETTLE_S)
-                probe = _reach_probe(args, offset, is_game)
+                before = probe["grab"]
+                # Read the grab sphere only once it has STOPPED moving: the hand follows the pose
+                # with lag, and a mid-flight read makes the next correction add the part of the
+                # last one that has not landed yet (integrator wind-up: the pose drifts).
+                probe = _reach_settled_probe(args, offset, is_game)
                 if not probe.get("ok"):
                     body.update({"ok": False, "error": probe.get("error", "probe failed")})
                     break
+                moved = _vdist(before, probe["grab"])
+                if dist > 2 * args.tolerance and moved < _REACH_STALL_CM:
+                    # Commanded a move, the sphere did not. Undo the step so the reported pose is
+                    # not a wound-up number, and stop after two such rounds.
+                    pose = [p - d for p, d in zip(pose, step)]
+                    stalls += 1
+                    if stalls >= 2:
+                        stall_note = (f"the grab sphere moved {moved:.1f} cm after the pose was moved "
+                                      f"{_vdist([0, 0, 0], step):.1f} cm (twice): the hand is not following "
+                                      "InjectXRControllerPose (flat pawn: use a VR pawn / --mode vr; or the "
+                                      "hand is blocked by collision), so something is clamping the hand.")
+                        break
+                else:
+                    stalls = 0
             if body["ok"]:
                 dist = sum(c * c for c in (a - b for a, b in zip(probe["target"], probe["grab"]))) ** 0.5
                 body.update({"distance_cm": round(dist, 2), "reached": dist <= args.tolerance,
@@ -3494,7 +3536,7 @@ def _xr_reach(args) -> int:
                     body["ok"] = False
                     body["error"] = (f"grab sphere is still {dist:.1f} cm from the target after "
                                      f"{tried} correction(s) (tolerance {args.tolerance} cm): "
-                                     "something is clamping the hand (arm reach / collision).")
+                                     + (stall_note or "something is clamping the hand (arm reach / collision)."))
     except (AgentError, json.JSONDecodeError, ValueError) as exc:
         body = _err(exc) if isinstance(exc, AgentError) else {"ok": False, "error": str(exc)}
     _capture("xr:reach", {"hand": args.hand, "target": args.target}, body,
