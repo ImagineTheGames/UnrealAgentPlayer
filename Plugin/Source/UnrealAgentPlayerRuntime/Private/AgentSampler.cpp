@@ -12,6 +12,8 @@
 #include "GameFramework/PlayerController.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Components/SceneComponent.h"
+#include "Components/PrimitiveComponent.h"
+#include "PhysicsEngine/BodyInstance.h"
 #include "HAL/PlatformTime.h"
 #include "JsonObjectConverter.h"
 #include "Serialization/JsonSerializer.h"
@@ -76,8 +78,9 @@ namespace
         return MakeShared<FJsonValueObject>(O);
     }
 
-    /** Computed leaf values that are not plain FProperties but are what tests actually measure. */
-    bool UAPComputedValue(UObject* Obj, const FString& Name, TSharedPtr<FJsonValue>& Out)
+    /** Computed leaf values that are not plain FProperties but are what tests actually measure.
+     *  Returns true when the name was handled; a handled read that failed leaves OutError non-empty. */
+    bool UAPComputedValue(UObject* Obj, const FString& Name, TSharedPtr<FJsonValue>& Out, FString& OutError)
     {
         AActor* Actor = Cast<AActor>(Obj);
         USceneComponent* Comp = Cast<USceneComponent>(Obj);
@@ -99,6 +102,21 @@ namespace
         }
         if (Name == TEXT("Velocity"))
         {
+            // AActor::GetVelocity / GetComponentVelocity are never filled while the root simulates
+            // physics, so they read zero. Read the physics body instead.
+            UPrimitiveComponent* Prim = Actor ? Cast<UPrimitiveComponent>(Actor->GetRootComponent())
+                                              : Cast<UPrimitiveComponent>(Comp);
+            if (Prim && Prim->IsSimulatingPhysics())
+            {
+                const FBodyInstance* Body = Prim->GetBodyInstance();
+                if (!Body || !Body->IsValidBodyInstance())
+                {
+                    OutError = TEXT("no readable velocity: component simulates physics but has no valid body");
+                    return true;
+                }
+                Out = UAPVector(Prim->GetPhysicsLinearVelocity(NAME_None));
+                return true;
+            }
             const FVector V = Actor ? Actor->GetVelocity() : Comp->GetComponentVelocity();
             Out = UAPVector(V);
             return true;
@@ -175,7 +193,7 @@ namespace
             void* Container = CurObj ? (void*)CurObj : StructMem;
             if (!Owner || !Container) { OutError = TEXT("property path walked off the end"); return false; }
 
-            if (bLast && CurObj && UAPComputedValue(CurObj, Seg, Out)) { return true; }
+            if (bLast && CurObj && UAPComputedValue(CurObj, Seg, Out, OutError)) { return OutError.IsEmpty(); }
 
             FProperty* Prop = Owner->FindPropertyByName(FName(*Seg));
             if (!Prop && CurObj)

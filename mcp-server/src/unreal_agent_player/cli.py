@@ -5631,6 +5631,7 @@ SAMPLING + LOGS (sub-second truth; a ~1s exec round-trip cannot see judder or a 
               | PlayerCameraManager
       property: dot path (CharacterMovement.Velocity) or a computed leaf
               (WorldLocation|WorldRotation|WorldScale|WorldTransform|ForwardVector|Velocity)
+              Velocity reads the physics body when the root simulates physics.
   uap sample read [--summary]          read the series (use with `sample start --no-wait`)
   uap sample start ... --name pawn --no-wait      SEVERAL series at once: name each one
   uap sample start ... --name fps  --no-wait      (no --name = one unnamed series, as before)
@@ -6796,7 +6797,7 @@ def build_parser() -> argparse.ArgumentParser:
                                     "or PlayerPawn / PlayerController / PlayerCameraManager")
     sst.add_argument("property", help="dot path, e.g. CharacterMovement.Velocity, or a computed "
                                       "leaf: WorldLocation|WorldRotation|WorldScale|"
-                                      "WorldTransform|ForwardVector|Velocity")
+                                      "WorldTransform|ForwardVector|Velocity (physics body when simulating)")
     sst.add_argument("--seconds", type=float, default=2.0)
     sst.add_argument("--max-samples", dest="max_samples", type=int, default=5000)
     sst.add_argument("--no-wait", dest="no_wait", action="store_true",
