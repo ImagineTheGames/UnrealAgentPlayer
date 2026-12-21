@@ -23,6 +23,11 @@ from unreal_agent_player import social_guard as _social
 from unreal_agent_player import throttle as _throttle
 from unreal_agent_player import vr_simulator as _vr_sim
 from unreal_agent_player.errors import AgentError, ErrorCode
+from unreal_agent_player.nav_guard import (
+    EXEC_NAV_ALIAS_RE as _EXEC_NAV_ALIAS_RE,
+    EXEC_NAV_STATIC_RE as _EXEC_NAV_STATIC_RE,
+    nav_refusal_message,
+)
 from unreal_agent_player.reporting import session as sess
 
 
@@ -5038,15 +5043,6 @@ def _exec_pie_write_refusal(code: str, client_tag: str = "", allowlisted: bool =
 # and UNavigationSystemV1::GetWorld ensures on its CDO (`!HasAnyFlags(RF_ClassDefaultObject)`,
 # NavigationSystem.h:293) -> crash report + editor incident (2026-11-23, jobs e0072e28 / 022041e5).
 # Passing a PIE world does NOT help. The no-world spelling is refused even with no PIE (always wrong).
-from unreal_agent_player.nav_guard import (
-    EXEC_NAV_ALIAS_RE as _EXEC_NAV_ALIAS_RE,
-)
-from unreal_agent_player.nav_guard import (
-    EXEC_NAV_STATIC_RE as _EXEC_NAV_STATIC_RE,
-)
-from unreal_agent_player.nav_guard import (
-    nav_refusal_message,
-)
 
 _EXEC_NAV_NOWORLD_RE = re.compile(r"\bNavigationSystemV1\s*\.\s*[A-Za-z_]\w*\s*\(\s*(?:\)|None\b|,)")
 

@@ -3,7 +3,9 @@ import webbrowser
 import pytest
 
 from unreal_agent_player import cli
+from tests._rebuild_fakes import Clock
 from unreal_agent_player import coordination as _coordination
+from unreal_agent_player import rebuild_broker as rb
 from unreal_agent_player.reporting import viewer
 
 
@@ -124,3 +126,32 @@ def _no_busy_gate(monkeypatch):
 def _isolated_launch_registry(tmp_path_factory, monkeypatch):
     """--instance <name> reads the launch registry for ownership; never the developer's real one."""
     monkeypatch.setenv("SOVR_LAUNCH_REGISTRY", str(tmp_path_factory.mktemp("launch-registry")))
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    c = Clock()
+    monkeypatch.setattr(rb, "_now", c.now)
+    monkeypatch.setattr(rb, "_sleep", c.sleep)
+    monkeypatch.setattr(rb, "SERVE_POLL", 60.0)      # fewer fake-clock iterations, same logic
+    return c
+
+
+@pytest.fixture
+def proj_root(tmp_path, monkeypatch):
+    """A project root with a Restart-Editor.ps1, pinned like uap.ps1 pins it."""
+    root = tmp_path / "Proj"
+    (root / "Saved" / "Logs").mkdir(parents=True)
+    (root / "Restart-Editor.ps1").write_text("# never run by these tests\n", encoding="utf-8")
+    monkeypatch.setenv("UAP_UPROJECT", str(root / "BrokerProj.uproject"))
+    monkeypatch.delenv("UAP_REBUILD_COMMAND", raising=False)
+    monkeypatch.delenv("UAP_REBUILD_WINDOW", raising=False)
+    monkeypatch.delenv("UAP_REBUILD_RETRY", raising=False)
+    return root
+
+
+@pytest.fixture
+def spawns(monkeypatch):
+    calls = []
+    monkeypatch.setattr(rb, "spawn_runner", lambda project: calls.append(project) or 4242)
+    return calls

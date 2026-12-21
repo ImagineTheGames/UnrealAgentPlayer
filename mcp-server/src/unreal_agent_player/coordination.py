@@ -1545,7 +1545,7 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
         rc = rc_reachable(project) if mode == "exclusive" else None
         try:
             _acquire_filelock(project)
-        except LeaseUnavailable as exc:
+        except LeaseUnavailable:
             # One lock timeout under contention (N waiters x polls x hold time) must not drop
             # this waiter: its queue entry is untouched (nothing was read or written), so skip
             # to the next poll and try again. Never decide without the lock.

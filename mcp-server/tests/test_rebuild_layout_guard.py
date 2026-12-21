@@ -7,8 +7,7 @@ import os
 import pytest
 
 from unreal_agent_player import rebuild_broker as rb
-from tests.test_rebuild_broker import (  # noqa: F401  (fixtures)
-    P, FakeRestart, clock, proj_root, spawns, _state)
+from tests._rebuild_fakes import P, FakeRestart, _state
 
 
 def _touch(path, mtime):
