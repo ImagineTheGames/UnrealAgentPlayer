@@ -145,7 +145,7 @@ async def test_game_stop_does_not_terminate_until_travel_done(monkeypatch, tmp_p
     task = asyncio.create_task(game_mod.game_stop(registry=reg, instance_id=iid))
     await asyncio.sleep(0.15)
     assert not task.done() and proc.poll() is None      # still waiting: travel in flight
-    with open(log, "a", encoding="utf-8") as fh:
+    with open(log, "a", encoding="utf-8") as fh:  # noqa: ASYNC230
         fh.write(DONE)
     r = await asyncio.wait_for(task, 5)
     assert r["ok"] and proc.poll() is not None

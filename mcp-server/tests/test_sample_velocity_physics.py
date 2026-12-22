@@ -14,7 +14,7 @@ CLI = REPO / "mcp-server" / "src" / "unreal_agent_player" / "cli.py"
 
 def _velocity_block() -> str:
     src = SAMPLER.read_text(encoding="utf-8")
-    m = re.search(r'if \(Name == TEXT\("Velocity"\)\)(.*?)\n        return false;', src, re.S)
+    m = re.search(r'if \(Name == TEXT\("Velocity"\)\)(.*?)\n        return false;', src, re.DOTALL)
     assert m, "Velocity leaf not found in AgentSampler.cpp"
     return m.group(1)
 

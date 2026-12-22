@@ -44,16 +44,16 @@ def _fake(monkeypatch):
 
 
 def _args(code, **kw):
-    d = dict(code=code, project="P", instance="pid:123", defer=False, agent=None, any_agent=False,
-             allow_pie_transition=True, allow_pie_writes=False, unsafe_level_load=False,
-             level_guard="refuse")
+    d = {"code": code, "project": "P", "instance": "pid:123", "defer": False, "agent": None,
+         "any_agent": False, "allow_pie_transition": True, "allow_pie_writes": False,
+         "unsafe_level_load": False, "level_guard": "refuse"}
     d.update(kw)
     return argparse.Namespace(**d)
 
 
 @pytest.mark.parametrize("name", NAMES)
 def test_refused_on_game(name, capsys):
-    rc = cli._exec(_args("import unreal; unreal.%s.get_x()" % name))
+    rc = cli._exec(_args(f"import unreal; unreal.{name}.get_x()"))
     out = json.loads(capsys.readouterr().out)
     assert rc == 1 and out["ok"] is False
     assert name in out["error"] and "The script was NOT run." in out["error"]
