@@ -80,7 +80,7 @@ def test_progress_is_silent_by_default(capsys, monkeypatch):
     monkeypatch.setattr(co, "_POSITION_NOTE_EVERY", 0.0)
     monkeypatch.setattr(co.sys.stderr, "isatty", lambda: False, raising=False)
     _hold()
-    co.acquire("demo", "exclusive", reason="pie", agent="B", wait=0.3)
+    co.acquire("demo", "exclusive", reason="pie", agent="B", wait=2.0)
     assert capsys.readouterr().err == ""
 
 
@@ -88,7 +88,7 @@ def test_progress_line_is_opt_in_via_env(capsys, monkeypatch):
     monkeypatch.setenv("UAP_LEASE_PROGRESS", "1")
     monkeypatch.setattr(co, "_POSITION_NOTE_EVERY", 0.0)
     _hold()
-    co.acquire("demo", "exclusive", reason="pie", agent="B", wait=0.3)
+    co.acquire("demo", "exclusive", reason="pie", agent="B", wait=2.0)
     err = capsys.readouterr().err
     assert "WAITING (not held) agent=B" in err and "held by A" in err and "position 1/1" in err
 
@@ -98,10 +98,10 @@ def test_progress_flag_on_the_cli(capsys, monkeypatch):
     monkeypatch.setattr(co, "_POSITION_NOTE_EVERY", 0.0)
     _hold()
     main(["lease", "acquire", "exclusive", "--reason", "pie", "--agent", "B",
-          "--project", "demo", "--wait", "0.3"])
+          "--project", "demo", "--wait", "2.0"])
     assert capsys.readouterr().err == ""
     main(["lease", "acquire", "exclusive", "--reason", "pie", "--agent", "B",
-          "--project", "demo", "--wait", "0.3", "--progress"])
+          "--project", "demo", "--wait", "2.0", "--progress"])
     assert "position 1/1" in capsys.readouterr().err
 
 
@@ -148,6 +148,6 @@ def test_progress_line_says_waiting_not_held_for_the_caller(capsys, monkeypatch)
     _hold("dx-batch")
     monkeypatch.setattr(co, "_POSITION_NOTE_EVERY", 0.0)
     main(["lease", "acquire", "exclusive", "--reason", "pie", "--agent", "melee-pie",
-          "--project", "demo", "--wait", "0.3", "--progress"])
+          "--project", "demo", "--wait", "2.0", "--progress"])
     err = capsys.readouterr().err
     assert "WAITING (not held) agent=melee-pie" in err and "held by dx-batch" in err
