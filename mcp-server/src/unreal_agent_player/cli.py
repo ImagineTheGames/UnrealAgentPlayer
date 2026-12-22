@@ -3104,6 +3104,31 @@ def _xr_hands(which: str) -> list[str]:
     return [_XR_HANDS[which]]
 
 
+_XR_UNDELIVERED_REMEDY = ("The pose is stored but this hand will NOT move. Use a VR pawn (`uap pie start "
+                          "--mode vr`, or your project's force-VR-pawn switch), then re-run the pose.")
+
+
+def _xr_delivery(args, hand: str) -> dict:
+    """`delivered` for a hand pose [17tm466gfx4]: does the pawn's hand read the fake controller at all?
+    The plugin's True only says the pose was stored."""
+    from unreal_agent_player import xr_delivery as _xrd
+    if args.untracked:
+        return {"delivered": False, "delivery_note": "--untracked: an untracked controller moves no hand"}
+    tgt = _INSTANCE_TARGET[0]
+    if tgt and tgt.get("role") == "game":
+        return _xrd.verdict({"ok": False, "error": "a -game client has no editor Python to read the pawn with"})
+    saved = _CLIENT[0]
+    all_clients = _client_tag() == "all"
+    try:
+        if all_clients:
+            _CLIENT[0] = None      # one probe (a script runs in one world) that walks every client
+        return _xrd.verdict(_exec_probe(_xrd.delivery_code(args.hand, all_clients), args))
+    except Exception as exc:       # the pose is stored: a failed READ must not look like a failed pose
+        return _xrd.verdict({"ok": False, "error": str(exc)})
+    finally:
+        _CLIENT[0] = saved
+
+
 def _xr_require_head_support(project: str | None) -> None:
     """Refuse a head verb on a plugin copy that predates it.
 
@@ -3297,6 +3322,14 @@ def _xr(args) -> int:
                 body["keep_lean"] = True
             if hand in ("Left", "Right"):
                 body.update(_xr_grip_status(args.project, hand))
+            if applied and hand in ("Left", "Right"):
+                body.update(_xr_delivery(args, hand))
+                # A pose set before PIE / before the pawn exists is stored for it (delivered:false, not an
+                # error). A pawn that IS there and does not read the controller is a failed injection.
+                if body.get("delivered") is False and not args.untracked and body.get("pawn"):
+                    body["ok"] = False
+                    body["error"] = (f"pose NOT delivered to the {args.hand} hand: {body['delivery_note']}. "
+                                     + _XR_UNDELIVERED_REMEDY)
             if not applied:
                 body["ok"] = False
                 body["error"] = "InjectXRControllerPose returned false (no such PIE client - `uap input clients` lists them - or the agent motion controller is missing; the log names which)"

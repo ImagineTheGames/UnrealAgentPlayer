@@ -148,7 +148,10 @@ async def input_xr_pose(
         _object_path, "InjectXRControllerPose",
         parameters={"Hand": hand, "Position": pos, "Orientation": rot, "bTracked": tracked},
     )
-    return {"ok": True, "applied": bool(resp.get("ReturnValue", False))}
+    # applied = the pose was STORED. This tool does not read the pawn [17tm466gfx4], so it never claims
+    # the hand moved: a flat desktop pawn answers applied:true and nothing moves.
+    return {"ok": True, "applied": bool(resp.get("ReturnValue", False)), "delivered": None,
+            "delivery_note": "not checked here; `uap xr pose` reads the pawn and reports delivered"}
 
 
 async def input_xr_clear(

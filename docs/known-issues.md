@@ -1740,3 +1740,16 @@ ERROR and failed specs that never asserted it (seen in SweptFill specs, next to
 client gave up is an engine-side ERROR. Wait for the test to finish, then continue. Residual: the
 gate covers `exec`/`exec-file` only; other verbs still use bounded RC HTTP calls, and a pong
 from a different project's editor satisfies the ping (the bounded probe then catches it).
+
+## `uap xr pose` answered success while no hand moved (17tm466gfx4)
+
+* **Symptom:** on a flat desktop pawn `InjectXRControllerPose` returned True and the hand did not move.
+* **Cause:** True means the pose was stored on the fake controller. A hand with VRExpansion's
+  `bUseWithoutTracking` set (or a component that is inactive / not ticking, or no motion controller at
+  all) never reads it.
+* **Fix (CLI only, any plugin copy):** `uap xr pose left|right` now reads the PIE pawn and answers
+  `delivered`. `false` with a pawn present is a failure (`ok:false`, exit 1, `delivery_note` says why).
+  `false` before PIE / before the pawn exists is not an error (the pose waits). `null` means it could
+  not be read (a `-game` client has no editor Python). `delivered:true` means the hand READS the
+  controller; read the component's location to prove where it went.
+* **Not covered:** `uap rc InjectXRControllerPose` and the MCP `input_xr_pose` tool do not read the pawn.
