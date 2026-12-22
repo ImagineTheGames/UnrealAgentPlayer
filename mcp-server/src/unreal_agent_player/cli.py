@@ -4039,6 +4039,29 @@ def _audio(args) -> int:
     return 0 if body.get("ok") else 1
 
 
+_LOG_CAPTURE_OBJ = "/Script/UnrealAgentPlayerRuntime.Default__UAPLogCaptureLibrary"
+
+
+def _log_verbose(args) -> int:
+    """`uap log verbose <Category> [--very | --off]`: raise ONE category and have the plugin's ring
+    keep its Verbose records until the process exits (ClickUp 17tm466g07n)."""
+    t0 = time.monotonic()
+    try:
+        body = _rc_object_json(
+            _LOG_CAPTURE_OBJ, "SetVerboseCapture",
+            {"Category": args.verbose_category, "bEnable": not args.off, "bVeryVerbose": args.very},
+            args.project, needs="capturing Verbose records (uap log verbose); sync + rebuild the plugin")
+        if body.get("ok") and not args.off:
+            body["next"] = ("read with --verbosity " + ("VeryVerbose" if args.very else "Verbose")
+                            + f" --category {body.get('category')}; the default read stops at Log")
+    except (AgentError, json.JSONDecodeError) as exc:
+        body = _err(exc)
+    _capture("log:verbose", {"category": args.verbose_category, "off": args.off}, body,
+             int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body.get("ok") else 1
+
+
 def _log(args) -> int:
     """Read the editor's log through the plugin's in-process capture, so log evidence lands in
     the report instead of being tailed out-of-band with shell tools -- and so it targets the
@@ -6935,6 +6958,14 @@ def build_parser() -> argparse.ArgumentParser:
     lc.add_argument("--raw", action="store_true",
                     help="print only the bare integer (for `$(uap log cursor --raw)`)")
     lc.set_defaults(func=_log)
+    lv = lgs.add_parser("verbose", parents=[proj],
+                        help="keep ONE category's Verbose lines in the ring (off by default)")
+    lv.add_argument("verbose_category", metavar="category", help="exact log category, e.g. LogIrisRpc")
+    lvx = lv.add_mutually_exclusive_group()
+    lvx.add_argument("--very", action="store_true", help="raise to VeryVerbose instead of Verbose")
+    lvx.add_argument("--off", action="store_true",
+                     help="put the category back to its default and stop keeping its Verbose lines")
+    lv.set_defaults(func=_log_verbose)
 
     # Sound starts, from the plugin's in-engine ring (ClickUp 17tm46749xn).
     au = sub.add_parser("audio", help="did a one-shot sound start? (cursor-based, name-filtered)")

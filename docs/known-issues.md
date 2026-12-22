@@ -1168,6 +1168,11 @@ the head and a chained sweep then re-reads lines it already reported; and
 stores Verbose and VeryVerbose records unconditionally -- measured at 798 of 3413 records, 23%
 of the ring spent on records no default read will ever return.
 
+**Fixed (plugin rebuild needed):** the three items above (17tm466fyyp: Verbose is now dropped unless
+`bCaptureVerboseAndBelow` is true), and 17tm466g07n: `uap log verbose <Category>` raises ONE category
+and keeps its Verbose lines in the ring until the process exits (`--off` puts it back; `--very` for
+VeryVerbose). Read them with `uap log since <cursor> --verbosity Verbose --category <Category>`.
+
 ## 36. `--lines` truncated the log window from the NEWEST end, in silence -- FIXED
 
 The second way the mandatory broad sweep lied, found immediately after #35 shipped and worse

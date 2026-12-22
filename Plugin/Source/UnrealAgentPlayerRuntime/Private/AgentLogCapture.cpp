@@ -3,6 +3,30 @@
 #include "HAL/PlatformTime.h"
 #include "Misc/OutputDeviceRedirector.h"
 
+// Shared by every ring in the process (editor and runtime subsystems), written from the game
+// thread and read from whichever thread logs.
+static FCriticalSection GAgentLogCaptureVerboseMutex;
+static TSet<FName> GAgentLogCaptureVerboseCategories;
+
+void FAgentLogCapture::SetVerboseCategory(FName Category, bool bCapture)
+{
+    FScopeLock Lock(&GAgentLogCaptureVerboseMutex);
+    if (bCapture)
+    {
+        GAgentLogCaptureVerboseCategories.Add(Category);
+    }
+    else
+    {
+        GAgentLogCaptureVerboseCategories.Remove(Category);
+    }
+}
+
+bool FAgentLogCapture::IsVerboseCategory(FName Category)
+{
+    FScopeLock Lock(&GAgentLogCaptureVerboseMutex);
+    return GAgentLogCaptureVerboseCategories.Contains(Category);
+}
+
 FAgentLogCapture::FAgentLogCapture(int32 InCapacity, bool bInCaptureVerbose)
     : Capacity(FMath::Max(256, InCapacity))
     , bCaptureVerbose(bInCaptureVerbose)
@@ -25,7 +49,7 @@ FAgentLogCapture::~FAgentLogCapture()
 void FAgentLogCapture::Serialize(const TCHAR* V, ELogVerbosity::Type Verbosity, const FName& Category)
 {
     // Verbose and VeryVerbose are numerically above Log. bCaptureVerbose is fixed at construction.
-    if (!bCaptureVerbose && Verbosity > ELogVerbosity::Log)
+    if (!bCaptureVerbose && Verbosity > ELogVerbosity::Log && !IsVerboseCategory(Category))
     {
         return;
     }

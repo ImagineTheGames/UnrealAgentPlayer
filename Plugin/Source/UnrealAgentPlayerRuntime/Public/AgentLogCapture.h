@@ -26,6 +26,12 @@ public:
 
     int64 GetCursor() const;
 
+    // Categories whose Verbose/VeryVerbose records every ring in the process keeps even when
+    // bCaptureVerbose is false. Empty by default. Keeping is all this does: the category's own
+    // runtime verbosity decides whether such a record is logged at all (UUAPLogCaptureLibrary).
+    static void SetVerboseCategory(FName Category, bool bCapture);
+    static bool IsVerboseCategory(FName Category);
+
     void ReadSince(int64 AfterCursor, int32 MaxLines, FName CategoryFilter,
                    EAgentLogVerbosity MinVerbosity,
                    TArray<FAgentLogEntry>& OutEntries, int64& OutCursor) const;
