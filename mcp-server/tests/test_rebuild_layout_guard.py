@@ -3,11 +3,12 @@ a DLL with mixed class layouts, so it is repeated, never reported ok. No editor 
 from __future__ import annotations
 
 import os
+import pathlib
 
 import pytest
 
+from tests._rebuild_fakes import FakeRestart, P, _state
 from unreal_agent_player import rebuild_broker as rb
-from tests._rebuild_fakes import P, FakeRestart, _state
 
 
 def _touch(path, mtime):
@@ -66,7 +67,7 @@ def test_header_edit_during_build_repeats_the_restart(proj_root, spawns, clock, 
     assert len(fake.calls) == 2                                             # full restart again
     run = _state()["runs"][-1]
     assert run["result"] == "ok" and run["stale_reruns"] == 1
-    assert "STALE BUILD" in open(run["log"], encoding="utf-8").read()
+    assert "STALE BUILD" in pathlib.Path(run["log"]).read_text(encoding="utf-8")
     assert rb.wait(P, agent="a1", seconds=0)["result"] == "ok"
 
 

@@ -736,9 +736,8 @@ def sources_changed_since(since: float, limit: int = 8) -> list[str]:
 
 
 def _log_note(log_path, text: str) -> None:
-    with contextlib.suppress(OSError):
-        with open(log_path, "ab") as f:
-            f.write(("\n[uap rebuild broker] " + text + "\n").encode("utf-8", "replace"))
+    with contextlib.suppress(OSError), open(log_path, "ab") as f:
+        f.write(("\n[uap rebuild broker] " + text + "\n").encode("utf-8", "replace"))
 
 
 def down_note() -> dict | None:

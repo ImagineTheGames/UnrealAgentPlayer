@@ -2,8 +2,8 @@ import webbrowser
 
 import pytest
 
-from unreal_agent_player import cli
 from tests._rebuild_fakes import Clock
+from unreal_agent_player import cli
 from unreal_agent_player import coordination as _coordination
 from unreal_agent_player import rebuild_broker as rb
 from unreal_agent_player.reporting import viewer
