@@ -5646,6 +5646,15 @@ VR HANDS (the injected Quest controllers -- drive the REAL VR pawn's hands with 
                                        grip, trigger, aim, state, clear), never every player.
   Rig recipe (possess the VR pawn in flat PIE, camera as the head): the project's own docs.
   What this cannot be: real OpenXR input, an interaction profile, a stereo/Quest render, feel.
+  Worked example (VR pawn possessed, poses are TRACKING space, cm):
+    uap xr grip right 1 --seconds 60 --agent <tok>     # long hold first: the default is 1 s
+    uap xr pose right 30 20 100 --pitch -30 --agent <tok>
+    uap xr state --agent <tok>                         # what the injected controller answers
+    uap xr release right grip --agent <tok>
+    uap xr clear --agent <tok>
+  The buttons are separate from the pose: `xr grip|trigger`, or `rc InjectXRButton` for one raw
+  key event. A pose is InjectXRControllerPose; the plugin refuses it with XR_POSE_NO_EFFECT when
+  the XR system reports no enabled HMD. ok:true is not proof: read the hand or the game state.
 
 MOUSE (a captured viewport pins the pointer -- the POSITION is the hard part, not the click)
   uap input mouse move <x> <y>         put the agent cursor at an ABSOLUTE screen point
@@ -5835,9 +5844,9 @@ VERBS (uap help <verb>)
   sample start|read|stop         per-frame property series, --name for several at once
   log cursor|tail|since          editor log ring; --grep, cursor-based sweeps
   helpers | instances            project test helpers | which processes answer
-  batch "<cmd>" ... | --file f   several verbs in one process
+  batch "<cmd>" ... | --file f   many verbs in one process
   timing report [--agent X] [--since 1h]   per-agent uap time, waits, think-time gaps
-TOPICS: mistakes, coordination, machine, mouse, recipes, speed, flags, output
+TOPICS: mistakes, coordination, machine, mouse, xr, recipes, speed, flags, output
 MORE: docs/agent-testing.md, docs/capabilities.md, docs/known-issues.md
 """
 
@@ -5881,7 +5890,8 @@ _HELP_SECTIONS = {
     "viewport": ("DRIVE + OBSERVE",), "device": ("DRIVE + OBSERVE",),
     "level": ("LEVEL (",),
     "instances": ("DRIVE + OBSERVE", "FLAGS:"),
-    "input": ("SUSTAINED INPUT", "MOUSE"),
+    "input": ("SUSTAINED INPUT", "VR HANDS", "MOUSE"),
+    "xr": ("VR HANDS",),
     "mouse": ("MOUSE",),
     "sample": ("SAMPLING + LOGS",), "log": ("SAMPLING + LOGS",), "audio": ("SAMPLING + LOGS",),
     "recipes": ("RECIPES",),
@@ -5891,7 +5901,7 @@ _HELP_SECTIONS = {
 }
 _HELP_HEADS = ("COMMON MISTAKES", "PREFLIGHT", "REPORT", "PLAY-IN-EDITOR",
                "MULTI-AGENT COORDINATION", "TWO PROJECTS", "DRIVE + OBSERVE", "LEVEL (", "SUSTAINED INPUT",
-               "MOUSE", "SAMPLING + LOGS", "RECIPES", "SPEED:", "FLAGS:", "MORE:", "NEW:")
+               "VR HANDS", "MOUSE", "SAMPLING + LOGS", "RECIPES", "SPEED:", "FLAGS:", "MORE:", "NEW:")
 
 
 def _help_sections(text: str) -> dict:
