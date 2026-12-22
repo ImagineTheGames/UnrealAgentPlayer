@@ -14,6 +14,7 @@ class ErrorCode(str, Enum):
     UE_EXEC_MAY_HAVE_RUN = "UE_EXEC_MAY_HAVE_RUN"
     UE_EDITOR_BUSY = "UE_EDITOR_BUSY"
     UE_EDITOR_DIED = "UE_EDITOR_DIED"
+    UE_EDITOR_NOT_RUNNING = "UE_EDITOR_NOT_RUNNING"
     UE_OBJECT_NOT_FOUND = "UE_OBJECT_NOT_FOUND"
     PIE_WRONG_PHASE = "PIE_WRONG_PHASE"
     PIE_TIMEOUT = "PIE_TIMEOUT"
@@ -41,7 +42,7 @@ class ErrorCode(str, Enum):
         transport = {cls.UE_UNREACHABLE, cls.UE_REMOTE_CONTROL_OFF, cls.UE_REMOTE_EXEC_OFF,
                      cls.UE_CONNECTION_RESET, cls.UE_CROSSED_RESPONSE, cls.UE_WRONG_INSTANCE,
                      cls.UE_EXEC_MAY_HAVE_RUN, cls.UE_EDITOR_BUSY,
-                     cls.UE_EDITOR_DIED}
+                     cls.UE_EDITOR_DIED, cls.UE_EDITOR_NOT_RUNNING}
         mcp_side = {cls.SCHEMA_VALIDATION, cls.TIMEOUT, cls.UIA_UNAVAILABLE, cls.UIA_PATH_NOT_FOUND}
         if code in transport:
             return "transport"

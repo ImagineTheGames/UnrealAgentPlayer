@@ -44,6 +44,7 @@ import errno
 import json
 import os
 import pathlib
+import re
 import sys
 import time
 import uuid
@@ -674,6 +675,44 @@ def editor_running(project: str | None) -> bool | None:
         return None                  # an editor we could not identify might be this project's
     _EDITOR_CACHE[key] = (_now(), found)
     return found
+
+
+# UnrealEditor.exe and its config builds (-Win64-DebugGame, -Cmd), not UnrealEditorServices.exe.
+_EDITOR_EXE_RE = re.compile(r"unrealeditor(-win64-\w+)?(-cmd)?\.exe", re.IGNORECASE)
+
+
+def editor_process_open(project_substr: str | None) -> bool | None:
+    """Does any editor process have a project matching `project_substr` open?
+
+    For wording an error, so it matches the way discovery does (substring of the project path, any
+    project when empty) and counts every editor build. False only when certain. None when the
+    process list or a command line could not be read, or an editor names no .uproject (opened
+    through the project browser). `$UAP_EDITOR_LIVENESS=0` forces None.
+    """
+    raw = os.environ.get("UAP_EDITOR_LIVENESS")
+    if raw is not None and raw.strip().lower() in _EDITOR_PROBE_OFF:
+        return None
+    want = (project_substr or "").lower()
+    unknown = False
+    try:
+        from unreal_agent_player import window_capture as wc
+
+        for pid, name in _enumerate_processes():
+            if not _EDITOR_EXE_RE.fullmatch(name):
+                continue
+            _, cmdline = wc._process_info(pid)
+            info = wc.parse_cmdline(cmdline)
+            if cmdline is None:
+                unknown = True
+            elif info.get("game_client"):
+                continue
+            elif not info.get("uproject"):
+                unknown = True
+            elif want in info["uproject"].lower():
+                return True
+    except Exception:
+        return None
+    return None if unknown else False
 
 
 # The seam the eviction logic goes through. Tests (and the suite-wide conftest, which must not let
