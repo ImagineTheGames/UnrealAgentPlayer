@@ -25,7 +25,7 @@ def _tick() -> str:
 
 
 def test_only_cancel_or_skip_labels_may_be_pressed():
-    body = re.search(r"bool UAPIsSafeModalLabel\(.*?\n    }\n", _source(), re.S).group(0)
+    body = re.search(r"bool UAPIsSafeModalLabel\(.*?\n    }\n", _source(), re.DOTALL).group(0)
     assert re.findall(r'TEXT\("([^"]*)"\)', body) == ["Cancel", "Skip", "Skip Restore"]
     assert body.count("ESearchCase::CaseSensitive") == 3
 
