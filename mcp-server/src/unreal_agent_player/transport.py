@@ -25,6 +25,7 @@ import httpx
 
 from unreal_agent_player import instance_scope as _scope
 from unreal_agent_player.errors import AgentError, ErrorCode
+from unreal_agent_player.py_type_fix import GC_SLOT_FIX_SRC
 
 # --- proven-node cache (ClickUp 17tm466ft35) ---------------------------------------------------
 # Every `uap exec` re-ran the WHOLE discovery handshake from scratch: multicast ping, an 0.8s
@@ -340,8 +341,12 @@ class PythonRemoteExecClient:
     # SchoolsOut.log while several agents worked (ClickUp 17tm466jt8t). It is now read back
     # through the command's RESULT instead: see quiet_expr. The "# UAPNODE" marker stays in the
     # text so a fake node in the tests can recognise the probe.
+    #
+    # It also applies the once-per-process Python type fix (py_type_fix): the probe is the one
+    # thing every uap command passes through before its own code runs in an editor.
     NODE_PROBE_BODY = """# UAPNODE identity probe
 import unreal, json, os
+""" + GC_SLOT_FIX_SRC + """
 try:
     _editor = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem) is not None
 except Exception:
@@ -353,7 +358,8 @@ except Exception:
 _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
                        'role': 'editor' if _editor else 'game',
                        'pid': os.getpid(),
-                       'cmdline': _cmdline[:400]})
+                       'cmdline': _cmdline[:400],
+                       'gc_fix': _uap_gc_slot_fix()})
 """
     # The old, LOGGED form. Used only when a node answered the quiet probe but its result
     # could not be read -- so a node is never undiscoverable because of the quiet path.
@@ -591,6 +597,8 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
             return None
         if not isinstance(info, dict) or not info.get("node"):
             return None
+        if "gc_fix" not in info:
+            return None                       # probed by an older uap: not fixed yet, probe again
         if not self._matches_project(info) or not self._matches_instance(info):
             return None                       # belt and braces: the filter must still hold
         if not _pid_alive(int(info.get("pid") or 0)):
@@ -604,7 +612,7 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
         try:
             f = self._cache_file()
             f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(json.dumps(info), encoding="utf-8")
+            f.write_text(json.dumps({"gc_fix": "unreported", **info}), encoding="utf-8")
         except OSError:
             pass                              # a cache that cannot be written is only slow
 
