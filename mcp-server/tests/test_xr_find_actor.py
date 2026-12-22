@@ -54,7 +54,7 @@ def _env(actors, direct=None):
     sys.modules["unreal"] = u
     ns = {"UAP_WORLD": world}
     try:
-        exec(xr_reach._COMMON, ns)
+        exec(xr_reach._COMMON, ns)  # noqa: S102
     finally:
         if saved is None:
             del sys.modules["unreal"]

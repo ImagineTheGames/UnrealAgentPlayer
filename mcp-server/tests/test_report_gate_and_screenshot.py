@@ -207,6 +207,7 @@ def test_screenshot_body_fails_with_reason_when_missing():
 def test_report_screenshot_disk_attach_warns_no_provenance(monkeypatch, capsys, tmp_path):
     import json
     from types import SimpleNamespace
+
     from unreal_agent_player import cli
 
     class FakeSession:

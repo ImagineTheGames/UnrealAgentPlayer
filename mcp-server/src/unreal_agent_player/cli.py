@@ -25,7 +25,11 @@ from unreal_agent_player import vr_simulator as _vr_sim
 from unreal_agent_player.errors import AgentError, ErrorCode
 from unreal_agent_player.nav_guard import (
     EXEC_NAV_ALIAS_RE as _EXEC_NAV_ALIAS_RE,
+)
+from unreal_agent_player.nav_guard import (
     EXEC_NAV_STATIC_RE as _EXEC_NAV_STATIC_RE,
+)
+from unreal_agent_player.nav_guard import (
     nav_refusal_message,
 )
 from unreal_agent_player.reporting import session as sess
@@ -4569,7 +4573,7 @@ def _window_screenshot(args) -> int:
                                "frozen or not rendering.")
     if frames > 1:
         offs = [f["offset_ms"] for f in out_frames]
-        gaps = sorted(b - a for a, b in zip(offs, offs[1:]))
+        gaps = sorted(b - a for a, b in itertools.pairwise(offs))
         achieved = gaps[len(gaps) // 2]
         body["requested_interval_ms"] = interval_ms
         body["achieved_interval_ms"] = achieved
