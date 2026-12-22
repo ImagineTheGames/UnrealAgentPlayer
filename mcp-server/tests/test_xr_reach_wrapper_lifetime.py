@@ -177,7 +177,7 @@ def _run(code):
     gc.disable()          # refcount only: the cyclic collector must not be what frees them
     try:
         with contextlib.redirect_stdout(out):
-            exec(compile(code, "<probe>", "exec"), ns)
+            exec(compile(code, "<probe>", "exec"), ns)  # noqa: S102
         return ns, out.getvalue(), (actor, pawn)
     finally:
         if was:
@@ -214,7 +214,8 @@ def test_probe_leaves_no_unreal_wrapper_behind(code):
     alive = [r() for r in LIVE if r() is not None]
     owned = {id(o) for o in _closure(keep)}
     leaked = [o for o in alive if id(o) not in owned]
-    assert leaked == [], "probe leaked %d wrapper(s): %s" % (len(leaked), [type(o).__name__ for o in leaked])
+    assert leaked == [], (
+        f"probe leaked {len(leaked)} wrapper(s): {[type(o).__name__ for o in leaked]}")
     # The cache that held actor wrappers across the run is empty.
     assert ns["_FA_CACHE"] == {}
 
@@ -232,7 +233,7 @@ def _closure(roots):
 
 
 def test_probe_results_are_plain_json_values():
-    ns, text, _ = _run(xr_reach.reach_code("right", "SOBookItem_1"))
+    _, text, _ = _run(xr_reach.reach_code("right", "SOBookItem_1"))
     res = _probe_json(text)
     for key in ("target", "grab", "delta_tracking", "ctrl_rel_loc", "ctrl_rel_rot"):
         assert all(isinstance(x, float) for x in res[key]), key
