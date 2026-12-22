@@ -23,6 +23,7 @@
 #include "Misc/OutputDevice.h"
 #include "AgentActivity.h"
 #include "AgentInput.h"
+#include "AgentWorldWidget.h"
 #include "AgentWorld.h"
 #include "Editor/EditorPerformanceSettings.h"
 #include "AgentLogCapture.h"
@@ -364,22 +365,55 @@ TSharedRef<FJsonObject> UUAPAgentSubsystem::RestorePIENetObject()
 {
     TSharedRef<FJsonObject> O = MakeShared<FJsonObject>();
     O->SetBoolField(TEXT("ok"), true);
-    if (!bHasSavedPIENet)
+    ULevelEditorPlaySettings* Settings = GetMutableDefault<ULevelEditorPlaySettings>();
+    if (!Settings)
     {
         O->SetBoolField(TEXT("restored"), false);
         return O;
     }
-    if (ULevelEditorPlaySettings* Settings = GetMutableDefault<ULevelEditorPlaySettings>())
+    // The baseline is ALWAYS Standalone with 1 client, whatever was there before: an editor left on
+    // "listen server, 2 clients" by an earlier agent is the bug this undoes, so "put back what was
+    // there" would put the bug back. Run Under One Process returns to what it was (default true).
+    // Runs on every call, also when `pie start --clients` never ran, so a layout set any other way
+    // (editor UI, Python, an agent that forgot) is normalised too.
+    EPlayNetMode CurMode = PIE_Standalone;
+    int32 CurClients = 1;
+    bool bCurOne = true;
+    Settings->GetPlayNetMode(CurMode);
+    Settings->GetPlayNumberOfClients(CurClients);
+    Settings->GetRunUnderOneProcess(bCurOne);
+    const bool bOneTarget = bHasSavedPIENet ? bSavedPIEOneProcess : bCurOne;
+    // AdditionalServerGameOptions (e.g. ?Mode=PlayerJanitor?DetentionSec=180) is part of the same
+    // test layout: scripts leave it behind and the next agent's listen-server PIE starts in the
+    // wrong mode. The baseline is empty.
+    // The property is private with no setter, so read and clear it through reflection.
+    FStrProperty* OptionsProp = FindFProperty<FStrProperty>(ULevelEditorPlaySettings::StaticClass(), TEXT("AdditionalServerGameOptions"));
+    FString* OptionsPtr = OptionsProp ? OptionsProp->ContainerPtrToValuePtr<FString>(Settings) : nullptr;
+    const bool bHadOptions = OptionsPtr && !OptionsPtr->IsEmpty();
+    const bool bChanged = CurMode != PIE_Standalone || CurClients != 1 || bCurOne != bOneTarget
+        || bHadOptions;
+    if (bChanged)
     {
-        Settings->SetPlayNetMode(static_cast<EPlayNetMode>(SavedPIENetMode));
-        Settings->SetPlayNumberOfClients(SavedPIEClients);
-        Settings->SetRunUnderOneProcess(bSavedPIEOneProcess);
+        Settings->SetPlayNetMode(PIE_Standalone);
+        Settings->SetPlayNumberOfClients(1);
+        Settings->SetRunUnderOneProcess(bOneTarget);
+        if (OptionsPtr)
+        {
+            OptionsPtr->Empty();
+        }
+        Settings->SaveConfig();
+        UE_LOG(LogUAP, Log, TEXT("PIE play settings restored to Standalone / 1 client (was %s / %d clients)."),
+               *UAPPIENetName(static_cast<int32>(CurMode)), CurClients);
     }
+    const bool bHadSaved = bHasSavedPIENet;
     bHasSavedPIENet = false;
-    O->SetBoolField(TEXT("restored"), true);
-    O->SetStringField(TEXT("net_mode"), UAPPIENetName(SavedPIENetMode));
-    O->SetNumberField(TEXT("clients"), SavedPIEClients);
-    O->SetBoolField(TEXT("one_process"), bSavedPIEOneProcess);
+    O->SetBoolField(TEXT("restored"), bChanged || bHadSaved);
+    O->SetBoolField(TEXT("changed"), bChanged);
+    O->SetStringField(TEXT("net_mode"), UAPPIENetName(PIE_Standalone));
+    O->SetNumberField(TEXT("clients"), 1);
+    O->SetBoolField(TEXT("one_process"), bOneTarget);
+    O->SetStringField(TEXT("was_net_mode"), UAPPIENetName(static_cast<int32>(CurMode)));
+    O->SetNumberField(TEXT("was_clients"), CurClients);
     return O;
 }
 
@@ -465,11 +499,15 @@ FString UUAPAgentSubsystem::StopPIEEx()
     O->SetBoolField(TEXT("cancelled_queued_start"), bCancelled);
     O->SetBoolField(TEXT("in_progress"), bInProgress);
     if (!Error.IsEmpty()) { O->SetStringField(TEXT("error"), Error); }
-    if (bOk && bHasSavedPIENet)
+    if (bOk)
     {
-        // `pie start --clients` changed the editor's multiplayer layout; put it back with the stop
-        // (the layout is only read at start, so restoring while teardown runs is safe).
-        O->SetObjectField(TEXT("net_restored"), RestorePIENetObject());
+        // Every stop returns the editor's play layout to Standalone / 1 client (the layout is only
+        // read at start, so restoring while teardown runs is safe). Reported only when it did
+        // something, so an ordinary stop stays quiet.
+        TSharedRef<FJsonObject> NetRestored = RestorePIENetObject();
+        bool bRestored = false;
+        NetRestored->TryGetBoolField(TEXT("restored"), bRestored);
+        if (bRestored) { O->SetObjectField(TEXT("net_restored"), NetRestored); }
     }
     FString Out;
     TSharedRef<TJsonWriter<>> W = TJsonWriterFactory<>::Create(&Out);
@@ -587,6 +625,12 @@ FString UUAPAgentSubsystem::ClickMouse(EAgentMouseButton Button, FString X, FStr
 {
     UAP_ACTIVITY(TEXT("click"), FString::Printf(TEXT("%s,%s"), *X, *Y));
     return FAgentInput::ForEachClientJson(Client, [&]() { return FAgentInput::ClickMouseJson(Button, X, Y); });
+}
+
+FString UUAPAgentSubsystem::ClickWorldWidget(FString Label, FString Index, FString Action, FString Client)
+{
+    UAP_ACTIVITY(TEXT("click-world"), Label);
+    return FAgentInput::ForEachClientJson(Client, [&]() { return FAgentWorldWidget::ClickJson(Label, Index, Action); });
 }
 
 bool UUAPAgentSubsystem::InjectAxis(FString AxisName, float Value, FString SlateUser, FString Client)

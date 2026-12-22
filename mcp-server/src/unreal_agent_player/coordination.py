@@ -44,6 +44,7 @@ import errno
 import json
 import os
 import pathlib
+import re
 import sys
 import time
 import uuid
@@ -674,6 +675,44 @@ def editor_running(project: str | None) -> bool | None:
         return None                  # an editor we could not identify might be this project's
     _EDITOR_CACHE[key] = (_now(), found)
     return found
+
+
+# UnrealEditor.exe and its config builds (-Win64-DebugGame, -Cmd), not UnrealEditorServices.exe.
+_EDITOR_EXE_RE = re.compile(r"unrealeditor(-win64-\w+)?(-cmd)?\.exe", re.IGNORECASE)
+
+
+def editor_process_open(project_substr: str | None) -> bool | None:
+    """Does any editor process have a project matching `project_substr` open?
+
+    For wording an error, so it matches the way discovery does (substring of the project path, any
+    project when empty) and counts every editor build. False only when certain. None when the
+    process list or a command line could not be read, or an editor names no .uproject (opened
+    through the project browser). `$UAP_EDITOR_LIVENESS=0` forces None.
+    """
+    raw = os.environ.get("UAP_EDITOR_LIVENESS")
+    if raw is not None and raw.strip().lower() in _EDITOR_PROBE_OFF:
+        return None
+    want = (project_substr or "").lower()
+    unknown = False
+    try:
+        from unreal_agent_player import window_capture as wc
+
+        for pid, name in _enumerate_processes():
+            if not _EDITOR_EXE_RE.fullmatch(name):
+                continue
+            _, cmdline = wc._process_info(pid)
+            info = wc.parse_cmdline(cmdline)
+            if cmdline is None:
+                unknown = True
+            elif info.get("game_client"):
+                continue
+            elif not info.get("uproject"):
+                unknown = True
+            elif want in info["uproject"].lower():
+                return True
+    except Exception:
+        return None
+    return None if unknown else False
 
 
 # The seam the eviction logic goes through. Tests (and the suite-wide conftest, which must not let
@@ -1349,6 +1388,32 @@ _EDITOR_DOWN_HINT = ("editor_down: the editor process is up but Remote Control h
 _POSITION_NOTE_EVERY = 20.0     # seconds between "still waiting" lines on stderr
 
 
+def _exclusive_busy_note(project: str | None, holder, agent: str) -> dict:
+    """Extra fields for a busy refusal caused by ANOTHER agent's exclusive lease. [17tm466fyvy]
+
+    A refused `shared` acquire read as "the editor is unreachable" while the editor was fine, so
+    the agent stopped. The refusal now says what it is: the lease is held, a shared lease is not
+    compatible with another agent's exclusive one, and every lease-guarded verb waits behind it
+    too (only `status`, `screenshot --window` and a standalone `--instance` are exempt). Whether
+    Remote Control answers is reported separately (`editor_reachable`, None = cannot tell).
+    """
+    if not holder or holder.get("agent") in (None, agent) or holder.get("agent") == REAPER_AGENT:
+        return {}
+    try:
+        reach = rc_reachable(project)
+    except Exception:
+        reach = None
+    return {"blocked_by": holder.get("agent"), "blocked_reason": holder.get("reason"),
+            "editor_reachable": reach,
+            "lease_hint": ("the editor is NOT unreachable: it is reserved. "
+                           f"{holder.get('agent')} holds the exclusive lease "
+                           f"({holder.get('reason') or 'no reason given'}); shared and exclusive "
+                           "leases exclude each other, and every lease-guarded verb "
+                           "(exec, rc, input, pie, ...) waits behind it as well. Only "
+                           "`status`, `screenshot --window` and a standalone `--instance` "
+                           "client run meanwhile. Wait for the holder, or ask it to release.")}
+
+
 def progress_enabled() -> bool:
     """Wait-progress lines are printed only when asked for: `--progress` / $UAP_LEASE_PROGRESS=1,
     or stderr is an interactive terminal. Scripted callers (launchers, Jenkins) stay silent."""
@@ -1519,7 +1584,7 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
         rc = rc_reachable(project) if mode == "exclusive" else None
         try:
             _acquire_filelock(project)
-        except LeaseUnavailable as exc:
+        except LeaseUnavailable:
             # One lock timeout under contention (N waiters x polls x hold time) must not drop
             # this waiter: its queue entry is untouched (nothing was read or written), so skip
             # to the next poll and try again. Never decide without the lock.
@@ -1647,6 +1712,8 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
             if editor_down:
                 res.update({"editor_down": True, "rc_down_seconds": down_for,
                             "hint": _EDITOR_DOWN_HINT.format(n=down_for)})
+            if not editor_down:
+                res.update(_exclusive_busy_note(project, holder, agent))
             return res
         if _now() >= deadline:
             # Give the slot back: a caller that has stopped waiting must not hold up the queue
@@ -1684,6 +1751,8 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
             if editor_down:
                 res.update({"editor_down": True, "rc_down_seconds": down_for,
                             "hint": _EDITOR_DOWN_HINT.format(n=down_for)})
+            if not editor_down:
+                res.update(_exclusive_busy_note(project, holder, agent))
             return res
         if wait > 0 and holder is not None and _now() >= next_note and progress_enabled():
             next_note = _now() + _POSITION_NOTE_EVERY
@@ -2034,6 +2103,9 @@ _INFLIGHT_MAX_AGE = 7200.0        # a call record this old belongs to a process 
 _pie_session_probe: Callable[[str], dict | None] | None = None
 # Stop PIE in this project's editor and confirm it: -> {"stopped": bool, ...}
 _pie_stopper: Callable[[str], dict] | None = None
+# Put the editor's play layout back to Standalone / 1 client. Run when a lease expired on its
+# holder (the holder never ran `lease release`, so the release hook never fired).
+_net_normaliser: Callable[[str], object] | None = None
 
 
 def pie_reaper_enabled() -> bool:
@@ -2233,6 +2305,15 @@ def _reap(project: str | None) -> dict | None:
         else:
             # Somebody took the lease or started a new session while we probed: theirs now.
             live = "superseded"
+
+    if (cause == "lease_ttl" and _net_normaliser is not None
+            and (live is False or outcome.get("stopped"))):
+        # The holder vanished without releasing: its test layout must not outlive it. Only when no
+        # PIE is left running (a session that is not ours is not ours to reconfigure).
+        try:
+            _net_normaliser(target)
+        except Exception:
+            pass
 
     rec = _record_reap(project, token, cause, sess, pending, live, started_at, stop, idle_since,
                        info)

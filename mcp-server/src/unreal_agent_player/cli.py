@@ -23,6 +23,15 @@ from unreal_agent_player import social_guard as _social
 from unreal_agent_player import throttle as _throttle
 from unreal_agent_player import vr_simulator as _vr_sim
 from unreal_agent_player.errors import AgentError, ErrorCode
+from unreal_agent_player.nav_guard import (
+    EXEC_NAV_ALIAS_RE as _EXEC_NAV_ALIAS_RE,
+)
+from unreal_agent_player.nav_guard import (
+    EXEC_NAV_STATIC_RE as _EXEC_NAV_STATIC_RE,
+)
+from unreal_agent_player.nav_guard import (
+    nav_refusal_message,
+)
 from unreal_agent_player.reporting import session as sess
 
 
@@ -768,6 +777,7 @@ _CLIENT: list = [None]
 # or read the UI of a game world. Anything else is not per-client and never gets the field.
 _CLIENT_VERBS = frozenset({
     "InjectKey", "InjectMouseMove", "InjectMouseButton", "SetMousePosition", "ClickMouse",
+    "ClickWorldWidget",
     "InjectAxis", "InjectGamepad", "InjectXRButton", "HoldKey", "HoldAxis", "ReleaseHeldInput",
     "GetHeldInput", "DumpViewportUI", "RunInputSequence", "GetInputSequenceLog",
     # The Slate key route [17tm467crcd]: the plugin checks that THIS client's viewport holds the
@@ -1518,6 +1528,49 @@ _CONSOLE_ALIASES = frozenset({"execconsole", "execute_console", "executeconsole"
                               "execconsolecommand", "consolecommand"})
 
 
+_HELPER_UNKNOWN_HINT = ("helper not found: use Class::Function; list them with `uap helpers` "
+                        "(a bare function name works when exactly one helper has it)")
+
+
+def _resolve_helper_name(name: str, helpers: list) -> tuple:
+    """Map a bare helper function name onto its full `Class::Function` name.
+
+    Returns (kind, value): ("full", name) when the name already has `::` or nothing matched
+    (the plugin decides), ("resolved", full) for exactly one match, ("ambiguous", [full, ...])
+    for several. Only the part after the last `::` is compared, exactly (case-sensitive) first,
+    then case-insensitively when the exact pass found nothing.
+    """
+    if "::" in name:
+        return "full", name
+    fulls = [str(h.get("name") or "") for h in helpers]
+    for fold in (False, True):
+        key = name.lower() if fold else name
+        hits = [f for f in fulls
+                if f and (f.rsplit("::", 1)[-1].lower() if fold else f.rsplit("::", 1)[-1]) == key]
+        if len(hits) == 1:
+            return "resolved", hits[0]
+        if hits:
+            return "ambiguous", sorted(hits)
+    return "full", name
+
+
+def _decorate_helper_unknown(result):
+    """Give the plugin's terse HELPER_UNKNOWN the same actionable text (older plugins say only
+    'helper not found'). Leaves every other result untouched."""
+    raw = result
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except ValueError:
+            return raw
+    if (isinstance(result, dict) and result.get("ok") is False
+            and isinstance(result.get("error"), dict)
+            and result["error"].get("code") == "HELPER_UNKNOWN"):
+        result["error"]["message"] = _HELPER_UNKNOWN_HINT
+        return result
+    return raw
+
+
 def _rc(args) -> int:
     """The raw UFUNCTION passthrough -- and the one verb whose parameters arrive as untyped
     shell text, so it is where a mistyped argument gets silently dropped by RemoteControl. It
@@ -1562,6 +1615,21 @@ def _rc(args) -> int:
             _emit({"ok": False, "error": net})
             return 1
 
+    if func == "CallTestHelper" and isinstance(params.get("Name"), str):
+        try:
+            kind, val = _resolve_helper_name(params["Name"], _helpers_payload(args.project))
+        except (AgentError, json.JSONDecodeError):
+            kind, val = "full", params["Name"]  # cannot list: send as given, plugin decides
+        if kind == "ambiguous":
+            _emit({"ok": False, "error": {
+                "code": "HELPER_AMBIGUOUS", "domain": "cli", "recoverable": True,
+                "message": (f"`{params['Name']}` matches {len(val)} helpers; use the full "
+                            "Class::Function name: " + ", ".join(val)),
+                "candidates": val}})
+            return 1
+        if kind == "resolved":
+            params["Name"] = val
+
     t0 = time.monotonic()
     body: dict = {"ok": True}
     twin = _RC_JSON_TWINS.get(func) if not params else None
@@ -1571,6 +1639,8 @@ def _rc(args) -> int:
             body["via"] = twin
         else:
             body["result"] = _rc_call(func, params, args.project)
+            if func == "CallTestHelper":
+                body["result"] = _decorate_helper_unknown(body["result"])
     except (AgentError, json.JSONDecodeError) as exc:
         body = _err(exc)
     if guessed and body.get("ok"):
@@ -1789,6 +1859,13 @@ def _exec(args) -> int:
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
         _emit(body)
         return 1
+    from unreal_agent_player.asset_rename import exec_rename_refusal as _exec_rename_refusal
+    rn = _exec_rename_refusal(getattr(args, "scan_code", None) or code)
+    if rn:
+        body = {"ok": False, "error": rn}
+        _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
+        _emit(body)
+        return 1
     mp = _exec_matprop_loop_refusal(code)
     if mp:
         body = {"ok": False, "error": mp}
@@ -1822,6 +1899,8 @@ def _exec(args) -> int:
     net = net or _automation_pie_refusal(code, args.project, scan=True)
     if not net and not getattr(args, "unsafe_level_load", False)             and getattr(args, "level_guard", "refuse") != "warn":
         net = _exec_travel_refusal(code)
+    if not net and _EXEC_EDITOR_ONLY_RE.search(scan) and _standalone_instance_selected(args, None):
+        net = _exec_editor_only_refusal(scan)
     if net:
         body = {"ok": False, "error": net}
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
@@ -1950,6 +2029,7 @@ def _instances(args) -> int:
                 "role": info.get("role"),
                 "project": info.get("project"),
                 "cmdline": info.get("cmdline"),
+                "gc_fix": info.get("gc_fix"),      # py_type_fix: "fixed" or "not needed" is healthy
                 "selected_by_default": (client._matches_project(info)
                                         and info.get("role") == "editor"),
                 "describe": PythonRemoteExecClient.describe_node(info),
@@ -2062,8 +2142,8 @@ def _pie_configure_net(wanted: tuple[str, int, bool], project: str | None) -> di
 
 
 def _pie_restore_net(project: str | None) -> dict | None:
-    """Put back the layout `pie start --clients` replaced. None when the plugin predates the verb
-    (then nothing was ever changed). Never raises: a stop must not fail on its own cleanup."""
+    """Put the editor's play layout back to Standalone / 1 client. None when the plugin predates the
+    verb (then nothing was ever changed). Never raises: a stop must not fail on its own cleanup."""
     try:
         raw = _rc_call("RestorePIENet", {}, project)
     except AgentError:
@@ -2072,6 +2152,27 @@ def _pie_restore_net(project: str | None) -> dict | None:
         return json.loads(raw) if isinstance(raw, str) else (raw or {})
     except json.JSONDecodeError:
         return None
+
+
+def _log_net_restored(res: dict | None, why: str) -> None:
+    """One stderr line when the play layout really was changed back (stdout stays pure JSON)."""
+    if not res or not res.get("restored") or res.get("changed") is False:
+        return
+    print(f"[uap] play settings restored to Standalone / 1 client "
+          f"(was {res.get('was_net_mode', '?')} / {res.get('was_clients', '?')} clients) - {why}",
+          file=sys.stderr)
+
+
+def _enforce_standalone_net(project: str | None, why: str) -> dict | None:
+    """Reset Level Editor Play settings to Standalone / 1 client and log it. Called when an agent
+    hands the editor back (lease release, lease TTL reap), so a multi-client test layout cannot
+    outlive the agent that set it. Never raises; None when the editor/plugin cannot answer."""
+    try:
+        res = _pie_restore_net(project)
+    except Exception:
+        return None
+    _log_net_restored(res, why)
+    return res
 
 
 def _pie_start(mode: str, project: str | None) -> dict:
@@ -2229,7 +2330,8 @@ def _pie_stop(project: str | None, timeout: float) -> dict:
     if res.get("via"):
         out["via"] = res["via"]
     if res.get("net_restored"):
-        out["net_restored"] = res["net_restored"]   # `pie start --clients` layout put back
+        out["net_restored"] = res["net_restored"]   # play layout put back to Standalone / 1
+        _log_net_restored(res["net_restored"], "pie stop")
     if degraded:
         out["degraded"] = True
         out["note"] = _DEGRADED_NOTE
@@ -3322,6 +3424,28 @@ def _reach_probe(args, offset, is_game: bool) -> dict:
 
 
 _REACH_SETTLE_S = 0.4
+_REACH_STALL_CM = 1.0  # a correction that moves the grab sphere less than this did not land
+_REACH_STABLE_CM = 0.5  # two reads this close = the hand has stopped moving
+_REACH_MAX_POLLS = 6
+
+
+def _vdist(a, b) -> float:
+    return sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
+
+
+def _reach_settled_probe(args, offset, is_game: bool) -> dict:
+    """Probe after a pose, repeating until two consecutive reads agree (the hand has stopped)."""
+    time.sleep(_REACH_SETTLE_S)
+    probe = _reach_probe(args, offset, is_game)
+    for _ in range(_REACH_MAX_POLLS):
+        if not probe.get("ok"):
+            return probe
+        time.sleep(_REACH_SETTLE_S / 2)
+        nxt = _reach_probe(args, offset, is_game)
+        if not nxt.get("ok") or _vdist(nxt["grab"], probe["grab"]) <= _REACH_STABLE_CM:
+            return nxt
+        probe = nxt
+    return probe
 
 
 def _reach_offset(args) -> tuple[float, float, float] | None:
@@ -3359,14 +3483,17 @@ def _xr_reach(args) -> int:
             pose = list(probe["ctrl_rel_loc"])
             rot = _xr_rotation(args) if getattr(args, "rotation", None) else probe["ctrl_rel_rot"]
             tried = 0
+            stalls = 0
+            stall_note = None
             while True:
-                dist = sum(c * c for c in (a - b for a, b in zip(probe["target"], probe["grab"]))) ** 0.5
+                dist = _vdist(probe["target"], probe["grab"])
                 done = dist <= args.tolerance
                 if tried and (done or tried >= args.iterations):
                     break
                 if not tried and done and getattr(args, "rotation", None) is None:
                     break
-                pose = [p + d for p, d in zip(pose, probe["delta_tracking"])]
+                step = list(probe["delta_tracking"])
+                pose = [p + d for p, d in zip(pose, step)]
                 ok = _rc_call("InjectXRControllerPose",
                               {"Hand": hand,
                                "Position": {"X": pose[0], "Y": pose[1], "Z": pose[2]},
@@ -3377,11 +3504,28 @@ def _xr_reach(args) -> int:
                                  "(no such PIE client, or the agent motion controller is missing)"})
                     break
                 tried += 1
-                time.sleep(_REACH_SETTLE_S)
-                probe = _reach_probe(args, offset, is_game)
+                before = probe["grab"]
+                # Read the grab sphere only once it has STOPPED moving: the hand follows the pose
+                # with lag, and a mid-flight read makes the next correction add the part of the
+                # last one that has not landed yet (integrator wind-up: the pose drifts).
+                probe = _reach_settled_probe(args, offset, is_game)
                 if not probe.get("ok"):
                     body.update({"ok": False, "error": probe.get("error", "probe failed")})
                     break
+                moved = _vdist(before, probe["grab"])
+                if dist > 2 * args.tolerance and moved < _REACH_STALL_CM:
+                    # Commanded a move, the sphere did not. Undo the step so the reported pose is
+                    # not a wound-up number, and stop after two such rounds.
+                    pose = [p - d for p, d in zip(pose, step)]
+                    stalls += 1
+                    if stalls >= 2:
+                        stall_note = (f"the grab sphere moved {moved:.1f} cm after the pose was moved "
+                                      f"{_vdist([0, 0, 0], step):.1f} cm (twice): the hand is not following "
+                                      "InjectXRControllerPose (flat pawn: use a VR pawn / --mode vr; or the "
+                                      "hand is blocked by collision), so something is clamping the hand.")
+                        break
+                else:
+                    stalls = 0
             if body["ok"]:
                 dist = sum(c * c for c in (a - b for a, b in zip(probe["target"], probe["grab"]))) ** 0.5
                 body.update({"distance_cm": round(dist, 2), "reached": dist <= args.tolerance,
@@ -3397,7 +3541,7 @@ def _xr_reach(args) -> int:
                     body["ok"] = False
                     body["error"] = (f"grab sphere is still {dist:.1f} cm from the target after "
                                      f"{tried} correction(s) (tolerance {args.tolerance} cm): "
-                                     "something is clamping the hand (arm reach / collision).")
+                                     + (stall_note or "something is clamping the hand (arm reach / collision)."))
     except (AgentError, json.JSONDecodeError, ValueError) as exc:
         body = _err(exc) if isinstance(exc, AgentError) else {"ok": False, "error": str(exc)}
     _capture("xr:reach", {"hand": args.hand, "target": args.target}, body,
@@ -4084,11 +4228,53 @@ def _find_clickable(elements: list, label: str) -> dict | None:
     return subs[0] if subs else None
 
 
+_NEEDS_WORLD_CLICK = ("pressing a world-space (VR menu) widget with no headset: `click --world` needs "
+                      "the ClickWorldWidget verb [17tm467hjmt]")
+
+
+def _click_world(args) -> int:
+    """Press a WORLD-SPACE widget (a VR menu kiosk chip) on the flat pawn, in-engine.
+
+    `click` aims the 2D Slate viewport layer, so a UWidgetComponent menu is invisible to it
+    (hit=""). This verb has the plugin aim its own UWidgetInteractionComponent at the control
+    that reads LABEL and send the laser press/release -- the same route a trigger pull takes, no
+    headset, no OS input, no window focus. `--list` prints every addressable text first."""
+    t0 = time.monotonic()
+    action = "list" if args.list_world else ("hover" if args.hover else "click")
+    label = args.label or ""
+    if action != "list" and not label:
+        body = {"ok": False, "clicked": False, "error": "give the LABEL of the control (or --list)"}
+    elif _client_tag() == "all":
+        body = {"ok": False, "clicked": False,
+                "error": "--client all makes no sense for a click: name one client (--client 0 / 1)"}
+    elif action == "click" and _social.guarded_label(label):
+        # The social guard needs the on-screen frame to count seeded rows; a world-space
+        # widget has no such frame to check, so the guarded buttons are not pressed here.
+        body = {"ok": False, "clicked": False, "refused": "social-guard",
+                "error": f"{label!r} is a guarded social button; `click --world` cannot verify the "
+                         "seeded rows, so nothing was sent."}
+    else:
+        try:
+            params = {"Label": label, "Index": "" if args.index is None else str(args.index),
+                      "Action": action}
+            body = _rc_json("ClickWorldWidget", params, args.project, needs=_NEEDS_WORLD_CLICK)
+        except (AgentError, json.JSONDecodeError) as exc:
+            body = _err(exc)
+    _capture("click", {"label": label, "world": True}, body, int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body.get("ok") else 1
+
+
 def _click(args) -> int:
     """Click an on-screen UMG element by its visible text -- read-ui to find it, then inject a
     real mouse move+down+up at its position. The easy path that used to require composing
     read-ui + InjectMouse* by hand. (Clicks the element's reported position; a future read-ui
     center coord will improve precision for large widgets -- see docs/agent-discoverability.md.)"""
+    if getattr(args, "world", False):
+        return _click_world(args)
+    if not args.label:
+        _emit({"ok": False, "clicked": False, "error": "give the LABEL of the element to click"})
+        return 1
     t0 = time.monotonic()
     body: dict = {"ok": True, "label": args.label}
     if _client_tag() == "all":
@@ -4404,7 +4590,7 @@ def _window_screenshot(args) -> int:
                                "frozen or not rendering.")
     if frames > 1:
         offs = [f["offset_ms"] for f in out_frames]
-        gaps = sorted(b - a for a, b in zip(offs, offs[1:]))
+        gaps = sorted(b - a for a, b in itertools.pairwise(offs))
         achieved = gaps[len(gaps) // 2]
         body["requested_interval_ms"] = interval_ms
         body["achieved_interval_ms"] = achieved
@@ -4921,15 +5107,6 @@ def _exec_pie_write_refusal(code: str, client_tag: str = "", allowlisted: bool =
 # and UNavigationSystemV1::GetWorld ensures on its CDO (`!HasAnyFlags(RF_ClassDefaultObject)`,
 # NavigationSystem.h:293) -> crash report + editor incident (2026-11-23, jobs e0072e28 / 022041e5).
 # Passing a PIE world does NOT help. The no-world spelling is refused even with no PIE (always wrong).
-from unreal_agent_player.nav_guard import (
-    EXEC_NAV_ALIAS_RE as _EXEC_NAV_ALIAS_RE,
-)
-from unreal_agent_player.nav_guard import (
-    EXEC_NAV_STATIC_RE as _EXEC_NAV_STATIC_RE,
-)
-from unreal_agent_player.nav_guard import (
-    nav_refusal_message,
-)
 
 _EXEC_NAV_NOWORLD_RE = re.compile(r"\bNavigationSystemV1\s*\.\s*[A-Za-z_]\w*\s*\(\s*(?:\)|None\b|,)")
 
@@ -4973,6 +5150,26 @@ def _exec_matprop_loop_refusal(code: str) -> str | None:
             "(ACCESS_VIOLATION in execGetMaterialPropertyInputNode) and kills the SHARED editor "
             "(2026-11-29 22:41). Call it only for the specific properties this material is known to "
             "use (e.g. MP_BASE_COLOR, MP_NORMAL), one explicit call each. The script was NOT run.")
+
+
+_EXEC_EDITOR_ONLY_RE = re.compile(
+    r"\b(EditorLevelLibrary|EditorAssetLibrary|EditorActorSubsystem|LevelEditorSubsystem|"
+    r"EditorUtilityLibrary|EditorFilterLibrary|EditorStaticMeshLibrary|UnrealEditorSubsystem)\b|"
+    r"\b(get_editor_subsystem)\s*\(\s*(?!(?:unreal\s*\.\s*)?UAP)\w")
+
+
+def _exec_editor_only_refusal(code: str) -> str | None:
+    """Refusal for editor-only Python modules aimed at a `-game` client [17tm466fbe0]. The classes
+    exist there (WITH_EDITOR is true) so a getattr guard passes, but the call dereferences editor
+    state that is absent and ends the client (EXCEPTION_ACCESS_VIOLATION in EvalString)."""
+    m = _EXEC_EDITOR_ONLY_RE.search(code or "")
+    if not m:
+        return None
+    name = m.group(1) or m.group(2)
+    return ("refusing: editor-only module `" + name + "` on a -game client crashes it "
+            "(access violation in FPythonScriptPlugin::EvalString, 17tm466fbe0). Read state with "
+            "`uap rc CallTestHelper` or the client -ABSLOG log instead; run this script on the "
+            "editor (no --instance, or --instance editor). The script was NOT run.")
 
 
 def _exec_travel_refusal(code: str) -> str | None:
@@ -5097,6 +5294,37 @@ def _level_open(args) -> dict:
         out["error"] = (f"load reported success but the editor reads back "
                         f"{cur.get('map')!r}, not {out['map']!r}")
     return out
+
+
+def _asset_rename_body(args) -> dict:
+    from unreal_agent_player import asset_rename as _ar
+    for label, path in (("old", args.old), ("new", args.new)):
+        if not str(path).startswith("/"):
+            raise AgentError(ErrorCode.SCHEMA_VALIDATION,
+                             f"{label} must be a /Game/... asset path, got {path!r}.")
+    client = PythonRemoteExecClient(node_project_substr=args.project,
+                                    node_instance=getattr(args, "instance", None),
+                                    agent=_agent_token(getattr(args, "agent", None)),
+                                    any_agent=getattr(args, "any_agent", False))
+    res = client.exec_python(_ar.build_rename_code(args.old, args.new))
+    lines = [o.get("output", "") for o in (res.get("output") or [])]
+    body = _ar.rename_body(_ar.parse_marker(lines))
+    if not res.get("success", True) and body.get("ok"):
+        body.update(ok=False, renamed=False, error="exec returned success=false; see output")
+    return body
+
+
+def _asset(args) -> int:
+    """`uap asset rename <old> <new>`: rename with a read-back; never ok:true on a no-op."""
+    t0 = time.monotonic()
+    try:
+        body = _asset_rename_body(args)
+    except AgentError as exc:
+        body = _err(exc)
+    _capture("asset", {k: v for k, v in vars(args).items() if k not in ("func",)}, body,
+             int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body.get("ok") else 1
 
 
 def _level(args) -> int:
@@ -5292,6 +5520,8 @@ DRIVE + OBSERVE
   uap console <command...>        run a console command in the game world (no Python); same as
                                   `uap rc ExecuteConsoleCommand Command="<command>"`
   uap exec "<python>"             run `import unreal; ...` in the editor (escape hatch)
+                                  REFUSED on a -game --instance when it names editor-only modules
+                                  (EditorLevelLibrary, UnrealEditorSubsystem ...): they crash the client.
   uap read-ui                     dump on-screen UMG: [{text, x, y}, ...] + focused
                                   A hit means the widget EXISTS and its own visibility is on, NOT
                                   that it is drawn: a widget inside a Collapsed/Hidden parent can
@@ -5461,6 +5691,7 @@ SAMPLING + LOGS (sub-second truth; a ~1s exec round-trip cannot see judder or a 
               | PlayerCameraManager
       property: dot path (CharacterMovement.Velocity) or a computed leaf
               (WorldLocation|WorldRotation|WorldScale|WorldTransform|ForwardVector|Velocity)
+              Velocity reads the physics body when the root simulates physics.
   uap sample read [--summary]          read the series (use with `sample start --no-wait`)
   uap sample start ... --name pawn --no-wait      SEVERAL series at once: name each one
   uap sample start ... --name fps  --no-wait      (no --name = one unnamed series, as before)
@@ -5715,7 +5946,7 @@ def _help(args) -> int:
 
 
 # Editor-touching verbs auto-wait while another agent is rebuilding this editor (see main()).
-_REBUILD_GUARDED = {"status", "rc", "rc-batch", "exec", "exec-file", "pie", "level",
+_REBUILD_GUARDED = {"status", "rc", "rc-batch", "exec", "exec-file", "pie", "level", "asset",
                     "read-ui", "click", "tab", "nav", "stat", "screenshot", "viewport",
                     "input", "xr", "pawn", "actor", "sample", "log", "audio", "helpers"}
 
@@ -5884,7 +6115,15 @@ def _lease_inner(args) -> int:
                              "teardown and fails if it does not happen), then release. Pass "
                              "--force only if you deliberately mean to hand over a live session.")}
         else:
+            # The agent that held the editor hands it back on Standalone / 1 client, whatever test
+            # layout it set. Before the release: afterwards the next agent may already be driving.
+            _net = None
+            if not _waiter_only and not args.force and _coord.holds_exclusive(
+                    proj, agent=args.agent or _coord.default_agent_id()):
+                _net = _enforce_standalone_net(proj, "lease release")
             res = _coord.release(proj, agent=args.agent)
+            if _net is not None:
+                res["play_settings"] = _net
             res["pie_live"] = live
             if not _waiter_only and res.get("ok", True):
                 res["exec_callbacks_released"] = _release_exec_callbacks(proj, args.agent)
@@ -6194,6 +6433,14 @@ def build_parser() -> argparse.ArgumentParser:
                          "an isolated run that reads a name only the shared dict has gets a NameError "
                          "hint (or a WARNING for globals().get('X')) pointing here.")
     exf.set_defaults(func=_exec_file)
+    asp = sub.add_parser("asset", help="asset operations that verify their result")
+    assub = asp.add_subparsers(dest="asset_cmd", required=True)
+    asr = assub.add_parser("rename", parents=[proj],
+                           help="rename an asset and read the state back: ok:false (never a silent "
+                                "ok:true) when the engine's CDO-reference modal auto-cancelled it")
+    asr.add_argument("old", help="/Game/... asset path to rename")
+    asr.add_argument("new", help="/Game/... asset path to rename to")
+    asr.set_defaults(func=_asset)
     lv = sub.add_parser("level", help="open / read the editor level SAFELY (never load_level from Python)")
     lvs = lv.add_subparsers(dest="level_cmd", required=True)
     lvo = lvs.add_parser("open", parents=[proj],
@@ -6265,7 +6512,17 @@ def build_parser() -> argparse.ArgumentParser:
     stt.add_argument("group", help="unit | fps | gpu | draw | rhi")
     stt.set_defaults(func=_stat)
     cl = sub.add_parser("click", parents=[proj], help="click an on-screen UMG element by its text")
-    cl.add_argument("label", help="visible text of the element to click")
+    cl.add_argument("label", nargs="?", default=None, help="visible text of the element to click")
+    cl.add_argument("--world", action="store_true",
+                    help="press a WORLD-SPACE (VR menu / kiosk) widget instead of the 2D viewport "
+                         "layer: the plugin aims its own widget-interaction laser at LABEL and "
+                         "presses it, no headset needed. In-engine only")
+    cl.add_argument("--index", type=int, default=None,
+                    help="with --world: which match when several widgets read LABEL (the index "
+                         "`--world --list` prints)")
+    cl.add_argument("--hover", action="store_true", help="with --world: aim only, do not press")
+    cl.add_argument("--list", dest="list_world", action="store_true",
+                    help="with --world: list every addressable world-space text and exit")
     cl.add_argument("--seeded-ids", dest="seeded_ids", default=None, metavar="ID,ID",
                     help="REQUIRED to click Accept / Accept all / Decline all / Remove / Block on "
                          "a social screen (friends, requests, party, crew): every fake id your "
@@ -6600,7 +6857,7 @@ def build_parser() -> argparse.ArgumentParser:
                                     "or PlayerPawn / PlayerController / PlayerCameraManager")
     sst.add_argument("property", help="dot path, e.g. CharacterMovement.Velocity, or a computed "
                                       "leaf: WorldLocation|WorldRotation|WorldScale|"
-                                      "WorldTransform|ForwardVector|Velocity")
+                                      "WorldTransform|ForwardVector|Velocity (physics body when simulating)")
     sst.add_argument("--seconds", type=float, default=2.0)
     sst.add_argument("--max-samples", dest="max_samples", type=int, default=5000)
     sst.add_argument("--no-wait", dest="no_wait", action="store_true",
@@ -7554,6 +7811,8 @@ def _reaper_pie_stop(project: str) -> dict:
 
 _coord._pie_session_probe = _reaper_pie_probe
 _coord._pie_stopper = _reaper_pie_stop
+_coord._net_normaliser = lambda project: _enforce_standalone_net(project or None,
+                                                                 "lease expired")
 
 
 def _note_pie_started(project: str | None, agent: str | None, requested_at: float,
