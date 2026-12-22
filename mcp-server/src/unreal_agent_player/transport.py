@@ -400,7 +400,13 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
     def __init__(self, discovery_timeout: float = 3.0, exec_timeout: float = 30.0,
                  command_ip: str = "127.0.0.1", node_project_substr: str | None = None,
                  node_instance: str | None = None, agent: str | None = None,
-                 any_agent: bool = False):
+                 any_agent: bool = False, multicast_bind: str | None = None):
+        # The adapter the discovery socket binds and joins on: the client half of UE's
+        # "Multicast Bind Address". The default stays 0.0.0.0 because an editor configured that
+        # way joins on the default adapter, where a loopback-only client does not hear it. Set
+        # $UAP_MULTICAST_BIND=127.0.0.1 (the test suite does) when every editor uses loopback.
+        self._multicast_bind = (multicast_bind or os.environ.get("UAP_MULTICAST_BIND")
+                                or "0.0.0.0")
         # Who is calling, for --instance <name> ownership scoping (17tm466zeq0).
         self._agent = agent
         self._any_agent = any_agent
@@ -464,9 +470,12 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
     def _make_multicast_socket(self) -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", self.MULTICAST_PORT))
+        sock.bind((self._multicast_bind, self.MULTICAST_PORT))
         mreq = struct.pack("4s4s", socket.inet_aton(self.MULTICAST_GROUP),
-                           socket.inet_aton("0.0.0.0"))
+                           socket.inet_aton(self._multicast_bind))
+        if self._multicast_bind != "0.0.0.0":
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF,
+                            socket.inet_aton(self._multicast_bind))
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, self.MULTICAST_TTL)
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
@@ -987,7 +996,8 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
         stays silent is a BUSY editor (UE_EDITOR_BUSY), not a reason to re-advertise."""
         cmd_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         cmd_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        cmd_server.bind(("0.0.0.0", 0))
+        # Only the address we advertise: nothing off this machine can reach the command port.
+        cmd_server.bind((self._command_ip, 0))
         cmd_server.listen(1)
         cmd_server.settimeout(2.0)
         cmd_port = cmd_server.getsockname()[1]
