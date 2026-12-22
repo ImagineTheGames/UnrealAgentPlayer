@@ -28,6 +28,11 @@ packet"). Run the checks first, then push:
 scripts/prepush-check && git push
 ```
 
+**Pushing is not a human step** (owner, 2026-12-21: "if we have fixes push them"). When a fix
+is merged on local `main`, the agent that merged it runs `scripts/prepush-check` and, if it
+passes, runs `git push origin main` itself. No approval round. Never force push. If the check or
+the push fails (including a non-fast-forward), fix the cause or report it; do not bypass the hook.
+
 `scripts/prepush-check` runs ruff + the same pytest as the hook and, only with a clean working
 tree and passing checks, writes `.git/uap-prepush-ok` holding HEAD's sha. The hook skips pytest
 when that file matches HEAD (ruff and the signature check always run); otherwise it runs as before.
