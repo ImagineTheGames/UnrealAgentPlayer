@@ -432,6 +432,9 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
         # True once the REAL command (not an identity probe) was written to the editor in this
         # call. From then on the script may have run, so it must never be sent a second time.
         self._command_delivered = False
+        # The node THIS call chose to run on. If its process is gone when the call fails, the
+        # failure is "the editor died", whatever the socket said (17tm466fqyb).
+        self._call_target: dict[str, Any] | None = None
         # Set by _read_command_result when recv timed out (as opposed to a clean EOF).
         self._read_timed_out = False
 
@@ -492,6 +495,47 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
         # crossing the caller needs to know happened.
         self.last_rejected = []
         self._command_delivered = False
+        self._call_target = None
+        self._read_timed_out = False
+        try:
+            return self._exec_with_retries(code, unattended=unattended, exec_mode=exec_mode)
+        except AgentError as exc:
+            died = self._died_error()
+            if died is None:
+                raise
+            raise died from exc
+
+    # A crashing editor can drop the socket a little before its process is gone.
+    DEAD_EDITOR_WAIT = 10.0
+
+    def _died_error(self) -> AgentError | None:
+        """UE_EDITOR_DIED when the process this call was running on has exited, else None."""
+        target = self._call_target
+        pid = int((target or {}).get("pid") or 0)
+        if not pid:
+            return None
+        # A read timeout means the socket is still open: a busy editor, so check once and do
+        # not wait. Anything else may be an exit still in progress.
+        deadline = time.monotonic() + (0.0 if self._read_timed_out else self.DEAD_EDITOR_WAIT)
+        while _pid_alive(pid):
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.1)
+        self._forget_node()
+        ran = ("The command had already been sent, so it may have partly run."
+               if self._command_delivered else "The command was never sent.")
+        return AgentError(
+            ErrorCode.UE_EDITOR_DIED,
+            f"The editor exited during this call: {self.describe_node(target)}. {ran} "
+            f"Check Saved/Crashes and Saved/Logs.",
+            retry_hint="Do not retry: the process is gone. Read the newest folder in "
+                       "Saved/Crashes, then bring the editor back with the project's restart "
+                       "script.",
+            recoverable=False,
+        )
+
+    def _exec_with_retries(self, code: str, *, unattended: bool,
+                           exec_mode: str) -> dict[str, Any]:
         last_exc: AgentError | None = None
         for attempt in range(self.CONNECTION_RETRIES):
             try:
@@ -533,6 +577,7 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
             if cached is not None and self._ping_node(mcast, dest, str(cached["node"])):
                 self._prior_target = self.last_target
                 self.last_target = cached
+                self._call_target = cached
                 self._last_candidates = [cached]
                 result = self._run_on_node(mcast, dest, str(cached["node"]), code,
                                            unattended, exec_mode, real=True)
@@ -563,6 +608,7 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
             if target is None:
                 self._forget_node()
                 raise self._no_match_error(nodes)
+            self._call_target = self.last_target
             self._remember_node(self.last_target)
             result = self._run_on_node(mcast, dest, target, code, unattended, exec_mode,
                                        real=True)

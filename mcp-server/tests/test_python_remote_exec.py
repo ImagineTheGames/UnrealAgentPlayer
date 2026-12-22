@@ -16,6 +16,7 @@ test created. Do not add a fake that talks to anyone who pings.
 """
 
 import json
+import os
 import socket
 import struct
 import threading
@@ -198,7 +199,7 @@ class _FakeEditor:
                 pass
             success, result = True, "None"
             if "UAPNODE" in command:
-                ident = json.dumps({"project": self.project, "role": "editor", "pid": 4242,
+                ident = json.dumps({"project": self.project, "role": "editor", "pid": os.getpid(),
                                     "cmdline": "UnrealEditor.exe Fake.uproject"})
                 if exec_mode == "EvaluateStatement":
                     # UE hands an evaluated value back as its repr, and prints nothing.
