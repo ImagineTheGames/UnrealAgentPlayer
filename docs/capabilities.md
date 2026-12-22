@@ -287,6 +287,8 @@ Pure Python — no engine change. Use it to fail a change that regresses the fra
 `exec_python` is the escape hatch for anything not exposed as a tool: load a level, read a pawn transform, possess a pawn, spawn an actor, query subsystems.
 
 > **Multi-editor targeting.** Python Remote Execution is multicast; if more than one editor is open, the first responder answers. The client supports a project-substring filter so you can target a specific editor. Remote Control (HTTP, per-port) is unambiguous by port.
+>
+> **Network exposure.** The command port listens on `127.0.0.1` only. The UDP discovery socket binds `0.0.0.0` by default, because an editor whose *Multicast Bind Address* is `0.0.0.0` does not hear a loopback-only client. If every editor uses `127.0.0.1` (UE's default), set `UAP_MULTICAST_BIND=127.0.0.1`.
 
 ---
 

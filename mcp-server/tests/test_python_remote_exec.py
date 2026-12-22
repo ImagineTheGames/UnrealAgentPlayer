@@ -29,6 +29,8 @@ from unreal_agent_player.errors import AgentError, ErrorCode
 from unreal_agent_player.transport import PythonRemoteExecClient
 
 FAKE_PROJECT = "/fake/Fake.uproject"
+# Every socket in the suite stays on this machine (see conftest.py).
+LOOPBACK = "127.0.0.1"
 
 
 def test_encode_roundtrip():
@@ -70,7 +72,7 @@ def _multicast_available() -> bool:
     try:
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        probe.bind(("0.0.0.0", PythonRemoteExecClient.MULTICAST_PORT))
+        probe.bind((LOOPBACK, PythonRemoteExecClient.MULTICAST_PORT))
         probe.close()
         return True
     except OSError:
@@ -149,8 +151,9 @@ class _FakeEditor:
         grp, port = PythonRemoteExecClient.MULTICAST_GROUP, PythonRemoteExecClient.MULTICAST_PORT
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        mreq = struct.pack("4s4s", socket.inet_aton(grp), socket.inet_aton("0.0.0.0"))
+        sock.bind((LOOPBACK, port))
+        mreq = struct.pack("4s4s", socket.inet_aton(grp), socket.inet_aton(LOOPBACK))
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(LOOPBACK))
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
         sock.settimeout(0.2)
