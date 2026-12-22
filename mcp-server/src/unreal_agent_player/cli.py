@@ -2025,6 +2025,7 @@ def _instances(args) -> int:
                 "role": info.get("role"),
                 "project": info.get("project"),
                 "cmdline": info.get("cmdline"),
+                "gc_fix": info.get("gc_fix"),      # py_type_fix: "fixed" or "not needed" is healthy
                 "selected_by_default": (client._matches_project(info)
                                         and info.get("role") == "editor"),
                 "describe": PythonRemoteExecClient.describe_node(info),
