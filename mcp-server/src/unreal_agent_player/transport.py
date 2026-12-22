@@ -600,6 +600,9 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
                 if target is not None:
                     break
             if not nodes:
+                gone = self._not_running_error()
+                if gone is not None:
+                    raise gone
                 raise AgentError(
                     ErrorCode.UE_REMOTE_EXEC_OFF,
                     "No Unreal node answered Python Remote Execution ping.",
@@ -618,6 +621,32 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
             return result
         finally:
             mcast.close()
+
+    def _not_running_error(self) -> AgentError | None:
+        """UE_EDITOR_NOT_RUNNING when no node answered because no editor has the project open,
+        else None (an editor is there, or it cannot be told: remote exec is the suspect)."""
+        if self._node_instance.lower() != "editor":
+            return None
+        # Imported here: coordination is only needed on this failure path.
+        from unreal_agent_player import coordination, rebuild_broker
+
+        want = self._node_project_substr
+        if coordination.editor_process_open(want) is not False:
+            return None
+        saved = "the project's Saved"
+        root = rebuild_broker.project_root()
+        uproject = os.environ.get("UAP_UPROJECT", "").strip()
+        if root is not None and (not want or want.lower() in uproject.lower()):
+            saved = str(root / "Saved")
+        sep = os.sep if saved != "the project's Saved" else "/"
+        which = f" for project '{want}'" if want else ""
+        return AgentError(
+            ErrorCode.UE_EDITOR_NOT_RUNNING,
+            f"No editor{which} is running, so nothing was sent. To see how the last session "
+            f"ended, read {saved}{sep}Logs; a new folder in {saved}{sep}Crashes means it crashed.",
+            retry_hint="Start the editor with the project's restart script, then re-run.",
+            recoverable=False,
+        )
 
     # --- proven-node cache ---
 
