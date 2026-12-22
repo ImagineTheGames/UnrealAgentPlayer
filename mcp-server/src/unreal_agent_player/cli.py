@@ -3742,6 +3742,9 @@ def _sample(args) -> int:
             body.update(json.loads(raw) if isinstance(raw, str) else (raw or {}))
             body["stats"] = _sample_stats(body.get("samples") or [])
             body.update(_throttle.sampler_annotation(body["stats"].get("hz")))
+            warns = _sample_warnings(body)
+            if warns:
+                body["warnings"] = warns
             if args.summary:
                 body.pop("samples", None)
     except (AgentError, json.JSONDecodeError) as exc:
@@ -3760,6 +3763,12 @@ def _sample_warnings(body: dict) -> list:
     if body.get("world_ended"):
         out.append("STALE: the PIE world this series sampled has ended; these samples are from a "
                    "previous session, not the live world. Start a new series.")
+    elif body.get("object_gone"):
+        out.append("STALE: the sampled object no longer exists (destroyed); these samples are "
+                   "from before that, not a live reading. Start a new series.")
+    if body.get("last_error"):
+        out.append(f"READ FAILED: at least one in-engine read failed ({body['last_error']}). "
+                   "Samples may stop early or have gaps; cross-check with a live read.")
     samples = body.get("samples") or []
     if len(samples) >= 10:
         vals = [json.dumps(s.get("v"), sort_keys=True) for s in samples]
