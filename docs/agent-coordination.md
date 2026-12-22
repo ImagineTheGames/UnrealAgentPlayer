@@ -620,3 +620,15 @@ The machine-wide lock ships the same way, and needs nothing from either project:
 `uap.ps1` launchers already resolve to the same repo and venv, so it is live for both the moment
 this lands. Nothing in a launcher changes -- `UAP_PROJECT` is what the lock reads to tell the two
 apart, and both already pin it.
+
+## Blocked is not abandoned (17tm466gazq)
+
+An attended call that opens a modal dialog freezes the game thread and makes no further calls,
+so TTL alone cannot tell it from an abandoned lease.
+
+- While the holder's own uap call is still running (live process), its lease neither ages out on
+  TTL nor is evicted as `editor_unresponsive`. Bounded by `UAP_BLOCKED_HOLD_MAX` (1800 s from the
+  start of the call). A dead or finished call gives no protection, so abandoned leases still expire.
+- A fresh non-rebuild exclusive lease is not granted while the editor process is up and Remote
+  Control does not answer (`editor_not_answering`). The waiter keeps its place. This covers the
+  case where the call already timed out and its lease lapsed while the dialog is still open.
