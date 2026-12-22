@@ -23,6 +23,7 @@ from unreal_agent_player import social_guard as _social
 from unreal_agent_player import throttle as _throttle
 from unreal_agent_player import vr_simulator as _vr_sim
 from unreal_agent_player.errors import AgentError, ErrorCode
+from unreal_agent_player.matexpr_guard import delete_expression_refusal
 from unreal_agent_player.nav_guard import (
     EXEC_NAV_ALIAS_RE as _EXEC_NAV_ALIAS_RE,
 )
@@ -1844,6 +1845,14 @@ def _exec(args) -> int:
         refusal = None
     if refusal:
         body = {"ok": False, "error": refusal}
+        _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
+        _emit(body)
+        return 1
+    # Before anything that talks to the editor. No override flag: the editor does not survive it.
+    source = getattr(args, "scan_code", None) or code
+    dm = delete_expression_refusal(source, _exec_included_source(source, getattr(args, "script_path", None)))
+    if dm:
+        body = {"ok": False, "error": dm}
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
         _emit(body)
         return 1
