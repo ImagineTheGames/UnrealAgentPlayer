@@ -2142,6 +2142,61 @@ namespace
             TEXT("survives); use `uap rc ReleaseSlatePointerCapture`."), User, *Holder));
     }
 
+    /**
+     * What Slate will test when the button comes back up, read between the down and the up.
+     * A click that reports handled and changes nothing, with no captor left behind, looks the
+     * same from outside whatever failed [17tm466mbdu]; these fields tell the cases apart:
+     * not hovered, no capture, a drag-drop eating the pointer - or all of them fine, in which
+     * case Slate fired OnClicked and the failure is above Slate.
+     */
+    void UAPReportPressState(int32 User, FVector2D At, const TSharedRef<FJsonObject>& O)
+    {
+        FSlateApplication& App = FSlateApplication::Get();
+        const TSharedPtr<FSlateUser> SlateUser = App.GetUser(User);
+        if (!SlateUser.IsValid()) { return; }
+
+        TSharedRef<FJsonObject> S = MakeShared<FJsonObject>();
+        S->SetBoolField(TEXT("app_active"), App.IsActive());
+        S->SetBoolField(TEXT("drag_drop_active"), SlateUser->IsDragDropping());
+        S->SetBoolField(TEXT("faking_touch"), App.IsFakingTouchEvents());
+
+        FString Captor;
+        for (const FWidgetPath& P : SlateUser->GetCaptorPaths())
+        {
+            if (P.IsValid() && P.Widgets.Num() > 0)
+            {
+                Captor = UAPDescribeSlateWidget(P.Widgets.Last().Widget);
+                break;
+            }
+        }
+        S->SetStringField(TEXT("captor_after_down"), Captor);
+
+        // Leafmost widget with "Button" in its type (SButton, SCommonButton): Slate has no RTTI.
+        const FWidgetPath Path = App.LocateWindowUnderMouse(
+            At, UAPWindowsForPoint(At, User), /*bIgnoreEnabledStatus*/ false, User);
+        for (int32 i = Path.IsValid() ? Path.Widgets.Num() - 1 : -1; i >= 0; --i)
+        {
+            const TSharedRef<SWidget> W = Path.Widgets[i].Widget;
+            if (!W->GetType().ToString().Contains(TEXT("Button"))) { continue; }
+            const bool bHovered = W->IsHovered();
+            const bool bCaptured = W->HasMouseCapture();
+            S->SetStringField(TEXT("button"), UAPDescribeSlateWidget(W));
+            S->SetBoolField(TEXT("button_hovered"), bHovered);
+            S->SetBoolField(TEXT("button_has_capture"), bCaptured);
+            if (!bHovered || !bCaptured)
+            {
+                O->SetStringField(TEXT("press_warning"), FString::Printf(
+                    TEXT("'%s' was %s between down and up. A default (DownAndUp) button fires ")
+                    TEXT("OnClicked only when hovered AND holding capture at release, so this ")
+                    TEXT("click probably did nothing. Verify state; see press_state."),
+                    *UAPDescribeSlateWidget(W),
+                    !bHovered ? TEXT("NOT HOVERED") : TEXT("NOT holding mouse capture")));
+            }
+            break;
+        }
+        O->SetObjectField(TEXT("press_state"), S);
+    }
+
     /** Shared body of `mouse move` and the implicit move inside `mouse click`. */
     FString UAPMoveAgentCursor(FVector2D Target, int32 User, const TSharedRef<FJsonObject>& O)
     {
@@ -2331,10 +2386,12 @@ FString FAgentInput::ClickMouseJson(EAgentMouseButton Btn, const FString& XStr, 
     }
 
     const FVector2D At = GetAgentCursorPos();
-    // Down then up at the SAME point. SButton captures the pointer on the down and fires
-    // OnClicked from the up, whose own test is MyGeometry.IsUnderLocation(event position) --
-    // so the position on the event is what makes this a click and not a no-op.
+    // Down then up at the SAME point. SButton captures the pointer on the down and, with the
+    // default DownAndUp method, fires OnClicked from the up ONLY if it is still hovered
+    // (IsHovered(), set by the move's OnMouseEnter - not a geometry test for a mouse) and still
+    // holds that capture. Read both between the two events: afterwards they are gone.
     const bool bDown = InjectMouseButtonAt(Btn, /*bPressed*/ true, At, User);
+    UAPReportPressState(User, At, O);
     const bool bUp   = InjectMouseButtonAt(Btn, /*bPressed*/ false, At, User);
     O->SetBoolField(TEXT("down_handled"), bDown);
     O->SetBoolField(TEXT("up_handled"), bUp);
