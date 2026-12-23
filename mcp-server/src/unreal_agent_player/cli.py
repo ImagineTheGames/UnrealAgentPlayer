@@ -581,13 +581,68 @@ def _report_diag(args) -> int:
     return 0 if body["ok"] else 1
 
 
+_FINISH_NOT_DONE = "The report was NOT finished, it is still open."
+_FINISH_USAGE = ('usage: uap report finish pass|fail ("<summary>" | --summary TEXT | '
+                 '--summary-file PATH, - for stdin) [--agent TOKEN] [--keep-pie] [--no-open]')
+
+
+def _read_summary_file(path: str) -> str:
+    """The summary from a file, or stdin for '-'. Honours a BOM: Windows PowerShell 5.1 writes
+    UTF-16 with `>` and UTF-8-with-BOM with Set-Content -Encoding utf8."""
+    if path == "-":
+        raw = sys.stdin.buffer.read()
+    else:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    bom16 = raw.startswith((b"\xff\xfe", b"\xfe\xff"))
+    text = raw.decode("utf-16" if bom16 else "utf-8-sig").strip()
+    if not text:
+        raise ValueError("it is empty")
+    return text
+
+
+def _finish_summary(args) -> str:
+    """The one summary `report finish` was given; ValueError names what is wrong."""
+    path = getattr(args, "summary_file", None)
+    given = [v for v in (args.summary, getattr(args, "summary_flag", None), path) if v is not None]
+    if len(given) != 1:
+        raise ValueError("give the summary exactly once: the positional, --summary TEXT or "
+                         "--summary-file PATH")
+    if path is None:
+        return given[0]
+    try:
+        return _read_summary_file(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot use --summary-file {path}: {exc}") from exc
+
+
+def _parse_argv(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
+    """parse_args, except that leftovers on `report finish` are handled here. argparse fills an
+    optional positional as soon as it has passed `verdict`, so a summary written AFTER an option
+    (`finish pass --agent x "text"`) comes back as a leftover. A real leftover is reported under
+    `report finish`, not as the top-level `usage: uap` (ClickUp 17tm466gr3g)."""
+    args, extra = parser.parse_known_args(argv)
+    if not extra:
+        return args
+    if getattr(args, "rcmd", None) != "finish":
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")
+    if args.summary is None and len(extra) == 1 and not extra[0].startswith("--"):
+        args.summary = extra[0]
+        return args
+    shown = ", ".join(repr(e if len(e) <= 60 else e[:60] + "...") for e in extra[:4])
+    more = f" (+{len(extra) - 4} more)" if len(extra) > 4 else ""
+    print(f"report finish: unrecognized argument(s): {shown}{more}. A long or quoted summary "
+          f"that the shell split apart goes in --summary-file. {_FINISH_NOT_DONE}\n"
+          f"{_FINISH_USAGE}", file=sys.stderr)
+    raise SystemExit(2)
+
+
 def _report_finish(args) -> int:
-    pos, flag = args.summary, getattr(args, "summary_flag", None)
-    if (pos is None) == (flag is None):
-        print("report finish: give the summary exactly once, as the positional or --summary TEXT "
-              "(the report was NOT finished, still open)", file=sys.stderr)
+    try:
+        summary = _finish_summary(args)
+    except ValueError as exc:
+        print(f"report finish: {exc}. {_FINISH_NOT_DONE}", file=sys.stderr)
         return 2
-    summary = flag if flag is not None else pos
     s = _require_active(getattr(args, "agent", None))
     if s is None:
         return 2
@@ -5422,6 +5477,7 @@ REPORT (a verification is NOT done until `report finish` emits the HTML report; 
   uap report assert "<label>" pass|fail "<evidence>"
   uap report note "<text>"
   uap report finish pass|fail "<summary>"   # pass w/o screenshot -> FAIL; also auto-stops PIE (--keep-pie to skip)
+    long or quoted summary: --summary-file <path>  (- = stdin)
   -> attach proof: `uap screenshot <abs.png>` (auto-attaches), or `uap report screenshot <file>`
   -> finish opens the report in the browser by default (a browser page is fine; uap never
      activates a GAME or EDITOR window). Each run REPLACES the window the previous report
@@ -5670,6 +5726,15 @@ VR HANDS (the injected Quest controllers -- drive the REAL VR pawn's hands with 
                                        grip, trigger, aim, state, clear), never every player.
   Rig recipe (possess the VR pawn in flat PIE, camera as the head): the project's own docs.
   What this cannot be: real OpenXR input, an interaction profile, a stereo/Quest render, feel.
+  Worked example (VR pawn possessed, poses are TRACKING space, cm):
+    uap xr grip right 1 --seconds 60 --agent <tok>     # long hold first: the default is 1 s
+    uap xr pose right 30 20 100 --pitch -30 --agent <tok>
+    uap xr state --agent <tok>                         # what the injected controller answers
+    uap xr release right grip --agent <tok>
+    uap xr clear --agent <tok>
+  The buttons are separate from the pose: `xr grip|trigger`, or `rc InjectXRButton` for one raw
+  key event. A pose is InjectXRControllerPose; the plugin refuses it with XR_POSE_NO_EFFECT when
+  the XR system reports no enabled HMD. ok:true is not proof: read the hand or the game state.
 
 MOUSE (a captured viewport pins the pointer -- the POSITION is the hard part, not the click)
   uap input mouse move <x> <y>         put the agent cursor at an ABSOLUTE screen point
@@ -5859,9 +5924,9 @@ VERBS (uap help <verb>)
   sample start|read|stop         per-frame property series, --name for several at once
   log cursor|tail|since          editor log ring; --grep, cursor-based sweeps
   helpers | instances            project test helpers | which processes answer
-  batch "<cmd>" ... | --file f   several verbs in one process
+  batch "<cmd>" ... | --file f   many verbs in one process
   timing report [--agent X] [--since 1h]   per-agent uap time, waits, think-time gaps
-TOPICS: mistakes, coordination, machine, mouse, recipes, speed, flags, output
+TOPICS: mistakes, coordination, machine, mouse, xr, recipes, speed, flags, output
 MORE: docs/agent-testing.md, docs/capabilities.md, docs/known-issues.md
 """
 
@@ -5905,7 +5970,8 @@ _HELP_SECTIONS = {
     "viewport": ("DRIVE + OBSERVE",), "device": ("DRIVE + OBSERVE",),
     "level": ("LEVEL (",),
     "instances": ("DRIVE + OBSERVE", "FLAGS:"),
-    "input": ("SUSTAINED INPUT", "MOUSE"),
+    "input": ("SUSTAINED INPUT", "VR HANDS", "MOUSE"),
+    "xr": ("VR HANDS",),
     "mouse": ("MOUSE",),
     "sample": ("SAMPLING + LOGS",), "log": ("SAMPLING + LOGS",), "audio": ("SAMPLING + LOGS",),
     "recipes": ("RECIPES",),
@@ -5915,7 +5981,7 @@ _HELP_SECTIONS = {
 }
 _HELP_HEADS = ("COMMON MISTAKES", "PREFLIGHT", "REPORT", "PLAY-IN-EDITOR",
                "MULTI-AGENT COORDINATION", "TWO PROJECTS", "DRIVE + OBSERVE", "LEVEL (", "SUSTAINED INPUT",
-               "MOUSE", "SAMPLING + LOGS", "RECIPES", "SPEED:", "FLAGS:", "MORE:", "NEW:")
+               "VR HANDS", "MOUSE", "SAMPLING + LOGS", "RECIPES", "SPEED:", "FLAGS:", "MORE:", "NEW:")
 
 
 def _help_sections(text: str) -> dict:
@@ -6349,6 +6415,11 @@ def build_parser() -> argparse.ArgumentParser:
     rf.add_argument("summary", nargs="?", default=None)
     rf.add_argument("--summary", dest="summary_flag", default=None, metavar="TEXT",
                     help="alias for the positional summary")
+    rf.add_argument("--summary-file", default=None, metavar="PATH",
+                    help="read the summary from a file, - for stdin (UTF-8, or a BOM-marked "
+                         "UTF-16). Use it for long or quoted text: a command line stops at "
+                         "32767 characters and shells split quotes. A project's uap.ps1 takes "
+                         "no PowerShell pipe: give it a path")
     rf.add_argument("--keep-pie", action="store_true",
                     help="do not auto-stop PIE on finish (default: stop it so a finished test "
                          "never leaves the editor stuck in Play-In-Editor)")
@@ -7190,7 +7261,7 @@ def _batch(args) -> int:
 
         def _work(argv=argv, box=box):
             try:
-                box["code"] = _batch_run_step(parser.parse_args(_glue_negative_vectors(list(argv))))
+                box["code"] = _batch_run_step(_parse_argv(parser, _glue_negative_vectors(list(argv))))
             except SystemExit as exc:        # argparse refused the step's own arguments
                 box["code"] = int(exc.code or 2)
             except Exception as exc:         # a bad step must not kill the whole batch
@@ -7495,8 +7566,8 @@ def main(argv: list[str] | None = None) -> int:
     args = None
     rc = 1
     try:
-        args = build_parser().parse_args(
-            _glue_negative_vectors(list(sys.argv[1:] if argv is None else argv)))
+        args = _parse_argv(build_parser(), _glue_negative_vectors(
+            list(sys.argv[1:] if argv is None else argv)))
         rc = _run_parsed(args)
         return rc
     except SystemExit as exc:
