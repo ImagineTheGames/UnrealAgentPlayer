@@ -56,7 +56,7 @@ def _probe(monkeypatch, hand, unreal):
     monkeypatch.setitem(sys.modules, "unreal", unreal)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        exec(xr_delivery.delivery_code(hand), {"UAP_WORLD": object()})
+        exec(xr_delivery.delivery_code(hand), {"UAP_WORLD": object()})  # noqa: S102
     return xr_reach.parse_probe([buf.getvalue()])
 
 
