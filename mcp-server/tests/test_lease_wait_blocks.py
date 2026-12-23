@@ -33,9 +33,9 @@ def _hold(agent="A"):
 
 def test_wait_turn_blocks_full_seconds_when_original_budget_is_spent():
     _hold()
-    # --wait 1.0 with --max-block 0.2: at most 0.8s of budget is left for the 1.5s resume. The gap
+    # --wait 2.1 with --max-block 1.0: at most 1.1s of budget is left for the 1.5s resume. The 1.1s
     # also absorbs a slow first acquire: with 0.1s of slack a busy machine spent the whole budget.
-    r = co.acquire("demo", "exclusive", reason="pie", agent="B", wait=1.0, max_block=0.2)
+    r = co.acquire("demo", "exclusive", reason="pie", agent="B", wait=2.1, max_block=1.0)
     assert r["still_waiting"] and r["position"] == 1
     t0 = time.time()
     r = co.wait_turn("demo", agent="B", seconds=1.5)
