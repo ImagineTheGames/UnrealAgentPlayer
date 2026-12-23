@@ -547,8 +547,11 @@ def _holder_alive(h: dict) -> bool:
 # A holder whose own uap call is still running is BLOCKED, not gone: an attended call that opens a
 # modal dialog freezes the game thread, makes no further calls to heartbeat with, and used to lose
 # its lease mid-wait to an agent that then drove the frozen editor (17tm466gazq, 2026-09-28).
-# Bounded, so a call that never returns cannot hold the editor for ever.
-BLOCKED_HOLD_MAX = 1800.0
+# Bounded, so a call that never returns cannot hold the editor for ever. 15 minutes: above the
+# 600 s pie/level TTL (a lower bound would protect nothing those leases do not already have) and
+# far above the built-in call limits (exec answer 30 s, level open 180 s). Only a wedged client or
+# a huge caller-chosen duration reaches it, and the whole queue waits while it does.
+BLOCKED_HOLD_MAX = 900.0
 
 
 def blocked_hold_max() -> float:

@@ -627,7 +627,7 @@ An attended call that opens a modal dialog freezes the game thread and makes no 
 so TTL alone cannot tell it from an abandoned lease.
 
 - While the holder's own uap call is still running (live process), its lease neither ages out on
-  TTL nor is evicted as `editor_unresponsive`. Bounded by `UAP_BLOCKED_HOLD_MAX` (1800 s from the
+  TTL nor is evicted as `editor_unresponsive`. Bounded by `UAP_BLOCKED_HOLD_MAX` (900 s from the
   start of the call). A dead or finished call gives no protection, so abandoned leases still expire.
 - A fresh non-rebuild exclusive lease is not granted while the editor process is up and Remote
   Control does not answer (`editor_not_answering`). The waiter keeps its place. This covers the

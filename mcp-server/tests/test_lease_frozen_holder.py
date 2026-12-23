@@ -5,6 +5,7 @@ froze, nothing heartbeated, the 600 s TTL lapsed and a second agent was granted 
 Every probe and pid is faked; no editor is involved.
 """
 import os
+from typing import ClassVar
 
 import pytest
 
@@ -18,7 +19,7 @@ class World:
     now = 1_000_000.0
     rc = True               # Remote Control answers
     process = True          # editor process is up
-    dead_pids: set = set()
+    dead_pids: ClassVar[set] = set()
 
 
 @pytest.fixture
@@ -71,7 +72,7 @@ def test_frozen_holder_is_not_evicted_as_unresponsive(w):
 
 def test_returning_call_leaves_the_holder_a_fresh_ttl(w):
     _block("renamer")
-    w.now += 900
+    w.now += 800                                    # past the TTL, inside the bound
     co.end_call(PROJ)
     w.now += 500
     assert _holder() == "renamer"
