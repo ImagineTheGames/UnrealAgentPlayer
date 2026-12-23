@@ -14,6 +14,9 @@ fi
 cd "$root/mcp-server" || exit 1
 PY="./.venv/Scripts/python.exe"
 [ -x "$PY" ] || PY="python"
+# Test THIS checkout's package. In a worktree that borrows another checkout's venv, the venv's
+# editable install would otherwise import that other checkout, and a pass would say nothing.
+export PYTHONPATH="$root/mcp-server/src"
 echo "[prepush-check] ruff check src tests"
 "$PY" -m ruff check src tests || exit 1
 echo "[prepush-check] pytest -q"
