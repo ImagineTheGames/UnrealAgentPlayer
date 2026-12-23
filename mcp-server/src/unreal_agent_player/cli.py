@@ -207,7 +207,7 @@ def _briefen(obj):
         return out
     if cmd == "lease" and sub == "release":
         out = {"ok": obj.get("ok"), "released": obj.get("released")}
-        for k in ("pie_live", "error"):
+        for k in ("pie_live", "busy", "coordination_unsafe", "error"):
             if obj.get(k):
                 out[k] = obj[k]
         if obj.get("lease_evicted"):
@@ -6116,6 +6116,7 @@ def _lease(args) -> int:
         # refusal rather than a traceback: a traceback through a PowerShell tool comes back as
         # NativeCommandError with the message stripped, which reads as a silent failure.
         _emit({"ok": False, "coordination_unsafe": True, "cmd": f"lease {args.lease_cmd}",
+               "busy": isinstance(exc, _coord.LeaseUnavailable),      # True = just retry
                "error": str(exc),
                "hint": "nothing was granted or released. Retry; if it persists, `uap lease "
                        "status` and check no agent is wedged holding the editor."})
@@ -6153,11 +6154,16 @@ def _lease_inner(args) -> int:
                                           pid=pid, wait=wait if mb is None else min(wait, mb),
                                           ttl=ttl, task=task)
             if mach.get("busy"):
-                _coord.release(proj, agent=res["agent"])
                 res = dict(mach)
                 res["hint"] = ("another PROJECT on this machine holds the foreground; your "
                                "project lease was released again so it does not block your own "
                                "team. `uap lease machine-status` names the holder.")
+                try:
+                    _coord.release(proj, agent=res["agent"])
+                except _coord.LeaseUnavailable as exc:
+                    res["error"] = str(exc)
+                    res["hint"] = ("another PROJECT holds the machine and your project lease "
+                                   "could NOT be given back. Run `uap lease release`.")
             else:
                 res["machine"] = mach
     elif cmd == "machine-status":
@@ -6213,9 +6219,15 @@ def _lease_inner(args) -> int:
             # An evicted note (`lease_evicted`) means the caller's lease was already voided, so it
             # owns no project turn: it frees only its own hold, never another agent's (a restart
             # evicted `highlight`, whose release then freed `carryjitter`'s machine turn).
-            res["machine"] = _coord.release_machine(
-                agent=res["agent"], project=proj,
-                project_wide=bool(res.get("was_exclusive")))
+            try:
+                res["machine"] = _coord.release_machine(
+                    agent=res["agent"], project=proj,
+                    project_wide=bool(res.get("was_exclusive")))
+            except _coord.LeaseUnavailable as exc:
+                res.update({"ok": False, "busy": True, "coordination_unsafe": True,
+                            "error": str(exc),
+                            "hint": "the project lease was released but the machine hold was "
+                                    "not. Run the same `uap lease release` again."})
     elif cmd == "heartbeat":
         res = _coord.heartbeat(proj, agent=args.agent, task=_task_label(args))
         # ...and the machine hold that went with the lease. A `2p` session is driven through

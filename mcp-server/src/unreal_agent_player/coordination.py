@@ -369,6 +369,12 @@ class LeaseStateUnreadable(CoordinationError):
     """The lease file exists but its contents could not be parsed."""
 
 
+class LeaseStateBusy(LeaseUnavailable):
+    """The state file could not be replaced: somebody held it open for longer than the sharing
+    retry in `atomic_io`. Nothing was written, so no decision was made. Retryable (17tm466t214).
+    """
+
+
 # Which lock file this process currently owns, and with what token. There is no nesting in this
 # module -- every critical section acquires and releases the same scope's lock -- so one entry
 # per scope is enough.
@@ -526,7 +532,13 @@ def _save(project: str | None, state: dict) -> None:
     on both Windows and POSIX, so a reader now sees either the previous state or the new one,
     never a partial one.
     """
-    atomic_write_text(_lease_path(project), json.dumps(state, indent=2))
+    path = _lease_path(project)
+    try:
+        atomic_write_text(path, json.dumps(state, indent=2))
+    except PermissionError as exc:
+        raise LeaseStateBusy(
+            f"lease state {path} could not be replaced, probably held open by another process "
+            f"({exc.strerror or exc}). Nothing was written; retry.") from exc
 
 
 def _holder_alive(h: dict) -> bool:
@@ -1604,6 +1616,28 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
     ppid0_start = _proc_start(ppid0)
     polls = 0
     lock_misses = 0
+    state_misses = 0
+    on_disk = resume        # is our place recorded in the state file?
+
+    def _missed_poll(counter: dict, why: str) -> dict | None:
+        """A poll that decided nothing. Returns the still-waiting answer when the harness-safe
+        block is up, else sleeps one poll and returns None."""
+        if parking and _now() >= block_deadline:
+            return {"ok": False, "granted": False, "held": False, "still_waiting": True,
+                    "state": "WAITING", "busy": True, "agent": agent, "mode": mode,
+                    "holder": holder, "position": position, "queue_position": position,
+                    "queue_length": queue_len, "queue_ahead": ahead, **counter,
+                    "waited_seconds": round(_now() - started, 1),
+                    "parked_seconds": round(_park_ttl()),
+                    "give_up_in_seconds": max(0, round(deadline - _now())),
+                    "resume": f"uap lease wait --agent {agent}",
+                    "hint": f"{why}; your place is KEPT. Resume."}
+        if parking:
+            time.sleep(min(POLL_SECONDS, max(0.05, block_deadline - _now())))
+        else:
+            time.sleep(POLL_SECONDS)
+        return None
+
     while True:
         polls += 1
         if not first and _orphaned(ppid0, ppid0_start):
@@ -1618,6 +1652,8 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
                         "give_up_at": 0, "lost_at": _now(), "dead": True}
                 _dequeue(state, agent)
                 _save(project, state)
+            except LeaseStateBusy:
+                pass        # the dead caller's entry is evicted by liveness anyway
             finally:
                 _release_filelock(project)
             return {"ok": False, "granted": False, "held": False, "still_waiting": False,
@@ -1639,23 +1675,12 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
             lock_misses += 1
             if _now() >= deadline:
                 raise      # budget spent: surface it (the CLI reports coordination_unsafe)
-            if parking and _now() >= block_deadline:
-                return {"ok": False, "granted": False, "held": False, "still_waiting": True,
-                        "state": "WAITING", "busy": True, "agent": agent, "mode": mode,
-                        "holder": holder, "position": position, "queue_position": position,
-                        "queue_length": queue_len, "queue_ahead": ahead,
-                        "lock_timeouts": lock_misses,
-                        "waited_seconds": round(_now() - started, 1),
-                        "parked_seconds": round(_park_ttl()),
-                        "give_up_in_seconds": max(0, round(deadline - _now())),
-                        "resume": f"uap lease wait --agent {agent}",
-                        "hint": "coordination lock was busy; your place is KEPT. Resume."}
-            if parking:
-                time.sleep(min(POLL_SECONDS, max(0.05, block_deadline - _now())))
-            else:
-                time.sleep(POLL_SECONDS)
+            res = _missed_poll({"lock_timeouts": lock_misses}, "coordination lock was busy")
+            if res is not None:
+                return res
             continue
         evicted = None
+        state_busy = None
         try:
             state, evicted = _refresh(project, rc)
             mine = _holds_already(state, mode, agent)
@@ -1744,9 +1769,23 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
             queue_len = len(state.get("waiters", []))
             # Persist the registration/heartbeat, so every other waiter can see our place.
             _save(project, state)
+            on_disk = True
+        except LeaseStateBusy as exc:
+            # Nothing was written, so our queue entry (if any) is as it was: a missed poll.
+            state_busy = exc
         finally:
             _release_filelock(project)
             _after_eviction(project, evicted)
+        if state_busy is not None:
+            state_misses += 1
+            # Out of budget, or nothing on disk to resume from: the caller must be told to retry
+            # rather than that a place is being kept for it.
+            if _now() >= deadline or (parking and _now() >= block_deadline and not on_disk):
+                raise state_busy
+            res = _missed_poll({"state_write_failures": state_misses}, "lease state was busy")
+            if res is not None:
+                return res
+            continue
         if parking and _now() >= block_deadline and (resume or _now() < deadline):
             # Harness-safe return: still queued, place kept (parked_until was set above).
             res = {"ok": False, "granted": False, "held": False, "still_waiting": True,
@@ -1790,6 +1829,8 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
                             "lease_ttl": ttl, "give_up_at": 0, "lost_at": _now()}
                 _dequeue(state, agent)
                 _save(project, state)
+            except LeaseStateBusy:
+                pass        # the entry ages out on its own (_WAITER_TTL / park TTL)
             finally:
                 _release_filelock(project)
             res = {"ok": False, "granted": False, "state": "WAITING", "busy": True,
@@ -1842,7 +1883,10 @@ def wait_turn(project: str | None, *, agent: str | None = None, seconds: float =
         ex = state.get("exclusive")
         held_ex = bool(ex) and ex.get("agent") == agent
         held_sh = any(h.get("agent") == agent for h in state.get("shared", []))
-        _save(project, state)
+        try:
+            _save(project, state)
+        except LeaseStateBusy:
+            pass            # only housekeeping; the acquire below retries and reports
     finally:
         _release_filelock(project)
         _after_eviction(project, evicted)

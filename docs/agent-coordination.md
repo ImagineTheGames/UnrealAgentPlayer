@@ -418,6 +418,11 @@ in place. This used to be fail-open, and on 2026-10-22 one such error during a w
 Out's PIE with no machine record while Project Broken Wings was in PIE, after which PBW's next
 `pie start` was granted too. `UAP_MACHINE_LOCK=0` remains the deliberate escape hatch.
 
+**A state file that cannot be replaced is a busy answer.** If something keeps a lease file open
+past that retry (about 2 s), nothing is written and no `lease` verb raises: it answers `ok: false,
+busy: true, coordination_unsafe: true`, so run it again. A waiter treats it as a missed poll and
+keeps its place; a `--max-block` call returns `still_waiting` only if its place is already on disk.
+
 **Never wait on the machine while holding the project lease.** A guarded verb from the agent that
 holds its project's exclusive lease asks for the machine once. If another project has it, the verb
 fails fast and the project lease is given back (so teammates are not queued behind a turn the agent
