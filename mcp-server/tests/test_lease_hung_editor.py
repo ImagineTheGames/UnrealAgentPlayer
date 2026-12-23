@@ -53,8 +53,9 @@ def _ask(agent, reason, wait=0, **kw):
 
 def test_pie_is_not_granted_on_an_unreachable_editor(monkeypatch):
     Rc(monkeypatch, False)
-    # First sighting: inside the grace, a stalled-but-alive editor is not yet "down".
-    assert _ask("early", "pie")["granted"]
+    # First sighting: not yet "down", but not handed over either (17tm466gazq).
+    early = _ask("early", "pie")
+    assert not early["granted"] and early["editor_not_answering"], early
     co.release(PROJ, agent="early")
     _wait_down()
     r = _ask("late", "pie")

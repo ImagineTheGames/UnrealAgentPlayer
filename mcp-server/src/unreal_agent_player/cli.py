@@ -8008,7 +8008,9 @@ def _run_under_machine_lock(args, cmd: str | None, project: str, *,
         tracked = cmd in _REBUILD_GUARDED
         if tracked:
             try:
-                _coord.begin_call(project, _machine_reason(args, cmd))
+                _coord.begin_call(project, _machine_reason(args, cmd),
+                                  agent=getattr(args, "agent", None)
+                                  or os.environ.get("UAP_AGENT_ID") or _coord.default_agent_id())
             except Exception:
                 tracked = False
     requested_at = _coord._now()
