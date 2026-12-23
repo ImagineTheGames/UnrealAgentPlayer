@@ -400,7 +400,13 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
     def __init__(self, discovery_timeout: float = 3.0, exec_timeout: float = 30.0,
                  command_ip: str = "127.0.0.1", node_project_substr: str | None = None,
                  node_instance: str | None = None, agent: str | None = None,
-                 any_agent: bool = False):
+                 any_agent: bool = False, multicast_bind: str | None = None):
+        # The adapter the discovery socket binds and joins on: the client half of UE's
+        # "Multicast Bind Address". The default stays 0.0.0.0 because an editor configured that
+        # way joins on the default adapter, where a loopback-only client does not hear it. Set
+        # $UAP_MULTICAST_BIND=127.0.0.1 (the test suite does) when every editor uses loopback.
+        self._multicast_bind = (multicast_bind or os.environ.get("UAP_MULTICAST_BIND")
+                                or "0.0.0.0")
         # Who is calling, for --instance <name> ownership scoping (17tm466zeq0).
         self._agent = agent
         self._any_agent = any_agent
@@ -432,6 +438,9 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
         # True once the REAL command (not an identity probe) was written to the editor in this
         # call. From then on the script may have run, so it must never be sent a second time.
         self._command_delivered = False
+        # The node THIS call chose to run on. If its process is gone when the call fails, the
+        # failure is "the editor died", whatever the socket said (17tm466fqyb).
+        self._call_target: dict[str, Any] | None = None
         # Set by _read_command_result when recv timed out (as opposed to a clean EOF).
         self._read_timed_out = False
 
@@ -461,9 +470,12 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
     def _make_multicast_socket(self) -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", self.MULTICAST_PORT))
+        sock.bind((self._multicast_bind, self.MULTICAST_PORT))
         mreq = struct.pack("4s4s", socket.inet_aton(self.MULTICAST_GROUP),
-                           socket.inet_aton("0.0.0.0"))
+                           socket.inet_aton(self._multicast_bind))
+        if self._multicast_bind != "0.0.0.0":
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF,
+                            socket.inet_aton(self._multicast_bind))
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, self.MULTICAST_TTL)
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
@@ -492,6 +504,47 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
         # crossing the caller needs to know happened.
         self.last_rejected = []
         self._command_delivered = False
+        self._call_target = None
+        self._read_timed_out = False
+        try:
+            return self._exec_with_retries(code, unattended=unattended, exec_mode=exec_mode)
+        except AgentError as exc:
+            died = self._died_error()
+            if died is None:
+                raise
+            raise died from exc
+
+    # A crashing editor can drop the socket a little before its process is gone.
+    DEAD_EDITOR_WAIT = 10.0
+
+    def _died_error(self) -> AgentError | None:
+        """UE_EDITOR_DIED when the process this call was running on has exited, else None."""
+        target = self._call_target
+        pid = int((target or {}).get("pid") or 0)
+        if not pid:
+            return None
+        # A read timeout means the socket is still open: a busy editor, so check once and do
+        # not wait. Anything else may be an exit still in progress.
+        deadline = time.monotonic() + (0.0 if self._read_timed_out else self.DEAD_EDITOR_WAIT)
+        while _pid_alive(pid):
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.1)
+        self._forget_node()
+        ran = ("The command had already been sent, so it may have partly run."
+               if self._command_delivered else "The command was never sent.")
+        return AgentError(
+            ErrorCode.UE_EDITOR_DIED,
+            f"The editor exited during this call: {self.describe_node(target)}. {ran} "
+            f"Check Saved/Crashes and Saved/Logs.",
+            retry_hint="Do not retry: the process is gone. Read the newest folder in "
+                       "Saved/Crashes, then bring the editor back with the project's restart "
+                       "script.",
+            recoverable=False,
+        )
+
+    def _exec_with_retries(self, code: str, *, unattended: bool,
+                           exec_mode: str) -> dict[str, Any]:
         last_exc: AgentError | None = None
         for attempt in range(self.CONNECTION_RETRIES):
             try:
@@ -533,6 +586,7 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
             if cached is not None and self._ping_node(mcast, dest, str(cached["node"])):
                 self._prior_target = self.last_target
                 self.last_target = cached
+                self._call_target = cached
                 self._last_candidates = [cached]
                 result = self._run_on_node(mcast, dest, str(cached["node"]), code,
                                            unattended, exec_mode, real=True)
@@ -555,6 +609,9 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
                 if target is not None:
                     break
             if not nodes:
+                gone = self._not_running_error()
+                if gone is not None:
+                    raise gone
                 raise AgentError(
                     ErrorCode.UE_REMOTE_EXEC_OFF,
                     "No Unreal node answered Python Remote Execution ping.",
@@ -563,6 +620,7 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
             if target is None:
                 self._forget_node()
                 raise self._no_match_error(nodes)
+            self._call_target = self.last_target
             self._remember_node(self.last_target)
             result = self._run_on_node(mcast, dest, target, code, unattended, exec_mode,
                                        real=True)
@@ -572,6 +630,32 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
             return result
         finally:
             mcast.close()
+
+    def _not_running_error(self) -> AgentError | None:
+        """UE_EDITOR_NOT_RUNNING when no node answered because no editor has the project open,
+        else None (an editor is there, or it cannot be told: remote exec is the suspect)."""
+        if self._node_instance.lower() != "editor":
+            return None
+        # Imported here: coordination is only needed on this failure path.
+        from unreal_agent_player import coordination, rebuild_broker
+
+        want = self._node_project_substr
+        if coordination.editor_process_open(want) is not False:
+            return None
+        saved = "the project's Saved"
+        root = rebuild_broker.project_root()
+        uproject = os.environ.get("UAP_UPROJECT", "").strip()
+        if root is not None and (not want or want.lower() in uproject.lower()):
+            saved = str(root / "Saved")
+        sep = os.sep if saved != "the project's Saved" else "/"
+        which = f" for project '{want}'" if want else ""
+        return AgentError(
+            ErrorCode.UE_EDITOR_NOT_RUNNING,
+            f"No editor{which} is running, so nothing was sent. To see how the last session "
+            f"ended, read {saved}{sep}Logs; a new folder in {saved}{sep}Crashes means it crashed.",
+            retry_hint="Start the editor with the project's restart script, then re-run.",
+            recoverable=False,
+        )
 
     # --- proven-node cache ---
 
@@ -912,7 +996,8 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
         stays silent is a BUSY editor (UE_EDITOR_BUSY), not a reason to re-advertise."""
         cmd_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         cmd_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        cmd_server.bind(("0.0.0.0", 0))
+        # Only the address we advertise: nothing off this machine can reach the command port.
+        cmd_server.bind((self._command_ip, 0))
         cmd_server.listen(1)
         cmd_server.settimeout(2.0)
         cmd_port = cmd_server.getsockname()[1]

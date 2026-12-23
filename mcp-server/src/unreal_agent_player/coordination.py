@@ -44,6 +44,7 @@ import errno
 import json
 import os
 import pathlib
+import re
 import sys
 import time
 import uuid
@@ -543,11 +544,44 @@ def _holder_alive(h: dict) -> bool:
     return _pid_alive(pid)
 
 
+# A holder whose own uap call is still running is BLOCKED, not gone: an attended call that opens a
+# modal dialog freezes the game thread, makes no further calls to heartbeat with, and used to lose
+# its lease mid-wait to an agent that then drove the frozen editor (17tm466gazq, 2026-09-28).
+# Bounded, so a call that never returns cannot hold the editor for ever. 15 minutes: above the
+# 600 s pie/level TTL (a lower bound would protect nothing those leases do not already have) and
+# far above the built-in call limits (exec answer 30 s, level open 180 s). Only a wedged client or
+# a huge caller-chosen duration reaches it, and the whole queue waits while it does.
+BLOCKED_HOLD_MAX = 900.0
+
+
+def blocked_hold_max() -> float:
+    return _env_seconds("UAP_BLOCKED_HOLD_MAX", BLOCKED_HOLD_MAX)
+
+
+def _blocked_in_call(state: dict, h: dict) -> bool:
+    """Does `h`'s agent have a live uap call running against the editor right now?"""
+    agent = h.get("agent")
+    now = _now()
+    for pid, rec in (state.get("inflight") or {}).items():
+        try:
+            if ((rec or {}).get("agent") == agent and agent
+                    and now - float(rec.get("at", 0)) < blocked_hold_max()
+                    and _pid_alive(int(pid))):
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _hold_alive(state: dict, h: dict) -> bool:
+    return _blocked_in_call(state, h) or _holder_alive(h)
+
+
 def _evict_stale(state: dict) -> dict:
     ex = state.get("exclusive")
-    if ex and not _holder_alive(ex):
+    if ex and not _hold_alive(state, ex):
         state["exclusive"] = None
-    state["shared"] = [h for h in state.get("shared", []) if _holder_alive(h)]
+    state["shared"] = [h for h in state.get("shared", []) if _hold_alive(state, h)]
     return state
 
 
@@ -674,6 +708,44 @@ def editor_running(project: str | None) -> bool | None:
         return None                  # an editor we could not identify might be this project's
     _EDITOR_CACHE[key] = (_now(), found)
     return found
+
+
+# UnrealEditor.exe and its config builds (-Win64-DebugGame, -Cmd), not UnrealEditorServices.exe.
+_EDITOR_EXE_RE = re.compile(r"unrealeditor(-win64-\w+)?(-cmd)?\.exe", re.IGNORECASE)
+
+
+def editor_process_open(project_substr: str | None) -> bool | None:
+    """Does any editor process have a project matching `project_substr` open?
+
+    For wording an error, so it matches the way discovery does (substring of the project path, any
+    project when empty) and counts every editor build. False only when certain. None when the
+    process list or a command line could not be read, or an editor names no .uproject (opened
+    through the project browser). `$UAP_EDITOR_LIVENESS=0` forces None.
+    """
+    raw = os.environ.get("UAP_EDITOR_LIVENESS")
+    if raw is not None and raw.strip().lower() in _EDITOR_PROBE_OFF:
+        return None
+    want = (project_substr or "").lower()
+    unknown = False
+    try:
+        from unreal_agent_player import window_capture as wc
+
+        for pid, name in _enumerate_processes():
+            if not _EDITOR_EXE_RE.fullmatch(name):
+                continue
+            _, cmdline = wc._process_info(pid)
+            info = wc.parse_cmdline(cmdline)
+            if cmdline is None:
+                unknown = True
+            elif info.get("game_client"):
+                continue
+            elif not info.get("uproject"):
+                unknown = True
+            elif want in info["uproject"].lower():
+                return True
+    except Exception:
+        return None
+    return None if unknown else False
 
 
 # The seam the eviction logic goes through. Tests (and the suite-wide conftest, which must not let
@@ -949,6 +1021,8 @@ def _evict_dead_editor(state: dict, project: str | None,
         return None                  # fail safe: a broken probe never evicts
     key = _scope_key(project)
     if running is not False:
+        if _blocked_in_call(state, ex):
+            return None              # frozen under the holder's own call: blocked, not abandoned
         down = _rc_down_for(state)
         if not (down > 0 and down >= rc_evict_grace()):
             return None
@@ -1346,6 +1420,19 @@ _EDITOR_DOWN_HINT = ("editor_down: the editor process is up but Remote Control h
                      "a queued Restart-Editor (relaunch-preflight) goes first. Wait for the "
                      "relaunch, then re-acquire -- your queue place is kept while you wait.")
 
+_EDITOR_FROZEN_HINT = ("editor_not_answering: the editor process is up but Remote Control did not "
+                       "answer (a modal dialog waiting for a human, or a hang), so no lease was "
+                       "granted. Keep waiting; do not drive the editor.")
+
+
+def _editor_answers_nothing(project: str | None) -> bool:
+    """With Remote Control already silent: is the editor process POSITIVELY up? Unknown is False."""
+    try:
+        return _editor_probe(project) is True
+    except Exception:
+        return False
+
+
 _POSITION_NOTE_EVERY = 20.0     # seconds between "still waiting" lines on stderr
 
 
@@ -1602,7 +1689,13 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
             editor_down = (not mine and _needs_live_editor(mode, reason)
                            and editor_is_down(state))
             down_for = round(_rc_down_for(state)) if editor_down else 0
-            if not editor_down and _grantable(state, mode, agent) \
+            # Process positively up, Remote Control silent on THIS poll: a modal dialog or a hang.
+            # Do not hand that over, however recent the freeze (the grace above starts at the first
+            # probe, which for a lone acquirer is this one). The waiter keeps its place and is
+            # granted as soon as the editor answers.
+            frozen = (not editor_down and not mine and rc is False
+                      and _needs_live_editor(mode, reason) and _editor_answers_nothing(project))
+            if not editor_down and not frozen and _grantable(state, mode, agent) \
                     and (mine or _turn_ok(state, mode, agent)) \
                     and (mine or _reaper_holder(state) is None):
                 from_queue = (polls > 1 or resume or requeued or queued
@@ -1644,7 +1737,7 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
                 return res
             holder = (state.get("exclusive") or (state.get("shared") or [None])[0]
                       or _reaper_holder(state))
-            if editor_down and holder is None:
+            if (editor_down or frozen) and holder is None:
                 holder = {"agent": "(editor)", "reason": "unresponsive"}
             position = _queue_position(state, agent)
             ahead = _queue_ahead(state, agent)
@@ -1673,7 +1766,9 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
             if editor_down:
                 res.update({"editor_down": True, "rc_down_seconds": down_for,
                             "hint": _EDITOR_DOWN_HINT.format(n=down_for)})
-            if not editor_down:
+            elif frozen:
+                res.update({"editor_not_answering": True, "hint": _EDITOR_FROZEN_HINT})
+            if not editor_down and not (frozen and holder.get("agent") == "(editor)"):
                 res.update(_exclusive_busy_note(project, holder, agent))
             return res
         if _now() >= deadline:
@@ -1712,7 +1807,9 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
             if editor_down:
                 res.update({"editor_down": True, "rc_down_seconds": down_for,
                             "hint": _EDITOR_DOWN_HINT.format(n=down_for)})
-            if not editor_down:
+            elif frozen:
+                res.update({"editor_not_answering": True, "hint": _EDITOR_FROZEN_HINT})
+            if not editor_down and not (frozen and holder.get("agent") == "(editor)"):
                 res.update(_exclusive_busy_note(project, holder, agent))
             return res
         if wait > 0 and holder is not None and _now() >= next_note and progress_enabled():
@@ -2097,6 +2194,8 @@ def _ttl_expired_exclusive(state: dict, project: str | None) -> dict | None:
     if _is_rebuild_reason(ex.get("reason")):
         return None
     if _now() - float(ex.get("heartbeat_at", 0)) <= float(ex.get("ttl", _DEFAULT_TTL)):
+        return None
+    if _blocked_in_call(state, ex):
         return None
     return ex
 
@@ -2494,7 +2593,7 @@ def note_pie_stopped(project: str | None) -> None:
         _release_filelock(project)
 
 
-def begin_call(project: str | None, verb: str = "") -> None:
+def begin_call(project: str | None, verb: str = "", *, agent: str | None = None) -> None:
     """A uap verb is about to run against this editor: it counts as activity until `end_call`.
 
     The reaper never stops PIE under a call in flight (a long `sample`, `input hold` or `exec`
@@ -2504,7 +2603,7 @@ def begin_call(project: str | None, verb: str = "") -> None:
     try:
         state = _load(project)
         state.setdefault("inflight", {})[str(os.getpid())] = {"verb": sanitize_label(verb),
-                                                              "at": _now()}
+                                                              "agent": agent, "at": _now()}
         state["last_uap_at"] = _now()
         _save(project, state)
     finally:
@@ -2515,6 +2614,12 @@ def end_call(project: str | None) -> None:
     _acquire_filelock(project)
     try:
         state = _load(project)
+        rec = (state.get("inflight") or {}).get(str(os.getpid())) or {}
+        # Judged while the record is still there: a hold this call kept alive past its TTL gets a
+        # fresh one; one that lapsed beyond the bound is not revived.
+        for h in [state.get("exclusive"), *state.get("shared", [])]:
+            if h and rec.get("agent") and h.get("agent") == rec["agent"] and _hold_alive(state, h):
+                h["heartbeat_at"] = _now()
         (state.get("inflight") or {}).pop(str(os.getpid()), None)
         state["last_uap_at"] = _now()
         _save(project, state)
@@ -2578,7 +2683,7 @@ def guard_pass(project: str | None, *, agent: str, verb: str = "", task: str | N
                         h["task"] = task
         if track:
             state.setdefault("inflight", {})[str(os.getpid())] = {"verb": sanitize_label(verb),
-                                                                  "at": now}
+                                                                  "agent": agent, "at": now}
             state["last_uap_at"] = now
             res["tracked"] = True
         _save(project, state)

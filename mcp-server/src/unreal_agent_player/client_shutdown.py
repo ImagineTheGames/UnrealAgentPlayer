@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from typing import Callable
+from collections.abc import Callable
 
 TRAVEL_START = re.compile(r"LogWorld: SeamlessTravel to:")
 TRAVEL_DONE = re.compile(r"LogWorld: Bringing World (?!/Temp/Untitled)\S+ up for play")

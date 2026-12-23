@@ -13,12 +13,10 @@ import time
 
 import pytest
 
+from tests._rebuild_fakes import FakeRestart, P, _state
 from unreal_agent_player import cli
 from unreal_agent_player import coordination as coord
-from tests._rebuild_fakes import P, FakeRestart, _state
 from unreal_agent_player import rebuild_broker as rb
-
-
 
 # --- request -------------------------------------------------------------------------------
 

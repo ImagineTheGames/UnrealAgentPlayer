@@ -40,7 +40,7 @@ def _query_processes() -> list[dict[str, Any]]:
         return []
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS],
-                             capture_output=True, text=True, timeout=20).stdout.strip()
+                             capture_output=True, text=True, timeout=20, check=False).stdout.strip()
         data = json.loads(out) if out else []
     except (OSError, ValueError, subprocess.SubprocessError):
         return []

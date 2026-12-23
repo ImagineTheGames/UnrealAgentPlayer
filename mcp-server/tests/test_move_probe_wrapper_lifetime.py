@@ -14,7 +14,7 @@ import weakref
 
 import pytest
 
-from tests.test_xr_reach_wrapper_lifetime import _probe_json, _unreal_names, _W
+from tests.test_xr_reach_wrapper_lifetime import _W, _probe_json, _unreal_names
 from unreal_agent_player import actor_move, pawn_move
 
 LIVE: list = []
@@ -119,7 +119,7 @@ def _run(code):
     gc.disable()
     try:
         with contextlib.redirect_stdout(out):
-            exec(compile(code, "<probe>", "exec"), ns)
+            exec(compile(code, "<probe>", "exec"), ns)  # noqa: S102
         return ns, out.getvalue(), mover
     finally:
         if was:
@@ -143,7 +143,8 @@ def test_move_probe_leaves_no_unreal_wrapper_behind(code):
     assert _unreal_names(ns) == [], "module-level wrappers outlive the probe"
     held = {id(mover), id(mover._ctl), id(mover._loc)}
     leaked = [r() for r in LIVE if r() is not None and id(r()) not in held]
-    assert leaked == [], "probe leaked %d wrapper(s): %s" % (len(leaked), [type(o).__name__ for o in leaked])
+    assert leaked == [], (
+        f"probe leaked {len(leaked)} wrapper(s): {[type(o).__name__ for o in leaked]}")
     assert ns["_FA_CACHE"] == {}
     assert ns["_pawn"] is None and ns["_pc"] is None and ns["_w"] is None
 
@@ -175,7 +176,7 @@ def test_actor_probe_that_raises_leaves_no_wrapper_in_the_namespace():
     ns = {"UAP_WORLD": World(), "__name__": "__main__"}
     try:
         with contextlib.redirect_stdout(io.StringIO()), pytest.raises(RuntimeError):
-            exec(compile(actor_move.teleport_code("BP_Mover_C_0", 1.0, 2.0, 3.0), "<probe>", "exec"), ns)
+            exec(compile(actor_move.teleport_code("BP_Mover_C_0", 1.0, 2.0, 3.0), "<probe>", "exec"), ns)  # noqa: S102
     finally:
         if saved is None:
             del sys.modules["unreal"]

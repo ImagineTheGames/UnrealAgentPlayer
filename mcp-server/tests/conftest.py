@@ -1,12 +1,32 @@
+import os
+import sys
 import webbrowser
 
 import pytest
 
-from unreal_agent_player import cli
 from tests._rebuild_fakes import Clock
+from unreal_agent_player import cli
 from unreal_agent_player import coordination as _coordination
 from unreal_agent_player import rebuild_broker as rb
 from unreal_agent_player.reporting import viewer
+
+# A socket open to the network makes Windows Firewall ask the developer to approve python.exe, so
+# the suite stays on loopback. Set at import (not in a fixture): skipif probes run at collection,
+# and child processes inherit it.
+os.environ["UAP_MULTICAST_BIND"] = "127.0.0.1"
+
+
+def _refuse_network_bind(event, args):
+    if event != "socket.bind":
+        return
+    address = args[1]
+    if isinstance(address, tuple) and not (str(address[0]).startswith("127.")
+                                           or address[0] in ("::1", "localhost")):
+        # RuntimeError, not OSError: the "is multicast available" probes swallow OSError.
+        raise RuntimeError(f"test tried to bind {address!r}; bind 127.0.0.1 only")
+
+
+sys.addaudithook(_refuse_network_bind)    # refuses before the OS sees the bind
 
 
 @pytest.fixture

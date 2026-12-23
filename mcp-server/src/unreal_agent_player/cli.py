@@ -23,9 +23,14 @@ from unreal_agent_player import social_guard as _social
 from unreal_agent_player import throttle as _throttle
 from unreal_agent_player import vr_simulator as _vr_sim
 from unreal_agent_player.errors import AgentError, ErrorCode
+from unreal_agent_player.matexpr_guard import delete_expression_refusal
 from unreal_agent_player.nav_guard import (
     EXEC_NAV_ALIAS_RE as _EXEC_NAV_ALIAS_RE,
+)
+from unreal_agent_player.nav_guard import (
     EXEC_NAV_STATIC_RE as _EXEC_NAV_STATIC_RE,
+)
+from unreal_agent_player.nav_guard import (
     nav_refusal_message,
 )
 from unreal_agent_player.reporting import session as sess
@@ -576,13 +581,68 @@ def _report_diag(args) -> int:
     return 0 if body["ok"] else 1
 
 
+_FINISH_NOT_DONE = "The report was NOT finished, it is still open."
+_FINISH_USAGE = ('usage: uap report finish pass|fail ("<summary>" | --summary TEXT | '
+                 '--summary-file PATH, - for stdin) [--agent TOKEN] [--keep-pie] [--no-open]')
+
+
+def _read_summary_file(path: str) -> str:
+    """The summary from a file, or stdin for '-'. Honours a BOM: Windows PowerShell 5.1 writes
+    UTF-16 with `>` and UTF-8-with-BOM with Set-Content -Encoding utf8."""
+    if path == "-":
+        raw = sys.stdin.buffer.read()
+    else:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    bom16 = raw.startswith((b"\xff\xfe", b"\xfe\xff"))
+    text = raw.decode("utf-16" if bom16 else "utf-8-sig").strip()
+    if not text:
+        raise ValueError("it is empty")
+    return text
+
+
+def _finish_summary(args) -> str:
+    """The one summary `report finish` was given; ValueError names what is wrong."""
+    path = getattr(args, "summary_file", None)
+    given = [v for v in (args.summary, getattr(args, "summary_flag", None), path) if v is not None]
+    if len(given) != 1:
+        raise ValueError("give the summary exactly once: the positional, --summary TEXT or "
+                         "--summary-file PATH")
+    if path is None:
+        return given[0]
+    try:
+        return _read_summary_file(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot use --summary-file {path}: {exc}") from exc
+
+
+def _parse_argv(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
+    """parse_args, except that leftovers on `report finish` are handled here. argparse fills an
+    optional positional as soon as it has passed `verdict`, so a summary written AFTER an option
+    (`finish pass --agent x "text"`) comes back as a leftover. A real leftover is reported under
+    `report finish`, not as the top-level `usage: uap` (ClickUp 17tm466gr3g)."""
+    args, extra = parser.parse_known_args(argv)
+    if not extra:
+        return args
+    if getattr(args, "rcmd", None) != "finish":
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")
+    if args.summary is None and len(extra) == 1 and not extra[0].startswith("--"):
+        args.summary = extra[0]
+        return args
+    shown = ", ".join(repr(e if len(e) <= 60 else e[:60] + "...") for e in extra[:4])
+    more = f" (+{len(extra) - 4} more)" if len(extra) > 4 else ""
+    print(f"report finish: unrecognized argument(s): {shown}{more}. A long or quoted summary "
+          f"that the shell split apart goes in --summary-file. {_FINISH_NOT_DONE}\n"
+          f"{_FINISH_USAGE}", file=sys.stderr)
+    raise SystemExit(2)
+
+
 def _report_finish(args) -> int:
-    pos, flag = args.summary, getattr(args, "summary_flag", None)
-    if (pos is None) == (flag is None):
-        print("report finish: give the summary exactly once, as the positional or --summary TEXT "
-              "(the report was NOT finished, still open)", file=sys.stderr)
+    try:
+        summary = _finish_summary(args)
+    except ValueError as exc:
+        print(f"report finish: {exc}. {_FINISH_NOT_DONE}", file=sys.stderr)
         return 2
-    summary = flag if flag is not None else pos
     s = _require_active(getattr(args, "agent", None))
     if s is None:
         return 2
@@ -1840,6 +1900,14 @@ def _exec(args) -> int:
         refusal = None
     if refusal:
         body = {"ok": False, "error": refusal}
+        _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
+        _emit(body)
+        return 1
+    # Before anything that talks to the editor. No override flag: the editor does not survive it.
+    source = getattr(args, "scan_code", None) or code
+    dm = delete_expression_refusal(source, _exec_included_source(source, getattr(args, "script_path", None)))
+    if dm:
+        body = {"ok": False, "error": dm}
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
         _emit(body)
         return 1
@@ -4205,15 +4273,17 @@ def _helpers(args) -> int:
 _NEEDS_UI = "reading/driving on-screen UI (read-ui, click, tab, nav)"
 
 
-def _find_clickable(elements: list, label: str) -> dict | None:
-    """Choose the on-screen element to click for a label: exact (case-insensitive) match
-    first, then a substring match. Returns the element dict (with x/y) or None."""
+def _find_clickable(elements: list, label: str) -> list:
+    """Every on-screen element a label can mean: the exact (case-insensitive) matches, or if
+    there are none the substring matches. Screen order (top-to-bottom, then left-to-right),
+    each with the `index` `read-ui` prints; a plugin too old to send one gets its position in
+    that same order [17tm466g08h]."""
+    ordered = sorted(elements, key=lambda e: (round(e.get("y", 0)), round(e.get("x", 0)),
+                                              str(e.get("text", ""))))
+    ordered = [{**e, "index": e.get("index", i)} for i, e in enumerate(ordered)]
     low = label.strip().lower()
-    exact = [e for e in elements if str(e.get("text", "")).strip().lower() == low]
-    if exact:
-        return exact[0]
-    subs = [e for e in elements if low in str(e.get("text", "")).lower()]
-    return subs[0] if subs else None
+    exact = [e for e in ordered if str(e.get("text", "")).strip().lower() == low]
+    return exact or [e for e in ordered if low in str(e.get("text", "")).lower()]
 
 
 _NEEDS_WORLD_CLICK = ("pressing a world-space (VR menu) widget with no headset: `click --world` needs "
@@ -4274,11 +4344,19 @@ def _click(args) -> int:
         ui_raw = _rc_require("DumpViewportUI", {}, args.project, _NEEDS_UI)
         ui = json.loads(ui_raw) if isinstance(ui_raw, str) else (ui_raw or {})
         elements = ui.get("texts") or []
-        match = _find_clickable(elements, args.label)
-        if match is None:
+        found = _find_clickable(elements, args.label)
+        listed = [{k: e[k] for k in ("index", "text", "x", "y", "enabled") if k in e} for e in found]
+        match = next((e for e in found if args.index in (None, e["index"])), None)
+        if not found:
             body = {"ok": False, "error": f"no on-screen element matching {args.label!r}",
                     "seen": [e.get("text") for e in elements]}
+        elif match is None:
+            body = {"ok": False, "label": args.label, "clicked": False, "matches": listed,
+                    "error": f"index {args.index} is not one of the matches for {args.label!r}; "
+                             "nothing was sent"}
         else:
+            if len(listed) > 1:
+                body.update({"index": match["index"], "matches": listed})
             # Checked on the SAME dump the click position comes from: a guarded social button
             # (Accept / Accept all / Decline all / Remove / Block) goes out only for seeded rows.
             seeded = _social.parse_seeded_ids(getattr(args, "seeded_ids", None))
@@ -4578,7 +4656,7 @@ def _window_screenshot(args) -> int:
                                "frozen or not rendering.")
     if frames > 1:
         offs = [f["offset_ms"] for f in out_frames]
-        gaps = sorted(b - a for a, b in zip(offs, offs[1:]))
+        gaps = sorted(b - a for a, b in itertools.pairwise(offs))
         achieved = gaps[len(gaps) // 2]
         body["requested_interval_ms"] = interval_ms
         body["achieved_interval_ms"] = achieved
@@ -5408,6 +5486,7 @@ REPORT (a verification is NOT done until `report finish` emits the HTML report; 
   uap report assert "<label>" pass|fail "<evidence>"
   uap report note "<text>"
   uap report finish pass|fail "<summary>"   # pass w/o screenshot -> FAIL; also auto-stops PIE (--keep-pie to skip)
+    long or quoted summary: --summary-file <path>  (- = stdin)
   -> attach proof: `uap screenshot <abs.png>` (auto-attaches), or `uap report screenshot <file>`
   -> finish opens the report in the browser by default (a browser page is fine; uap never
      activates a GAME or EDITOR window). Each run REPLACES the window the previous report
@@ -5521,6 +5600,11 @@ DRIVE + OBSERVE
                                   friends / requests / party / crew screen is REFUSED unless
                                   --seeded-ids <id,id> names every fake row on screen: those
                                   buttons change a real account)
+  uap click "<label>" --index N   SEVERAL controls read <label> (stepper arrows, one button per
+                                  row): N is that control's `index` in `uap read-ui`. A plain
+                                  click on a repeated label takes the top-left one and lists
+                                  every candidate (index, x, y) in `matches`; the same y as a
+                                  row's name means the same row
   uap tab "<TabId>"               select a CommonUI tab by id (menus are tab-driven)
   uap nav up|down|left|right|accept|back   move UI focus / activate (Slate nav path)
   uap screenshot <file>           capture composited game+UMG frame (needs live PIE)
@@ -5651,6 +5735,15 @@ VR HANDS (the injected Quest controllers -- drive the REAL VR pawn's hands with 
                                        grip, trigger, aim, state, clear), never every player.
   Rig recipe (possess the VR pawn in flat PIE, camera as the head): the project's own docs.
   What this cannot be: real OpenXR input, an interaction profile, a stereo/Quest render, feel.
+  Worked example (VR pawn possessed, poses are TRACKING space, cm):
+    uap xr grip right 1 --seconds 60 --agent <tok>     # long hold first: the default is 1 s
+    uap xr pose right 30 20 100 --pitch -30 --agent <tok>
+    uap xr state --agent <tok>                         # what the injected controller answers
+    uap xr release right grip --agent <tok>
+    uap xr clear --agent <tok>
+  The buttons are separate from the pose: `xr grip|trigger`, or `rc InjectXRButton` for one raw
+  key event. A pose is InjectXRControllerPose; the plugin refuses it with XR_POSE_NO_EFFECT when
+  the XR system reports no enabled HMD. ok:true is not proof: read the hand or the game state.
 
 MOUSE (a captured viewport pins the pointer -- the POSITION is the hard part, not the click)
   uap input mouse move <x> <y>         put the agent cursor at an ABSOLUTE screen point
@@ -5833,16 +5926,16 @@ VERBS (uap help <verb>)
                                   get_game_world() too); a missing client is REFUSED, never the host
   level open <map> | level current   change/read the open level; never load_level via exec
   rc <Func> k=v ...              a plugin UFUNCTION over Remote Control
-  read-ui | click <text> | tab <id> | nav <dir>     on-screen UMG / CommonUI
+  read-ui | click <text> [--index N] | tab <id> | nav <dir>   on-screen UI
   screenshot <abs.png> [--window <client>]   3D + UI composite
   device screenshot <png> --quest|--frame
   input hold|axis|release|status|mouse              sustained / analog / mouse input
   sample start|read|stop         per-frame property series, --name for several at once
   log cursor|tail|since          editor log ring; --grep, cursor-based sweeps
   helpers | instances            project test helpers | which processes answer
-  batch "<cmd>" ... | --file f   several verbs in one process
+  batch "<cmd>" ... | --file f   many verbs in one process
   timing report [--agent X] [--since 1h]   per-agent uap time, waits, think-time gaps
-TOPICS: mistakes, coordination, machine, mouse, recipes, speed, flags, output
+TOPICS: mistakes, coordination, machine, mouse, xr, recipes, speed, flags, output
 MORE: docs/agent-testing.md, docs/capabilities.md, docs/known-issues.md
 """
 
@@ -5886,7 +5979,8 @@ _HELP_SECTIONS = {
     "viewport": ("DRIVE + OBSERVE",), "device": ("DRIVE + OBSERVE",),
     "level": ("LEVEL (",),
     "instances": ("DRIVE + OBSERVE", "FLAGS:"),
-    "input": ("SUSTAINED INPUT", "MOUSE"),
+    "input": ("SUSTAINED INPUT", "VR HANDS", "MOUSE"),
+    "xr": ("VR HANDS",),
     "mouse": ("MOUSE",),
     "sample": ("SAMPLING + LOGS",), "log": ("SAMPLING + LOGS",), "audio": ("SAMPLING + LOGS",),
     "recipes": ("RECIPES",),
@@ -5896,7 +5990,7 @@ _HELP_SECTIONS = {
 }
 _HELP_HEADS = ("COMMON MISTAKES", "PREFLIGHT", "REPORT", "PLAY-IN-EDITOR",
                "MULTI-AGENT COORDINATION", "TWO PROJECTS", "DRIVE + OBSERVE", "LEVEL (", "SUSTAINED INPUT",
-               "MOUSE", "SAMPLING + LOGS", "RECIPES", "SPEED:", "FLAGS:", "MORE:", "NEW:")
+               "VR HANDS", "MOUSE", "SAMPLING + LOGS", "RECIPES", "SPEED:", "FLAGS:", "MORE:", "NEW:")
 
 
 def _help_sections(text: str) -> dict:
@@ -6330,6 +6424,11 @@ def build_parser() -> argparse.ArgumentParser:
     rf.add_argument("summary", nargs="?", default=None)
     rf.add_argument("--summary", dest="summary_flag", default=None, metavar="TEXT",
                     help="alias for the positional summary")
+    rf.add_argument("--summary-file", default=None, metavar="PATH",
+                    help="read the summary from a file, - for stdin (UTF-8, or a BOM-marked "
+                         "UTF-16). Use it for long or quoted text: a command line stops at "
+                         "32767 characters and shells split quotes. A project's uap.ps1 takes "
+                         "no PowerShell pipe: give it a path")
     rf.add_argument("--keep-pie", action="store_true",
                     help="do not auto-stop PIE on finish (default: stop it so a finished test "
                          "never leaves the editor stuck in Play-In-Editor)")
@@ -6506,8 +6605,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "layer: the plugin aims its own widget-interaction laser at LABEL and "
                          "presses it, no headset needed. In-engine only")
     cl.add_argument("--index", type=int, default=None,
-                    help="with --world: which match when several widgets read LABEL (the index "
-                         "`--world --list` prints)")
+                    help="which one when several controls read LABEL: the `index` that `read-ui` "
+                         "(or, with --world, `--world --list`) prints. Without it the first in "
+                         "screen order is clicked and the reply lists them all in `matches`")
     cl.add_argument("--hover", action="store_true", help="with --world: aim only, do not press")
     cl.add_argument("--list", dest="list_world", action="store_true",
                     help="with --world: list every addressable world-space text and exit")
@@ -7170,7 +7270,7 @@ def _batch(args) -> int:
 
         def _work(argv=argv, box=box):
             try:
-                box["code"] = _batch_run_step(parser.parse_args(_glue_negative_vectors(list(argv))))
+                box["code"] = _batch_run_step(_parse_argv(parser, _glue_negative_vectors(list(argv))))
             except SystemExit as exc:        # argparse refused the step's own arguments
                 box["code"] = int(exc.code or 2)
             except Exception as exc:         # a bad step must not kill the whole batch
@@ -7475,8 +7575,8 @@ def main(argv: list[str] | None = None) -> int:
     args = None
     rc = 1
     try:
-        args = build_parser().parse_args(
-            _glue_negative_vectors(list(sys.argv[1:] if argv is None else argv)))
+        args = _parse_argv(build_parser(), _glue_negative_vectors(
+            list(sys.argv[1:] if argv is None else argv)))
         rc = _run_parsed(args)
         return rc
     except SystemExit as exc:
@@ -7917,7 +8017,9 @@ def _run_under_machine_lock(args, cmd: str | None, project: str, *,
         tracked = cmd in _REBUILD_GUARDED
         if tracked:
             try:
-                _coord.begin_call(project, _machine_reason(args, cmd))
+                _coord.begin_call(project, _machine_reason(args, cmd),
+                                  agent=getattr(args, "agent", None)
+                                  or os.environ.get("UAP_AGENT_ID") or _coord.default_agent_id())
             except Exception:
                 tracked = False
     requested_at = _coord._now()

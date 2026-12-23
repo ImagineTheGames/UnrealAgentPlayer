@@ -69,7 +69,7 @@ def _fake_unreal(n_actors):
     class Lib:
         @staticmethod
         def get_all_level_actors():
-            return [Act("A%d" % i) for i in range(n_actors)]
+            return [Act(f"A{i}") for i in range(n_actors)]
 
     u.Name = Name
     u.EditorLevelLibrary = Lib
@@ -83,7 +83,7 @@ def test_actor_find_runs_in_private_scope_and_caps(monkeypatch):
     ns = {}
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        exec(compile(code, "find", "exec"), ns)
+        exec(compile(code, "find", "exec"), ns)  # noqa: S102
     body = json.loads(buf.getvalue().strip().splitlines()[-1])
     assert len(body["actors"]) == cap
     assert body["truncated"] is True and body["total"] == cap + 7
@@ -106,7 +106,7 @@ def test_pause_code_leaves_no_world_global():
     for flag in (True, False):
         code = _pause_code(flag)
         compile(code, "p", "exec")
-        assert "set_game_paused(w, %r)" % flag in code
+        assert f"set_game_paused(w, {flag!r})" in code
         assert "\nw = " not in "\n" + code and "def _uap_pause" in code
 
 
@@ -197,7 +197,7 @@ def _run_place_probe(has_direct, actor="Door_C_1", native=False):
     buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(buf):
-            exec(pawn_move.place_code(actor, 50.0), {"UAP_WORLD": world})
+            exec(pawn_move.place_code(actor, 50.0), {"UAP_WORLD": world})  # noqa: S102
     finally:
         if saved is None:
             del sys.modules["unreal"]
