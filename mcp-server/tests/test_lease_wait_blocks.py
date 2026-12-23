@@ -33,12 +33,13 @@ def _hold(agent="A"):
 
 def test_wait_turn_blocks_full_seconds_when_original_budget_is_spent():
     _hold()
-    # --wait 0.3 with --max-block 0.2: only 0.1s of budget would be left for the resume.
-    r = co.acquire("demo", "exclusive", reason="pie", agent="B", wait=0.3, max_block=0.2)
+    # --wait 2.1 with --max-block 1.0: at most 1.1s of budget is left for the 1.5s resume. The 1.1s
+    # also absorbs a slow first acquire: with 0.1s of slack a busy machine spent the whole budget.
+    r = co.acquire("demo", "exclusive", reason="pie", agent="B", wait=2.1, max_block=1.0)
     assert r["still_waiting"] and r["position"] == 1
     t0 = time.time()
-    r = co.wait_turn("demo", agent="B", seconds=0.6)
-    assert time.time() - t0 >= 0.55, "wait_turn returned early instead of blocking"
+    r = co.wait_turn("demo", agent="B", seconds=1.5)
+    assert time.time() - t0 >= 1.45, "wait_turn returned early instead of blocking"
     assert r["busy"] and r["still_waiting"] and r["position"] == 1
 
 
@@ -79,7 +80,7 @@ def test_progress_is_silent_by_default(capsys, monkeypatch):
     monkeypatch.setattr(co, "_POSITION_NOTE_EVERY", 0.0)
     monkeypatch.setattr(co.sys.stderr, "isatty", lambda: False, raising=False)
     _hold()
-    co.acquire("demo", "exclusive", reason="pie", agent="B", wait=0.3)
+    co.acquire("demo", "exclusive", reason="pie", agent="B", wait=2.0)
     assert capsys.readouterr().err == ""
 
 
@@ -87,7 +88,7 @@ def test_progress_line_is_opt_in_via_env(capsys, monkeypatch):
     monkeypatch.setenv("UAP_LEASE_PROGRESS", "1")
     monkeypatch.setattr(co, "_POSITION_NOTE_EVERY", 0.0)
     _hold()
-    co.acquire("demo", "exclusive", reason="pie", agent="B", wait=0.3)
+    co.acquire("demo", "exclusive", reason="pie", agent="B", wait=2.0)
     err = capsys.readouterr().err
     assert "WAITING (not held) agent=B" in err and "held by A" in err and "position 1/1" in err
 
@@ -97,10 +98,10 @@ def test_progress_flag_on_the_cli(capsys, monkeypatch):
     monkeypatch.setattr(co, "_POSITION_NOTE_EVERY", 0.0)
     _hold()
     main(["lease", "acquire", "exclusive", "--reason", "pie", "--agent", "B",
-          "--project", "demo", "--wait", "0.3"])
+          "--project", "demo", "--wait", "2.0"])
     assert capsys.readouterr().err == ""
     main(["lease", "acquire", "exclusive", "--reason", "pie", "--agent", "B",
-          "--project", "demo", "--wait", "0.3", "--progress"])
+          "--project", "demo", "--wait", "2.0", "--progress"])
     assert "position 1/1" in capsys.readouterr().err
 
 
@@ -147,6 +148,6 @@ def test_progress_line_says_waiting_not_held_for_the_caller(capsys, monkeypatch)
     _hold("dx-batch")
     monkeypatch.setattr(co, "_POSITION_NOTE_EVERY", 0.0)
     main(["lease", "acquire", "exclusive", "--reason", "pie", "--agent", "melee-pie",
-          "--project", "demo", "--wait", "0.3", "--progress"])
+          "--project", "demo", "--wait", "2.0", "--progress"])
     err = capsys.readouterr().err
     assert "WAITING (not held) agent=melee-pie" in err and "held by dx-batch" in err
