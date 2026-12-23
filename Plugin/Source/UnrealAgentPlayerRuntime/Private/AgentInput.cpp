@@ -145,6 +145,44 @@ namespace
         }
         return false;
     }
+
+    /**
+     * Make sure the widget under Pos knows it is hovered before a press goes down on it (17tm467jg1t). SButton fires
+     * OnClicked on the release only when IsHovered() is true, and two states left it false while the press and the
+     * release both reached the button:
+     *  - the game viewport held the capture during the move: Slate then sends OnMouseEnter to the captor's own path only;
+     *  - after that, Slate's record of what is under the pointer already names the button, so no later move onto it sends
+     *    OnMouseEnter either. The button stayed dead for every further click until the pointer left it.
+     * So: hand back a viewport capture, and when something under the pointer is not hovered, leave everything and arrive
+     * again. Any other captor is a drag in progress and is left alone. Slate-side only, no OS cursor call.
+     */
+    void UAPHoverBeforePress(FSlateApplication& App, const FVector2D& Pos, int32 User)
+    {
+        const TSharedPtr<FSlateUser> SlateUser = App.GetUser(User);
+        if (!SlateUser.IsValid()) { return; }
+        constexpr uint32 PointerIndex = 0u;
+        if (UAPViewportHoldsPointerCapture(SlateUser, PointerIndex)) { SlateUser->ReleaseCapture(PointerIndex); }
+        if (SlateUser->HasCapture(PointerIndex)) { return; }
+
+        const FWidgetPath Path = App.LocateWindowUnderMouse(Pos, UAPWindowsForPoint(Pos, User), /*bIgnoreEnabledStatus*/ false, User);
+        if (!Path.IsValid()) { return; }
+        bool bAllHovered = true;
+        for (int32 I = 0; I < Path.Widgets.Num(); ++I) { bAllHovered &= Path.Widgets[I].Widget->IsHovered(); }
+        if (bAllHovered) { return; }
+
+        const TSet<FKey> NoButtons;   // named: FPointerEvent keeps a pointer to it
+        const FPointerEvent Move((uint32)User, PointerIndex, Pos, Pos, NoButtons, EKeys::Invalid, 0.f, App.GetModifierKeys());
+        App.RoutePointerMoveEvent(FWidgetPath(), Move, /*bIsSynthetic*/ true);
+        App.RoutePointerMoveEvent(Path, Move, /*bIsSynthetic*/ true);
+    }
+
+    /** Is the innermost widget under Pos hovered? A press on a button that is not never becomes a click. */
+    bool UAPIsLeafHovered(const FVector2D& Pos, int32 User)
+    {
+        const FWidgetPath Path = FSlateApplication::Get().LocateWindowUnderMouse(
+            Pos, UAPWindowsForPoint(Pos, User), /*bIgnoreEnabledStatus*/ false, User);
+        return Path.IsValid() && Path.Widgets.Num() > 0 && Path.Widgets.Last().Widget->IsHovered();
+    }
 }
 
 namespace
@@ -544,11 +582,16 @@ bool FAgentInput::InjectMouseButtonAt(EAgentMouseButton Btn, bool bPressed, FVec
     // Named, not a temporary: FPointerEvent stores a POINTER to this set
     // (PressedButtons(&InPressedButtons) -- SlateCore Events.h), so a temporary would dangle
     // by the time the event is processed on the next line.
-    const TSet<FKey> Pressed{Key};
+    // The buttons held AFTER this event, as the platform sends it: none on the release. A release that still lists the
+    // button makes the game viewport keep the capture it took on the down (SceneViewport.cpp OnMouseButtonUp releases it
+    // only when neither button is down), and the next button clicked then never fired (17tm467jg1t).
+    TSet<FKey> Pressed;
+    if (bPressed) { Pressed.Add(Key); }
     FPointerEvent Evt(
         (uint32)User, /*PointerIndex*/ 0u, ScreenPos, ScreenPos,
         Pressed, Key, 0.f, App.GetModifierKeys()
     );
+    if (bPressed) { UAPHoverBeforePress(App, ScreenPos, User); }
     // A sibling PIE client covers this point (see UAPRedirectPathToActiveGameWindow): route the
     // event straight to the ACTIVE game window's widget path - ProcessMouseButton*Event would
     // re-locate the topmost window and hand the click to the sibling.
@@ -2335,9 +2378,12 @@ FString FAgentInput::ClickMouseJson(EAgentMouseButton Btn, const FString& XStr, 
     // OnClicked from the up, whose own test is MyGeometry.IsUnderLocation(event position) --
     // so the position on the event is what makes this a click and not a no-op.
     const bool bDown = InjectMouseButtonAt(Btn, /*bPressed*/ true, At, User);
+    // Read between the two: the click itself may close the page.
+    const bool bHovered = UAPIsLeafHovered(At, User);
     const bool bUp   = InjectMouseButtonAt(Btn, /*bPressed*/ false, At, User);
     O->SetBoolField(TEXT("down_handled"), bDown);
     O->SetBoolField(TEXT("up_handled"), bUp);
+    O->SetBoolField(TEXT("hovered"), bHovered);
     O->SetBoolField(TEXT("clicked"), true);
     O->SetNumberField(TEXT("user_index"), User);
 
@@ -2355,6 +2401,13 @@ FString FAgentInput::ClickMouseJson(EAgentMouseButton Btn, const FString& XStr, 
         O->SetStringField(TEXT("warning"), FString::Printf(
             TEXT("delivered to '%s' but NOTHING HANDLED either event, so this probably did not "
                  "activate anything. Verify with a second `read-ui` that the UI changed."),
+            *Hit));
+    }
+    else if (!bHovered)
+    {
+        O->SetStringField(TEXT("warning"), FString::Printf(
+            TEXT("delivered to '%s', but Slate does not count that widget as hovered, and a button only clicks "
+                 "on the release while it is hovered. It probably did NOT click. Verify with a second `read-ui`."),
             *Hit));
     }
     return UAPJson(O);
