@@ -41,6 +41,7 @@ no plugin change.
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import pathlib
@@ -166,6 +167,42 @@ def _lease_path(project: str | None) -> pathlib.Path:
 
 def _lock_path(project: str | None) -> pathlib.Path:
     return _leases_dir() / f"{_scope_key(project)}.lock"
+
+
+def _beat_path(project: str | None, agent: str) -> pathlib.Path:
+    key = hashlib.sha1(agent.encode("utf-8", "replace")).hexdigest()[:16]
+    return _leases_dir() / f"{_scope_key(project)}.{key}.beat"
+
+
+def _beat(project: str | None, agent: str) -> None:
+    """Note "still polling" for a queued waiter without the lock (17tm466yxmh).
+
+    `heartbeat_at` lives in the state file, so it can only move under the lock. Waiting for the
+    lock takes up to `_FILELOCK_TIMEOUT` (twice per poll with the PIE reaper), which can exceed
+    `_WAITER_TTL`: the first poller to get the lock back then aged live waiters out of the queue.
+    One file per agent, so it needs no mutex. It grants nothing and orders nothing.
+    """
+    try:
+        path = _beat_path(project, agent)
+        tmp = path.with_suffix(".beat-tmp")
+        tmp.write_text(repr(_now()), encoding="ascii")
+        os.replace(tmp, path)   # a reader never sees a half-written time
+    except OSError:
+        pass                    # heartbeat_at still counts
+
+
+def _last_beat(project: str | None, agent: str) -> float:
+    try:
+        return float(_beat_path(project, agent).read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        return 0.0
+
+
+def _drop_beat(project: str | None, agent: str) -> None:
+    try:
+        _beat_path(project, agent).unlink()
+    except OSError:
+        pass
 
 
 def hold_ledger_path(project: str | None) -> pathlib.Path:
@@ -1131,7 +1168,7 @@ def _refresh(project: str | None, rc: bool | None = None) -> tuple[dict, dict | 
     if aged_out is not None and state.get("exclusive") is None:
         _note_pending_reap(state, aged_out)
     evicted = _evict_dead_editor(state, project, rc)
-    _evict_stale_waiters(state)
+    _evict_stale_waiters(state, project)
     _evict_unclaimed_grant(state)
     _prune_records(state)
     _rebuild_first(state, project)
@@ -1214,7 +1251,7 @@ def _lease_pid_dead(w: dict) -> bool:
     return bool(lp) and not _pid_alive(lp)
 
 
-def _waiter_alive(w: dict) -> bool:
+def _waiter_alive(w: dict, project: str | None = None) -> bool:
     # A parked waiter whose anchor process has exited is dead, park or not. 2026-11-15: every
     # Restart-Editor attempt (`--pid $PID`, a new `rebuild-<pid>` token each run) parked at the
     # head of the queue and exited; its corpse kept the head for the whole park, the next attempt
@@ -1226,7 +1263,10 @@ def _waiter_alive(w: dict) -> bool:
     # liveness until it expires.
     if _now() < float(w.get("parked_until", 0) or 0):
         return True
-    if _now() - float(w.get("heartbeat_at", 0)) > _WAITER_TTL:
+    seen = float(w.get("heartbeat_at", 0))
+    if _now() - seen > _WAITER_TTL:
+        seen = max(seen, _last_beat(project, str(w.get("agent"))))   # polling, lock busy
+    if _now() - seen > _WAITER_TTL:
         return False            # stopped polling -> the call it belonged to is over
     pid = int(w.get("pid", 0) or 0)
     if pid and not _same_process(pid, w.get("pid_start")):
@@ -1247,10 +1287,10 @@ def _parent_gone(w: dict) -> bool:
     return bool(pp) and not _same_process(pp, w.get("ppid_start"))
 
 
-def _evict_stale_waiters(state: dict) -> dict:
+def _evict_stale_waiters(state: dict, project: str | None = None) -> dict:
     keep, lost = [], {}
     for w in state.get("waiters", []):
-        if _waiter_alive(w):
+        if _waiter_alive(w, project):
             keep.append(w)
         elif w.get("parked_until") and not _lease_pid_dead(w):
             # Remember what a PARKED waiter was asking for, so its next `lease wait` can say it
@@ -1347,6 +1387,24 @@ def _prune_records(state: dict) -> None:
             state.pop("lost_waiters", None)
 
 
+_PPID_CACHE: dict[int, int] = {}
+
+
+def _parent_pid() -> int:
+    """`os.getppid()`, asked once per process on Windows.
+
+    There it walks a system process snapshot (~48 ms measured, 17tm466yxmh), and `_enqueue` runs
+    under the coordination lock on every waiter poll. A Windows process's parent pid never
+    changes; on POSIX it does (reparenting) and the call is cheap, so it is not cached.
+    """
+    if os.name != "nt":
+        return os.getppid()
+    me = os.getpid()            # keyed by pid so a copied process state cannot reuse it
+    if me not in _PPID_CACHE:
+        _PPID_CACHE[me] = os.getppid()
+    return _PPID_CACHE[me]
+
+
 def _enqueue(state: dict, agent: str, mode: str, reason: str, task: str = "",
              requested_by: str = "") -> None:
     """Register `agent` as waiting, or refresh it if it already is.
@@ -1361,7 +1419,7 @@ def _enqueue(state: dict, agent: str, mode: str, reason: str, task: str = "",
             # A parked waiter resumes from a NEW process: anchor liveness to it, or the dead pid
             # of the call that parked it would evict it the moment its park expired.
             w["pid"] = os.getpid()
-            w["ppid"] = os.getppid()
+            w["ppid"] = _parent_pid()
             w["pid_start"] = _proc_start(w["pid"])
             w["ppid_start"] = _proc_start(w["ppid"])
             w["mode"] = mode
@@ -1371,8 +1429,8 @@ def _enqueue(state: dict, agent: str, mode: str, reason: str, task: str = "",
                 w["requested_by"] = requested_by
             return
     q.append({"agent": agent, "mode": mode, "reason": reason, "pid": os.getpid(),
-              "pid_start": _proc_start(os.getpid()), "ppid_start": _proc_start(os.getppid()),
-              "ppid": os.getppid(), "since": _now(), "heartbeat_at": _now(), "task": task,
+              "pid_start": _proc_start(os.getpid()), "ppid_start": _proc_start(_parent_pid()),
+              "ppid": _parent_pid(), "since": _now(), "heartbeat_at": _now(), "task": task,
               "requested_by": requested_by})
 
 
@@ -1548,12 +1606,17 @@ def acquire(project: str | None, mode: str, *, agent: str | None = None, **kw) -
                 old[sig] = signal.signal(sig, _term)
             except (ValueError, OSError):
                 pass
+    parked = False
     try:
-        return _acquire_inner(project, mode, agent=agent, **kw)
+        res = _acquire_inner(project, mode, agent=agent, **kw)
+        parked = bool(res.get("still_waiting"))
+        return res
     except (KeyboardInterrupt, SystemExit):
         _drop_waiter_slot(project, agent)
         raise
     finally:
+        if not parked:          # a parked waiter's beat covers the gap until it resumes
+            _drop_beat(project, agent)
         for sig, h in old.items():
             try:
                 signal.signal(sig, h)
@@ -1612,7 +1675,7 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
     requeued = False
     first = True
     next_note = 0.0
-    ppid0 = os.getppid()
+    ppid0 = _parent_pid()       # also warms the cache outside the lock
     ppid0_start = _proc_start(ppid0)
     polls = 0
     lock_misses = 0
@@ -1662,10 +1725,16 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
                              "the lease for nobody."}
         # A holder that aged out may have left its PIE running: stop that BEFORE the editor is
         # handed to the next agent, not after it has started driving a session that is not its own.
+        if on_disk:
+            _beat(project, agent)       # before each step that can outlast _WAITER_TTL
         reap_stale_pie(project)
+        if on_disk:
+            _beat(project, agent)
         # Is Remote Control answering? Probed OUTSIDE the lock (seconds when it is hung) and
         # only for an exclusive call, so shared readers never pay for it.
         rc = rc_reachable(project) if mode == "exclusive" else None
+        if on_disk:
+            _beat(project, agent)
         try:
             _acquire_filelock(project)
         except LeaseUnavailable:
@@ -1673,8 +1742,12 @@ def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: s
             # this waiter: its queue entry is untouched (nothing was read or written), so skip
             # to the next poll and try again. Never decide without the lock.
             lock_misses += 1
-            if _now() >= deadline:
-                raise      # budget spent: surface it (the CLI reports coordination_unsafe)
+            if on_disk:
+                _beat(project, agent)
+            # Budget spent, or never written down (no place to keep): surface it (the CLI
+            # reports coordination_unsafe, busy).
+            if _now() >= deadline or (parking and _now() >= block_deadline and not on_disk):
+                raise
             res = _missed_poll({"lock_timeouts": lock_misses}, "coordination lock was busy")
             if res is not None:
                 return res
@@ -2850,7 +2923,7 @@ def _settle_machine(state: dict, live: set,
             state["exclusive"] = None
         else:
             ex.pop("clients", None)
-    state = _evict_stale_waiters(_evict_stale(state))
+    state = _evict_stale_waiters(_evict_stale(state), MACHINE_SENTINEL)
     if state.get("exclusive") is None and clients:
         # Deterministic when two projects' clients are both up (itself a conflict, reported by
         # machine_status): the first by name holds the machine, the other is listed.

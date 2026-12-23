@@ -508,6 +508,10 @@ foreground lock queues the same way, for the same reason.
 - A waiter re-registers on every poll. One that dies, is killed or times out ages out on a short
   waiter TTL (15s -- a few poll intervals, not a lease TTL) and on PID-death, so it cannot wedge
   the queue; a caller that times out also dequeues itself on the way out.
+- A coordination-lock timeout inside a wait is a missed poll, not a lost place. Because the lock wait
+  (10s) can push a waiter's recorded heartbeat past the waiter TTL, a queued waiter also notes each
+  poll in a per-agent `<project>.<hash>.beat` file, which needs no lock. The file only keeps the
+  waiter from ageing out; it grants and orders nothing (17tm466yxmh).
 - An agent that already holds the lease never queues behind its own waiters.
 - A run of SHARED waiters at the head goes together, since they do not exclude each other. An
   exclusive waiter anywhere ahead still blocks shared traffic, so a queued rebuild cannot be
