@@ -4264,15 +4264,17 @@ def _helpers(args) -> int:
 _NEEDS_UI = "reading/driving on-screen UI (read-ui, click, tab, nav)"
 
 
-def _find_clickable(elements: list, label: str) -> dict | None:
-    """Choose the on-screen element to click for a label: exact (case-insensitive) match
-    first, then a substring match. Returns the element dict (with x/y) or None."""
+def _find_clickable(elements: list, label: str) -> list:
+    """Every on-screen element a label can mean: the exact (case-insensitive) matches, or if
+    there are none the substring matches. Screen order (top-to-bottom, then left-to-right),
+    each with the `index` `read-ui` prints; a plugin too old to send one gets its position in
+    that same order [17tm466g08h]."""
+    ordered = sorted(elements, key=lambda e: (round(e.get("y", 0)), round(e.get("x", 0)),
+                                              str(e.get("text", ""))))
+    ordered = [{**e, "index": e.get("index", i)} for i, e in enumerate(ordered)]
     low = label.strip().lower()
-    exact = [e for e in elements if str(e.get("text", "")).strip().lower() == low]
-    if exact:
-        return exact[0]
-    subs = [e for e in elements if low in str(e.get("text", "")).lower()]
-    return subs[0] if subs else None
+    exact = [e for e in ordered if str(e.get("text", "")).strip().lower() == low]
+    return exact or [e for e in ordered if low in str(e.get("text", "")).lower()]
 
 
 _NEEDS_WORLD_CLICK = ("pressing a world-space (VR menu) widget with no headset: `click --world` needs "
@@ -4333,11 +4335,19 @@ def _click(args) -> int:
         ui_raw = _rc_require("DumpViewportUI", {}, args.project, _NEEDS_UI)
         ui = json.loads(ui_raw) if isinstance(ui_raw, str) else (ui_raw or {})
         elements = ui.get("texts") or []
-        match = _find_clickable(elements, args.label)
-        if match is None:
+        found = _find_clickable(elements, args.label)
+        listed = [{k: e[k] for k in ("index", "text", "x", "y", "enabled") if k in e} for e in found]
+        match = next((e for e in found if args.index in (None, e["index"])), None)
+        if not found:
             body = {"ok": False, "error": f"no on-screen element matching {args.label!r}",
                     "seen": [e.get("text") for e in elements]}
+        elif match is None:
+            body = {"ok": False, "label": args.label, "clicked": False, "matches": listed,
+                    "error": f"index {args.index} is not one of the matches for {args.label!r}; "
+                             "nothing was sent"}
         else:
+            if len(listed) > 1:
+                body.update({"index": match["index"], "matches": listed})
             # Checked on the SAME dump the click position comes from: a guarded social button
             # (Accept / Accept all / Decline all / Remove / Block) goes out only for seeded rows.
             seeded = _social.parse_seeded_ids(getattr(args, "seeded_ids", None))
@@ -5581,6 +5591,11 @@ DRIVE + OBSERVE
                                   friends / requests / party / crew screen is REFUSED unless
                                   --seeded-ids <id,id> names every fake row on screen: those
                                   buttons change a real account)
+  uap click "<label>" --index N   SEVERAL controls read <label> (stepper arrows, one button per
+                                  row): N is that control's `index` in `uap read-ui`. A plain
+                                  click on a repeated label takes the top-left one and lists
+                                  every candidate (index, x, y) in `matches`; the same y as a
+                                  row's name means the same row
   uap tab "<TabId>"               select a CommonUI tab by id (menus are tab-driven)
   uap nav up|down|left|right|accept|back   move UI focus / activate (Slate nav path)
   uap screenshot <file>           capture composited game+UMG frame (needs live PIE)
@@ -5902,7 +5917,7 @@ VERBS (uap help <verb>)
                                   get_game_world() too); a missing client is REFUSED, never the host
   level open <map> | level current   change/read the open level; never load_level via exec
   rc <Func> k=v ...              a plugin UFUNCTION over Remote Control
-  read-ui | click <text> | tab <id> | nav <dir>     on-screen UMG / CommonUI
+  read-ui | click <text> [--index N] | tab <id> | nav <dir>   on-screen UI
   screenshot <abs.png> [--window <client>]   3D + UI composite
   device screenshot <png> --quest|--frame
   input hold|axis|release|status|mouse              sustained / analog / mouse input
@@ -6581,8 +6596,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "layer: the plugin aims its own widget-interaction laser at LABEL and "
                          "presses it, no headset needed. In-engine only")
     cl.add_argument("--index", type=int, default=None,
-                    help="with --world: which match when several widgets read LABEL (the index "
-                         "`--world --list` prints)")
+                    help="which one when several controls read LABEL: the `index` that `read-ui` "
+                         "(or, with --world, `--world --list`) prints. Without it the first in "
+                         "screen order is clicked and the reply lists them all in `matches`")
     cl.add_argument("--hover", action="store_true", help="with --world: aim only, do not press")
     cl.add_argument("--list", dest="list_world", action="store_true",
                     help="with --world: list every addressable world-space text and exit")

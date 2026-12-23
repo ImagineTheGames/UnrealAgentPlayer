@@ -47,13 +47,13 @@ def test_find_clickable_prefers_exact_then_substring():
         {"text": "Start VR Match", "x": 100, "y": 130},
     ]
     # exact (case-insensitive) wins even though "vr" also appears elsewhere
-    assert _find_clickable(els, "vr training")["x"] == 100
-    assert _find_clickable(els, "vr training")["y"] == 50
+    assert _find_clickable(els, "vr training")[0]["x"] == 100
+    assert _find_clickable(els, "vr training")[0]["y"] == 50
     # substring fallback
-    assert _find_clickable(els, "Settings")["y"] == 90
-    assert _find_clickable(els, "Match")["text"] == "Start VR Match"
+    assert _find_clickable(els, "Settings")[0]["y"] == 90
+    assert _find_clickable(els, "Match")[0]["text"] == "Start VR Match"
     # no match
-    assert _find_clickable(els, "Quit") is None
+    assert _find_clickable(els, "Quit") == []
 
 
 def test_click_routes_with_label_and_project():
