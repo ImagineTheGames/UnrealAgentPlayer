@@ -10,6 +10,7 @@ import io
 import sys
 
 import pytest
+
 from unreal_agent_player import exec_client as xc
 
 from .test_exec_client import _fake_unreal, _two_clients
