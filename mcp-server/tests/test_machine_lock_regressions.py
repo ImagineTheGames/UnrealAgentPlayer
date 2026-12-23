@@ -283,6 +283,23 @@ def test_an_evicted_agents_release_never_frees_another_agents_machine_hold(monke
     assert _holder() is None
 
 
+@pytest.mark.parametrize("evicted", [False, True])
+def test_machine_release_without_force_never_frees_a_teammates_hold(capsys, evicted):
+    """`lease machine-release` promises "only if it is yours", but kept release_machine's
+    project-wide default, so a same-project agent freed another agent's hold without --force."""
+    co.acquire_machine("SchoolsOut", reason="pie:start", agent="carryjitter", pid=0, wait=0)
+    if evicted:
+        state = co._load("SchoolsOut")
+        state.setdefault("evicted", {})["highlight"] = {"why": "editor_not_running"}
+        co._save("SchoolsOut", state)
+    args = ["lease", "machine-release", "--project", "SchoolsOut", "--agent"]
+    assert cli.main([*args, "highlight"]) == 0
+    assert _out(capsys)["released"] is False
+    assert _holder()["agent"] == "carryjitter"
+    assert cli.main([*args, "carryjitter"]) == 0
+    assert _holder() is None
+
+
 # --- suspect 3: eviction / release crossing projects through an agent-name match --------------
 
 def test_a_pie_stop_in_one_project_never_frees_the_other_projects_hold(monkeypatch, capsys):

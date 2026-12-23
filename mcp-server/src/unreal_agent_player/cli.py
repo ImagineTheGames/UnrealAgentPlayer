@@ -6169,8 +6169,10 @@ def _lease_inner(args) -> int:
     elif cmd == "machine-status":
         res = _coord.machine_status()
     elif cmd == "machine-release":
+        # "Only if it is yours": a teammate on the same project is not you. `pie stop` and the
+        # exclusive holder's `lease release` are the project-wide ways out; --force the override.
         res = _coord.release_machine(agent=args.agent, project=None if args.force else proj,
-                                     force=args.force)
+                                     force=args.force, project_wide=False)
     elif cmd == "release":
         # Releasing says "the editor is free"; the next agent takes the lease on that word alone.
         # A release granted while PIE is still live is therefore worse than a stop that lies: by
