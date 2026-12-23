@@ -47,13 +47,13 @@ def test_find_clickable_prefers_exact_then_substring():
         {"text": "Start VR Match", "x": 100, "y": 130},
     ]
     # exact (case-insensitive) wins even though "vr" also appears elsewhere
-    assert _find_clickable(els, "vr training")["x"] == 100
-    assert _find_clickable(els, "vr training")["y"] == 50
+    assert _find_clickable(els, "vr training")[0]["x"] == 100
+    assert _find_clickable(els, "vr training")[0]["y"] == 50
     # substring fallback
-    assert _find_clickable(els, "Settings")["y"] == 90
-    assert _find_clickable(els, "Match")["text"] == "Start VR Match"
+    assert _find_clickable(els, "Settings")[0]["y"] == 90
+    assert _find_clickable(els, "Match")[0]["text"] == "Start VR Match"
     # no match
-    assert _find_clickable(els, "Quit") is None
+    assert _find_clickable(els, "Quit") == []
 
 
 def test_click_routes_with_label_and_project():
@@ -202,3 +202,23 @@ def test_screenshot_body_fails_with_reason_when_missing():
     assert b["ok"] is False
     assert b["exists"] is False
     assert "PIE" in b["error"]
+
+
+def test_report_screenshot_disk_attach_warns_no_provenance(monkeypatch, capsys, tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from unreal_agent_player import cli
+
+    class FakeSession:
+        def add_screenshot(self, path, caption, keep_png=False):
+            return "shots/0.jpg"
+
+    monkeypatch.setattr(cli, "_require_active", lambda agent=None: FakeSession())
+    args = SimpleNamespace(source=None, file=str(tmp_path / "a.jpg"), caption="", png=False,
+                           agent=None)
+    assert cli._report_screenshot(args) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert body["ok"] is True
+    assert "will NOT count as pass proof" in body["warning_provenance"]
+    assert "uap screenshot" in body["warning_provenance"]

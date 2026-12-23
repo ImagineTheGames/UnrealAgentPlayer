@@ -198,6 +198,9 @@ def test_a_click_takes_the_pointer_capture_back_from_the_game_viewport():
     cpp = _plugin("UnrealAgentPlayerRuntime/Private/AgentInput.cpp")
     assert "UAPViewportHoldsPointerCapture" in cpp
     assert 'FName(TEXT("SViewport"))' in cpp
+    # flat PIE window viewport is an SPIEViewport subclass; exact SViewport compare missed it [17tm467gg29]
+    assert 'FName(TEXT("SPIEViewport"))' in cpp
+    assert "UAPIsGameViewportWidgetType(P.Widgets.Last().Widget->GetType())" in cpp
     body = cpp[cpp.index("bool FAgentInput::InjectMouseButtonAt"):]
     body = body[:body.index("FString FAgentInput::DescribeWidgetsAt")]
     assert "bViewportCaptured" in body
@@ -256,16 +259,18 @@ def test_focus_editor_window_is_gone_from_the_plugin_and_the_cli():
         encoding="utf-8").split("_RC_FOREGROUND = {")[1].split("}")[0]))
 
 
-def test_the_plugin_turns_the_background_throttle_off_for_the_pie_session_and_restores_it():
+def test_the_plugin_turns_the_background_throttle_off_for_the_editor_session_and_restores_it():
     cpp = _plugin("UnrealAgentPlayer/Private/UAPAgentSubsystem.cpp")
     assert "bThrottleCPUWhenNotForeground = false" in cpp
     assert "Settings->bThrottleCPUWhenNotForeground = bPriorThrottleSetting" in cpp
-    # restored on every way a session can end
+    flat = cpp.replace("\r\n", "\n")
+    # editor-wide: switched off in Initialize, so non-PIE timings are never throttled either
+    assert "SuppressBackgroundThrottle(true);\n\n    UE_LOG(LogUAP, Log, TEXT(\"UAPAgentSubsystem initialized" in flat
+    # PIE end must NOT put the throttle back; only Deinitialize does
     for hook in ("OnEndPIE", "OnCancelPIE"):
-        line = [l for l in cpp.splitlines() if f"::{hook}(" in l and "SuppressBackgroundThrottle" in l]
-        assert line, f"{hook} must restore the throttle setting"
-    assert "SuppressBackgroundThrottle(false);\n    FAgentRemoteControlBootstrap::Unexpose" in \
-        cpp.replace("\r\n", "\n")
+        line = [l for l in cpp.splitlines() if f"::{hook}(" in l]
+        assert line and "SuppressBackgroundThrottle" not in line[0]
+    assert "SuppressBackgroundThrottle(false);\n    FAgentRemoteControlBootstrap::Unexpose" in flat
     # never persisted: an ini write would outlive the session
     assert "SaveConfig" not in cpp.split("SuppressBackgroundThrottle(bool bSuppress)")[1][:1200]
 
@@ -280,15 +285,25 @@ def test_the_module_never_zeroes_the_foreground_lock_timeout_and_undoes_an_old_z
     assert "Timeout == 0" in cpp
 
 
-def test_report_finish_does_not_open_a_window_by_default(tmp_path, monkeypatch):
+def test_report_finish_opens_by_default(tmp_path, monkeypatch):
     spawned = []
     monkeypatch.setattr(viewer, "_spawn", lambda exe, url: spawned.append(url) or True)
     monkeypatch.setattr(viewer, "find_app_browser", lambda: "chrome.exe")
     monkeypatch.delenv("UAP_REPORT_OPEN", raising=False)
     monkeypatch.delenv("UAP_REPORT_NO_OPEN", raising=False)
     monkeypatch.delenv("UAP_NO_BROWSER", raising=False)
+    monkeypatch.setattr(viewer, "_await_window", lambda before, deadline: 0)
+    monkeypatch.setattr(viewer, "list_windows", list)
+    monkeypatch.setattr(viewer, "_read_state", dict)
+    monkeypatch.setattr(viewer, "_write_state", lambda s: None)
     res = viewer.open_report(tmp_path / "index.html")
-    assert res["opened"] is False and res["mode"] == "none" and spawned == []
+    assert res["opened"] is True and len(spawned) == 1
+    for name in ("UAP_REPORT_NO_OPEN", "UAP_NO_BROWSER"):
+        spawned.clear()
+        monkeypatch.setenv(name, "1")
+        res = viewer.open_report(tmp_path / "index.html")
+        assert res["opened"] is False and spawned == []
+        monkeypatch.delenv(name)
 
 
 def test_report_finish_opens_only_when_asked(tmp_path, monkeypatch):
@@ -315,7 +330,7 @@ def test_report_finish_opens_only_when_asked(tmp_path, monkeypatch):
 @pytest.mark.skipif(os.name != "nt", reason="STARTUPINFO is Windows only")
 def test_a_launched_game_window_is_not_activated():
     kw = game_mod._no_activate_kwargs()
-    assert kw["startupinfo"].wShowWindow == 7          # SW_SHOWMINNOACTIVE
+    assert kw["startupinfo"].wShowWindow == 4          # SW_SHOWNOACTIVATE
     assert kw["startupinfo"].dwFlags & 0x1             # STARTF_USESHOWWINDOW
 
 
@@ -664,3 +679,36 @@ def test_editor_only_verbs_still_accept_the_editor_pid(monkeypatch, cmd):
 def test_no_instance_never_triggers_the_editor_only_refusal():
     assert cli._editor_only_refusal("pie", None, None) is None
     assert cli._editor_only_refusal("input", "Context_2", {"role": "game"}) is None
+
+
+# --- packaged clients (ticket 17tm467d432): no Python, so no discovery; found by RC port in the OS cmdline ---
+_PACKAGED = {"pid": 63072, "role": "packaged", "project": None, "name": "SchoolsOut-Win64-Shipping.exe",
+             "cmdline": "SchoolsOut-Win64-Shipping.exe -UAPRCPort=30131 -nohmd -windowed -RCWebControlEnable",
+             "port": 30131, "discovery": "os-process-scan"}
+
+
+def test_packaged_client_is_reached_by_pid_through_the_os_scan(monkeypatch):
+    from unreal_agent_player import packaged_scan
+    _nodes(monkeypatch, _EDITOR)
+    monkeypatch.setattr(packaged_scan, "scan_packaged_clients", lambda: [_PACKAGED])
+    t = cli._resolve_instance_target("pid:63072", "SchoolsOut")
+    assert t == {"port": 30131, "preset": "UAP_RuntimePreset", "pid": 63072, "role": "game",
+                 "discovery": "os-process-scan"}
+    assert cli._resolve_instance_target("port:30131", "SchoolsOut")["pid"] == 63072
+
+
+def test_packaged_scan_miss_still_refuses(monkeypatch):
+    from unreal_agent_player import packaged_scan
+    _nodes(monkeypatch, _EDITOR)
+    monkeypatch.setattr(packaged_scan, "scan_packaged_clients", lambda: [_PACKAGED])
+    with pytest.raises(cli.AgentError):
+        cli._resolve_instance_target("pid:1", "SchoolsOut")
+
+
+def test_port_from_cmdline_reads_uaprcport_and_the_ini_override():
+    from unreal_agent_player.packaged_scan import port_from_cmdline, select_packaged
+    assert port_from_cmdline("x.exe -UAPRCPort=30131 -nohmd") == 30131
+    assert port_from_cmdline('x.exe -ini:Game:[/Script/RemoteControlCommon.RemoteControlSettings]:'
+                             'RemoteControlHttpServerPort=30140') == 30140
+    assert port_from_cmdline("x.exe -windowed") is None
+    assert select_packaged([_PACKAGED], "port:30131") and not select_packaged([_PACKAGED], "port:1")

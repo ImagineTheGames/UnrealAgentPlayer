@@ -50,6 +50,11 @@ public:
     // "omitted" is distinguishable from 0,0. See AgentInput.h.
     UFUNCTION(BlueprintCallable, Category="Agent|Input") FString SetMousePosition(float X, float Y, FString Client);
     UFUNCTION(BlueprintCallable, Category="Agent|Input") FString ClickMouse(EAgentMouseButton Button, FString X, FString Y, FString Client);
+
+    // Press a WORLD-SPACE widget (VR menu kiosk) with no headset: aims an own UWidgetInteractionComponent
+    // at the control reading Label and sends the laser press/release. Action: click (default) | hover | list.
+    // Index is a string so omitted != 0. See AgentWorldWidget.h. [17tm467hjmt]
+    UFUNCTION(BlueprintCallable, Category="Agent|Input") FString ClickWorldWidget(FString Label, FString Index, FString Action, FString Client);
     // SlateUser: "" (or omitted) resolves the target Slate user automatically; "0"/"1"/... targets
     // one explicitly and REFUSES LOUDLY if Slate has no such user. It is a string because
     // RemoteControl zero-initialises the argument struct: an omitted int32 would arrive as 0,
@@ -96,6 +101,12 @@ public:
     // FAgentMotionController, which keeps one set of injected hands per PIE client.
     UFUNCTION(BlueprintCallable, Category="Agent|Input") bool InjectXRControllerPose(EAgentXRHand Hand, FVector Position, FRotator Orientation, bool bTracked, FString Client);
     UFUNCTION(BlueprintCallable, Category="Agent|Input") bool ClearXRControllerOverride(EAgentXRHand Hand, FString Client);
+    // THROW [17tm467f25u]: move this client's injected controller at Velocity (cm/s) for Frames frames
+    // IN-ENGINE and release the grip on the last motion frame, so the grab/release path computes a real
+    // release velocity. See FAgentMotionController::ThrowJson. bWorldSpace: Velocity is world cm/s.
+    // {"ok":true,"status":"started",...} or {"ok":false,"status":"refused","error":...}; the result
+    // is read back from GetXRControllerState ("throws").
+    UFUNCTION(BlueprintCallable, Category="Agent|Input") FString ThrowXRController(EAgentXRHand Hand, FVector Velocity, int32 Frames, bool bWorldSpace, FString Client);
     // Opt-in aim-pose emulation (OFF by default) and the injected controllers' state.
     UFUNCTION(BlueprintCallable, Category="Agent|Input") FString SetXRAimEmulation(bool bEnabled, FVector GripToAimLocation, FRotator GripToAimRotation, FString Client);
     UFUNCTION(BlueprintCallable, Category="Agent|Input") FString GetXRControllerState(FString Client);

@@ -1,3 +1,5 @@
+import pytest
+
 from unreal_agent_player.cli import main
 
 
@@ -165,3 +167,102 @@ def test_report_finish_non_owner_no_pie_is_quiet(tmp_path, monkeypatch, capsys):
     assert "StopPIEEx" not in calls
     body = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert body["pie_stopped"] is False and "pie_left_running" not in body
+
+
+def _finish_html(tmp_path):
+    runs = [p for p in tmp_path.iterdir() if p.is_dir() and not p.name.startswith(".")]
+    return (runs[0] / "index.html").read_text(encoding="utf-8")
+
+
+def test_report_finish_summary_flag_alias(tmp_path, monkeypatch):
+    monkeypatch.setenv("UAP_REPORTS_DIR", str(tmp_path))
+    monkeypatch.setenv("UAP_RC_PORT", "1")
+    assert main(["report", "start", "t"]) == 0
+    long = "LONGSUMMARY " + "x" * 4000
+    assert main(["report", "finish", "pass", "--summary", long]) == 0
+    assert long in _finish_html(tmp_path)
+
+
+def test_report_finish_summary_flag_leading_dash(tmp_path, monkeypatch):
+    monkeypatch.setenv("UAP_REPORTS_DIR", str(tmp_path))
+    monkeypatch.setenv("UAP_RC_PORT", "1")
+    assert main(["report", "start", "t"]) == 0
+    assert main(["report", "finish", "fail", "--summary=-dashy text"]) == 0
+    assert "-dashy text" in _finish_html(tmp_path)
+
+
+def test_report_finish_summary_missing_or_twice_keeps_report_open(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("UAP_REPORTS_DIR", str(tmp_path))
+    monkeypatch.setenv("UAP_RC_PORT", "1")
+    assert main(["report", "start", "t"]) == 0
+    assert main(["report", "finish", "pass"]) == 2
+    assert main(["report", "finish", "pass", "a", "--summary", "b"]) == 2
+    assert "NOT finished" in capsys.readouterr().err
+    assert (tmp_path / ".active").exists()
+    assert main(["report", "finish", "pass", "ok"]) == 0
+
+
+def _open_report(tmp_path, monkeypatch, agent=None):
+    monkeypatch.setenv("UAP_REPORTS_DIR", str(tmp_path))
+    monkeypatch.setenv("UAP_RC_PORT", "1")
+    assert main(["report", "start", "t"] + (["--agent", agent] if agent else [])) == 0
+
+
+@pytest.mark.parametrize("option", [["--agent", "a1"], ["--no-open"], ["--keep-pie"]])
+def test_report_finish_positional_summary_after_an_option(tmp_path, monkeypatch, option):
+    _open_report(tmp_path, monkeypatch, "a1")
+    argv = ["report", "finish", "pass", *option, "after the option"]
+    if "--agent" not in option:
+        argv += ["--agent", "a1"]
+    assert main(argv) == 0
+    assert "after the option" in _finish_html(tmp_path)
+
+
+def test_report_finish_unknown_argument_is_named_and_report_stays_open(tmp_path, monkeypatch, capsys):
+    _open_report(tmp_path, monkeypatch)
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        main(["report", "finish", "pass", "ok", "--sumary", "y" * 4000])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "report finish: unrecognized argument" in err and "--sumary" in err
+    assert "NOT finished" in err and "--summary-file" in err
+    assert "usage: uap [-h]" not in err and len(err) < 800  # never echo the whole summary
+    assert (tmp_path / ".active").exists()
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16"])
+def test_report_finish_summary_file(tmp_path, monkeypatch, encoding):
+    # utf-16 and utf-8-sig are what Windows PowerShell 5.1 writes with `>` / Set-Content.
+    _open_report(tmp_path, monkeypatch)
+    text = 'LONG caf\u00e9 "quoted" --not-a-flag\nline two ' + "x" * 40000
+    src = tmp_path / "summary.txt"
+    src.write_text(text + "\n", encoding=encoding)
+    assert main(["report", "finish", "pass", "--summary-file", str(src)]) == 0
+    html = _finish_html(tmp_path)
+    assert "caf\u00e9" in html and "x" * 40000 in html and "\ufeff" not in html
+
+
+def test_report_finish_summary_from_stdin(tmp_path, monkeypatch):
+    import io
+    import sys
+
+    _open_report(tmp_path, monkeypatch)
+    long = "STDINSUMMARY " + "z" * 40000
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(long.encode("utf-8"))))
+    assert main(["report", "finish", "pass", "--summary-file", "-"]) == 0
+    assert long in _finish_html(tmp_path)
+
+
+def test_report_finish_bad_summary_file_keeps_report_open(tmp_path, monkeypatch, capsys):
+    _open_report(tmp_path, monkeypatch)
+    empty = tmp_path / "empty.txt"
+    empty.write_text("  \n", encoding="utf-8")
+    capsys.readouterr()
+    for argv in (["--summary-file", str(tmp_path / "missing.txt")],
+                 ["--summary-file", str(empty)],
+                 ["positional", "--summary-file", str(empty)]):
+        assert main(["report", "finish", "pass", *argv]) == 2
+        err = capsys.readouterr().err
+        assert "--summary-file" in err and "NOT finished" in err
+    assert (tmp_path / ".active").exists()

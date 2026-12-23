@@ -5,30 +5,35 @@ from typing import Any
 
 from unreal_agent_player.errors import AgentError, ErrorCode
 
+FIND_RESULT_CAP = 500
+
+# Runs inside a function: the actor wrappers and loop variables are locals that die on return, so
+# nothing is left as a global in the shared remote-exec namespace (stale wrappers crashed the editor
+# on level teardown, ClickUp 17tm467hj4r). The result is capped.
 _FIND_TEMPLATE = r"""
 import json, unreal, re
-world_kind = {world!r}
-cls_name = {cls!r}
-tag_name = {tag!r}
-pattern = {pattern!r}
-
-world = unreal.EditorLevelLibrary.get_editor_world()
-actors = []
-for a in unreal.EditorLevelLibrary.get_all_level_actors():
-    if cls_name and a.get_class().get_name() != cls_name and a.get_class().get_path_name() != cls_name:
-        continue
-    if tag_name and unreal.Name(tag_name) not in a.tags:
-        continue
-    if pattern and not re.search(pattern, a.get_name()):
-        continue
-    loc = a.get_actor_location()
-    actors.append({{
-        'path': a.get_path_name(),
-        'class': a.get_class().get_name(),
-        'location': [loc.x, loc.y, loc.z],
-        'tags': [t.string for t in a.tags],
-    }})
-print(json.dumps({{'actors': actors}}))
+def _uap_actor_find(cls_name, tag_name, pattern, cap):
+    out = []
+    total = 0
+    for a in unreal.EditorLevelLibrary.get_all_level_actors():
+        if cls_name and a.get_class().get_name() != cls_name and a.get_class().get_path_name() != cls_name:
+            continue
+        if tag_name and unreal.Name(tag_name) not in a.tags:
+            continue
+        if pattern and not re.search(pattern, a.get_name()):
+            continue
+        total += 1
+        if len(out) < cap:
+            loc = a.get_actor_location()
+            out.append({{
+                'path': a.get_path_name(),
+                'class': a.get_class().get_name(),
+                'location': [loc.x, loc.y, loc.z],
+                'tags': [t.string for t in a.tags],
+            }})
+    return {{'actors': out, 'total': total, 'truncated': total > len(out)}}
+print(json.dumps(_uap_actor_find({cls!r}, {tag!r}, {pattern!r}, {cap!r})))
+del _uap_actor_find
 """
 
 _GET_PROPS_TEMPLATE = r"""
@@ -97,9 +102,13 @@ async def actor_find(
     class_: str | None = None, tag: str | None = None,
     name_pattern: str | None = None, world: str = "editor",
 ) -> dict[str, Any]:
-    code = _FIND_TEMPLATE.format(world=world, cls=class_, tag=tag, pattern=name_pattern)
+    code = _FIND_TEMPLATE.format(cls=class_, tag=tag, pattern=name_pattern, cap=FIND_RESULT_CAP)
     body = _run(py_exec, code)
-    return {"ok": True, "actors": body.get("actors", [])}
+    out = {"ok": True, "actors": body.get("actors", [])}
+    if body.get("truncated"):
+        out["truncated"] = True
+        out["total"] = body.get("total")
+    return out
 
 
 async def actor_get_properties(

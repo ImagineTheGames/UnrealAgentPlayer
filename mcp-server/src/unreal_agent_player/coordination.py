@@ -44,10 +44,13 @@ import errno
 import json
 import os
 import pathlib
+import re
 import sys
 import time
 import uuid
 from collections.abc import Callable
+
+from .atomic_io import SHARING_RETRIES, SHARING_RETRY_SLEEP, atomic_write_text
 
 POLL_SECONDS = 2.0
 DEFAULT_WAIT_CAP = 900          # 15 min -- covers a full rebuild
@@ -55,8 +58,8 @@ _FILELOCK_TIMEOUT = 10.0
 _FILELOCK_STALE = 30.0
 # Windows sharing violations on the lock/state files are transient (another process has the file
 # open for a few milliseconds). Ride them out for up to ~2s before calling it an error.
-_SHARING_RETRIES = 100
-_SHARING_RETRY_SLEEP = 0.02
+_SHARING_RETRIES = SHARING_RETRIES
+_SHARING_RETRY_SLEEP = SHARING_RETRY_SLEEP
 # TTL is "how long after the holder's LAST uap call before the lease is reclaimed" -- every
 # editor op by the holder heartbeats it (see cli.main), so an actively-working agent keeps its
 # hold indefinitely without manual heartbeating.
@@ -288,6 +291,61 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
+def _proc_start(pid: int) -> float | None:
+    """Start time of process `pid` (seconds, any fixed epoch), or None when it cannot be read.
+
+    Pairing a pid with its start time is what makes "is it still the same process" safe: the OS
+    reuses pids, so a bare pid check can see a stranger as the waiter that died
+    (ClickUp 17tm467gm2j). None never means dead -- callers fail open on it.
+    """
+    if not pid:
+        return None
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(
+                wintypes.FILETIME)] * 4
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            h = k32.OpenProcess(0x1000, False, int(pid))
+            if not h:
+                return None
+            try:
+                c, e, k, u = (wintypes.FILETIME() for _ in range(4))
+                if not k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e),
+                                           ctypes.byref(k), ctypes.byref(u)):
+                    return None
+                return ((c.dwHighDateTime << 32) | c.dwLowDateTime) / 1e7
+            finally:
+                k32.CloseHandle(h)
+        with open(f"/proc/{int(pid)}/stat", "rb") as fh:
+            raw = fh.read().decode("utf-8", "replace")
+        return float(raw.rsplit(")", 1)[1].split()[19])     # field 22: starttime (ticks)
+    except Exception:
+        return None
+
+
+_START_TOLERANCE = 2.0          # seconds: start times are read twice, never compared across hosts
+
+
+def _same_process(pid: int, started: float | None) -> bool:
+    """Is `pid` alive AND still the process that started at `started`?
+
+    A recorded start time that no longer matches means the pid was reused by another process, so
+    the original is dead. An unreadable start (either side) falls back to the bare pid check.
+    """
+    if not _pid_alive(pid):
+        return False
+    if not started:
+        return True
+    now = _proc_start(pid)
+    return now is None or abs(now - float(started)) <= _START_TOLERANCE
+
+
 def _now() -> float:
     return time.time()
 
@@ -468,27 +526,7 @@ def _save(project: str | None, state: dict) -> None:
     on both Windows and POSIX, so a reader now sees either the previous state or the new one,
     never a partial one.
     """
-    p = _lease_path(project)
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-    try:
-        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-        for attempt in range(_SHARING_RETRIES):
-            try:
-                os.replace(tmp, p)
-                break
-            except PermissionError:
-                # WinError 5: a reader has the target open without FILE_SHARE_DELETE. Each editor's
-                # overlay reads these files once a second exactly like that (UE's default
-                # OpenRead), so this is routine, not exceptional. Retry briefly; only a reader
-                # that never lets go surfaces as an error.
-                if attempt == _SHARING_RETRIES - 1:
-                    raise
-                time.sleep(_SHARING_RETRY_SLEEP)
-    finally:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass                     # already renamed into place, or never created
+    atomic_write_text(_lease_path(project), json.dumps(state, indent=2))
 
 
 def _holder_alive(h: dict) -> bool:
@@ -506,11 +544,44 @@ def _holder_alive(h: dict) -> bool:
     return _pid_alive(pid)
 
 
+# A holder whose own uap call is still running is BLOCKED, not gone: an attended call that opens a
+# modal dialog freezes the game thread, makes no further calls to heartbeat with, and used to lose
+# its lease mid-wait to an agent that then drove the frozen editor (17tm466gazq, 2026-09-28).
+# Bounded, so a call that never returns cannot hold the editor for ever. 15 minutes: above the
+# 600 s pie/level TTL (a lower bound would protect nothing those leases do not already have) and
+# far above the built-in call limits (exec answer 30 s, level open 180 s). Only a wedged client or
+# a huge caller-chosen duration reaches it, and the whole queue waits while it does.
+BLOCKED_HOLD_MAX = 900.0
+
+
+def blocked_hold_max() -> float:
+    return _env_seconds("UAP_BLOCKED_HOLD_MAX", BLOCKED_HOLD_MAX)
+
+
+def _blocked_in_call(state: dict, h: dict) -> bool:
+    """Does `h`'s agent have a live uap call running against the editor right now?"""
+    agent = h.get("agent")
+    now = _now()
+    for pid, rec in (state.get("inflight") or {}).items():
+        try:
+            if ((rec or {}).get("agent") == agent and agent
+                    and now - float(rec.get("at", 0)) < blocked_hold_max()
+                    and _pid_alive(int(pid))):
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _hold_alive(state: dict, h: dict) -> bool:
+    return _blocked_in_call(state, h) or _holder_alive(h)
+
+
 def _evict_stale(state: dict) -> dict:
     ex = state.get("exclusive")
-    if ex and not _holder_alive(ex):
+    if ex and not _hold_alive(state, ex):
         state["exclusive"] = None
-    state["shared"] = [h for h in state.get("shared", []) if _holder_alive(h)]
+    state["shared"] = [h for h in state.get("shared", []) if _hold_alive(state, h)]
     return state
 
 
@@ -637,6 +708,44 @@ def editor_running(project: str | None) -> bool | None:
         return None                  # an editor we could not identify might be this project's
     _EDITOR_CACHE[key] = (_now(), found)
     return found
+
+
+# UnrealEditor.exe and its config builds (-Win64-DebugGame, -Cmd), not UnrealEditorServices.exe.
+_EDITOR_EXE_RE = re.compile(r"unrealeditor(-win64-\w+)?(-cmd)?\.exe", re.IGNORECASE)
+
+
+def editor_process_open(project_substr: str | None) -> bool | None:
+    """Does any editor process have a project matching `project_substr` open?
+
+    For wording an error, so it matches the way discovery does (substring of the project path, any
+    project when empty) and counts every editor build. False only when certain. None when the
+    process list or a command line could not be read, or an editor names no .uproject (opened
+    through the project browser). `$UAP_EDITOR_LIVENESS=0` forces None.
+    """
+    raw = os.environ.get("UAP_EDITOR_LIVENESS")
+    if raw is not None and raw.strip().lower() in _EDITOR_PROBE_OFF:
+        return None
+    want = (project_substr or "").lower()
+    unknown = False
+    try:
+        from unreal_agent_player import window_capture as wc
+
+        for pid, name in _enumerate_processes():
+            if not _EDITOR_EXE_RE.fullmatch(name):
+                continue
+            _, cmdline = wc._process_info(pid)
+            info = wc.parse_cmdline(cmdline)
+            if cmdline is None:
+                unknown = True
+            elif info.get("game_client"):
+                continue
+            elif not info.get("uproject"):
+                unknown = True
+            elif want in info["uproject"].lower():
+                return True
+    except Exception:
+        return None
+    return None if unknown else False
 
 
 # The seam the eviction logic goes through. Tests (and the suite-wide conftest, which must not let
@@ -912,6 +1021,8 @@ def _evict_dead_editor(state: dict, project: str | None,
         return None                  # fail safe: a broken probe never evicts
     key = _scope_key(project)
     if running is not False:
+        if _blocked_in_call(state, ex):
+            return None              # frozen under the holder's own call: blocked, not abandoned
         down = _rc_down_for(state)
         if not (down > 0 and down >= rc_evict_grace()):
             return None
@@ -1009,6 +1120,7 @@ def _refresh(project: str | None, rc: bool | None = None) -> tuple[dict, dict | 
         _note_pending_reap(state, aged_out)
     evicted = _evict_dead_editor(state, project, rc)
     _evict_stale_waiters(state)
+    _evict_unclaimed_grant(state)
     _prune_records(state)
     _rebuild_first(state, project)
     return state, evicted
@@ -1105,7 +1217,22 @@ def _waiter_alive(w: dict) -> bool:
     if _now() - float(w.get("heartbeat_at", 0)) > _WAITER_TTL:
         return False            # stopped polling -> the call it belonged to is over
     pid = int(w.get("pid", 0) or 0)
-    return _pid_alive(pid) if pid else True
+    if pid and not _same_process(pid, w.get("pid_start")):
+        return False
+    return not _parent_gone(w)
+
+
+def _parent_gone(w: dict) -> bool:
+    """Has the process that launched this waiter's acquire exited (it is an orphan)?
+
+    2026-12-16 (ClickUp 17tm467gm2j): an agent's `uap lease acquire --wait` was killed at the
+    shell/harness level while the python process under it lived on, polling. Its own pid was
+    alive, so it kept its queue slot, got the lease on release, printed to a dead pipe, and held
+    it with nobody to heartbeat: every live waiter blocked until the TTL. The launcher's pid
+    (`ppid`) is stored with the slot; a dead launcher means nobody is reading the answer.
+    """
+    pp = int(w.get("ppid", 0) or 0)
+    return bool(pp) and not _same_process(pp, w.get("ppid_start"))
 
 
 def _evict_stale_waiters(state: dict) -> dict:
@@ -1121,10 +1248,63 @@ def _evict_stale_waiters(state: dict) -> dict:
                                          ("mode", "reason", "task", "requested_by",
                                           "lease_pid", "lease_ttl", "give_up_at")}
             lost[str(w.get("agent"))]["lost_at"] = _now()
+        elif not _lease_pid_dead(w):
+            # Dead (process or launcher gone, or stopped polling): never grantable. Remember it
+            # so the status shows no such waiter, but a later `lease wait` can say it was lost.
+            lost[str(w.get("agent"))] = {
+                "mode": w.get("mode"), "reason": w.get("reason"), "task": w.get("task"),
+                "requested_by": w.get("requested_by"), "lease_pid": w.get("lease_pid"),
+                "lease_ttl": w.get("lease_ttl"), "give_up_at": 0, "lost_at": _now(),
+                "dead": True}
     state["waiters"] = keep
     if lost:
         state.setdefault("lost_waiters", {}).update(lost)
     return state
+
+
+_CLAIM_GRACE_DEFAULT = 120.0
+
+
+def _claim_grace() -> float:
+    """Seconds a lease granted out of the queue may sit unused before it is handed on."""
+    raw = os.environ.get("UAP_LEASE_CLAIM_GRACE", "")
+    try:
+        return max(1.0, float(raw)) if raw.strip() else _CLAIM_GRACE_DEFAULT
+    except ValueError:
+        return _CLAIM_GRACE_DEFAULT
+
+
+def _evict_unclaimed_grant(state: dict) -> None:
+    """Hand on an exclusive lease whose new holder never used it, when someone is waiting.
+
+    2026-12-16 (ClickUp 17tm467gm2j): the process that got a grant out of the queue died before
+    it could print the answer to anyone, and the TTL-only (pid 0) hold then blocked every live
+    waiter for its full TTL. A genuinely live holder makes ANY uap call with its token right
+    after the grant, which moves heartbeat_at; only a holder that stayed silent for the whole
+    grace, with a live waiter queued behind it, loses the lease. Nobody waiting = nothing is
+    blocked, so nothing is taken.
+    """
+    ex = state.get("exclusive")
+    if not ex or not ex.get("claim_by"):
+        return
+    now = _now()
+    if now < float(ex["claim_by"]):
+        return
+    if float(ex.get("heartbeat_at", 0)) > float(ex.get("acquired_at", 0)) + 0.5:
+        return                  # claimed: the holder has been heard from since the grant
+    if not any(w.get("agent") != ex.get("agent") for w in state.get("waiters", [])):
+        return
+    rec = {"agent": ex.get("agent"), "held_reason": ex.get("reason"),
+           "why": "grant_unclaimed", "evicted_at": now, "evidence": {
+               "granted_s_ago": round(now - float(ex.get("acquired_at", now)))},
+           "acquired_at": ex.get("acquired_at"),
+           "message": ("lease_evicted: grant_unclaimed -- the lease was granted to you out of "
+                       "the queue but no uap call with your token followed within "
+                       f"{round(_claim_grace())}s, so it was handed to the next waiter. "
+                       "Re-acquire to queue again.")}
+    state["exclusive"] = None
+    state.setdefault("evicted", {})[str(ex.get("agent"))] = rec
+    state["last_eviction"] = rec
 
 
 def _prune_records(state: dict) -> None:
@@ -1169,6 +1349,9 @@ def _enqueue(state: dict, agent: str, mode: str, reason: str, task: str = "",
             # A parked waiter resumes from a NEW process: anchor liveness to it, or the dead pid
             # of the call that parked it would evict it the moment its park expired.
             w["pid"] = os.getpid()
+            w["ppid"] = os.getppid()
+            w["pid_start"] = _proc_start(w["pid"])
+            w["ppid_start"] = _proc_start(w["ppid"])
             w["mode"] = mode
             if task:
                 w["task"] = task
@@ -1176,7 +1359,8 @@ def _enqueue(state: dict, agent: str, mode: str, reason: str, task: str = "",
                 w["requested_by"] = requested_by
             return
     q.append({"agent": agent, "mode": mode, "reason": reason, "pid": os.getpid(),
-              "since": _now(), "heartbeat_at": _now(), "task": task,
+              "pid_start": _proc_start(os.getpid()), "ppid_start": _proc_start(os.getppid()),
+              "ppid": os.getppid(), "since": _now(), "heartbeat_at": _now(), "task": task,
               "requested_by": requested_by})
 
 
@@ -1236,7 +1420,46 @@ _EDITOR_DOWN_HINT = ("editor_down: the editor process is up but Remote Control h
                      "a queued Restart-Editor (relaunch-preflight) goes first. Wait for the "
                      "relaunch, then re-acquire -- your queue place is kept while you wait.")
 
+_EDITOR_FROZEN_HINT = ("editor_not_answering: the editor process is up but Remote Control did not "
+                       "answer (a modal dialog waiting for a human, or a hang), so no lease was "
+                       "granted. Keep waiting; do not drive the editor.")
+
+
+def _editor_answers_nothing(project: str | None) -> bool:
+    """With Remote Control already silent: is the editor process POSITIVELY up? Unknown is False."""
+    try:
+        return _editor_probe(project) is True
+    except Exception:
+        return False
+
+
 _POSITION_NOTE_EVERY = 20.0     # seconds between "still waiting" lines on stderr
+
+
+def _exclusive_busy_note(project: str | None, holder, agent: str) -> dict:
+    """Extra fields for a busy refusal caused by ANOTHER agent's exclusive lease. [17tm466fyvy]
+
+    A refused `shared` acquire read as "the editor is unreachable" while the editor was fine, so
+    the agent stopped. The refusal now says what it is: the lease is held, a shared lease is not
+    compatible with another agent's exclusive one, and every lease-guarded verb waits behind it
+    too (only `status`, `screenshot --window` and a standalone `--instance` are exempt). Whether
+    Remote Control answers is reported separately (`editor_reachable`, None = cannot tell).
+    """
+    if not holder or holder.get("agent") in (None, agent) or holder.get("agent") == REAPER_AGENT:
+        return {}
+    try:
+        reach = rc_reachable(project)
+    except Exception:
+        reach = None
+    return {"blocked_by": holder.get("agent"), "blocked_reason": holder.get("reason"),
+            "editor_reachable": reach,
+            "lease_hint": ("the editor is NOT unreachable: it is reserved. "
+                           f"{holder.get('agent')} holds the exclusive lease "
+                           f"({holder.get('reason') or 'no reason given'}); shared and exclusive "
+                           "leases exclude each other, and every lease-guarded verb "
+                           "(exec, rc, input, pie, ...) waits behind it as well. Only "
+                           "`status`, `screenshot --window` and a standalone `--instance` "
+                           "client run meanwhile. Wait for the holder, or ask it to release.")}
 
 
 def progress_enabled() -> bool:
@@ -1272,7 +1495,61 @@ def _note_waiting(agent: str, holder, position: int, queue_len: int, ahead: list
         pass
 
 
-def acquire(project: str | None, mode: str, *, reason: str = "", agent: str | None = None,
+def _orphaned(ppid0: int, ppid0_start: float | None = None) -> bool:
+    """True when the process that launched THIS acquire is gone (nobody will read the answer)."""
+    if os.environ.get("UAP_LEASE_IGNORE_ORPHAN") or not ppid0:
+        return False
+    if os.name != "nt" and os.getppid() != ppid0:
+        return True             # POSIX: reparented to init/subreaper
+    return not _same_process(ppid0, ppid0_start)
+
+
+def _drop_waiter_slot(project: str | None, agent: str) -> None:
+    """Remove `agent` from the queue (best effort): a dead caller must not hold a place."""
+    try:
+        _acquire_filelock(project)
+        try:
+            state = _load(project)
+            _dequeue(state, agent)
+            _save(project, state)
+        finally:
+            _release_filelock(project)
+    except Exception:
+        pass                    # TTL / liveness eviction still reclaims the slot
+
+
+def acquire(project: str | None, mode: str, *, agent: str | None = None, **kw) -> dict:
+    """Take the lease (see `_acquire_inner`); a killed or interrupted wait gives its slot back."""
+    import signal
+    import threading
+
+    agent = agent or default_agent_id()
+    old: dict = {}
+    if threading.current_thread() is threading.main_thread():
+        def _term(signum, frame):
+            raise KeyboardInterrupt()
+        for name in ("SIGTERM", "SIGBREAK"):
+            sig = getattr(signal, name, None)
+            if sig is None:
+                continue
+            try:
+                old[sig] = signal.signal(sig, _term)
+            except (ValueError, OSError):
+                pass
+    try:
+        return _acquire_inner(project, mode, agent=agent, **kw)
+    except (KeyboardInterrupt, SystemExit):
+        _drop_waiter_slot(project, agent)
+        raise
+    finally:
+        for sig, h in old.items():
+            try:
+                signal.signal(sig, h)
+            except (ValueError, OSError):
+                pass
+
+
+def _acquire_inner(project: str | None, mode: str, *, reason: str = "", agent: str | None = None,
             pid: int | None = None, wait: float = DEFAULT_WAIT_CAP, ttl: int | None = None,
             task: str | None = None, requested_by: str | None = None,
             max_block: float | None = None, resume: bool = False) -> dict:
@@ -1323,18 +1600,66 @@ def acquire(project: str | None, mode: str, *, reason: str = "", agent: str | No
     requeued = False
     first = True
     next_note = 0.0
+    ppid0 = os.getppid()
+    ppid0_start = _proc_start(ppid0)
+    polls = 0
+    lock_misses = 0
     while True:
+        polls += 1
+        if not first and _orphaned(ppid0, ppid0_start):
+            # Whoever launched this wait is gone: a grant now would be handed to nobody.
+            _acquire_filelock(project)
+            try:
+                state = _load(project)
+                if _queue_position(state, agent):
+                    state.setdefault("lost_waiters", {})[agent] = {
+                        "mode": mode, "reason": reason, "task": task,
+                        "requested_by": requested_by, "lease_pid": pid, "lease_ttl": ttl,
+                        "give_up_at": 0, "lost_at": _now(), "dead": True}
+                _dequeue(state, agent)
+                _save(project, state)
+            finally:
+                _release_filelock(project)
+            return {"ok": False, "granted": False, "held": False, "still_waiting": False,
+                    "orphaned": True, "agent": agent, "mode": mode,
+                    "error": "launcher process is gone; left the queue instead of taking "
+                             "the lease for nobody."}
         # A holder that aged out may have left its PIE running: stop that BEFORE the editor is
         # handed to the next agent, not after it has started driving a session that is not its own.
         reap_stale_pie(project)
         # Is Remote Control answering? Probed OUTSIDE the lock (seconds when it is hung) and
         # only for an exclusive call, so shared readers never pay for it.
         rc = rc_reachable(project) if mode == "exclusive" else None
-        _acquire_filelock(project)
+        try:
+            _acquire_filelock(project)
+        except LeaseUnavailable:
+            # One lock timeout under contention (N waiters x polls x hold time) must not drop
+            # this waiter: its queue entry is untouched (nothing was read or written), so skip
+            # to the next poll and try again. Never decide without the lock.
+            lock_misses += 1
+            if _now() >= deadline:
+                raise      # budget spent: surface it (the CLI reports coordination_unsafe)
+            if parking and _now() >= block_deadline:
+                return {"ok": False, "granted": False, "held": False, "still_waiting": True,
+                        "state": "WAITING", "busy": True, "agent": agent, "mode": mode,
+                        "holder": holder, "position": position, "queue_position": position,
+                        "queue_length": queue_len, "queue_ahead": ahead,
+                        "lock_timeouts": lock_misses,
+                        "waited_seconds": round(_now() - started, 1),
+                        "parked_seconds": round(_park_ttl()),
+                        "give_up_in_seconds": max(0, round(deadline - _now())),
+                        "resume": f"uap lease wait --agent {agent}",
+                        "hint": "coordination lock was busy; your place is KEPT. Resume."}
+            if parking:
+                time.sleep(min(POLL_SECONDS, max(0.05, block_deadline - _now())))
+            else:
+                time.sleep(POLL_SECONDS)
+            continue
         evicted = None
         try:
             state, evicted = _refresh(project, rc)
             mine = _holds_already(state, mode, agent)
+            queued = False
             if not mine:
                 queued = _queue_position(state, agent) > 0
                 if first and resume and not queued:
@@ -1364,9 +1689,17 @@ def acquire(project: str | None, mode: str, *, reason: str = "", agent: str | No
             editor_down = (not mine and _needs_live_editor(mode, reason)
                            and editor_is_down(state))
             down_for = round(_rc_down_for(state)) if editor_down else 0
-            if not editor_down and _grantable(state, mode, agent) \
+            # Process positively up, Remote Control silent on THIS poll: a modal dialog or a hang.
+            # Do not hand that over, however recent the freeze (the grace above starts at the first
+            # probe, which for a lone acquirer is this one). The waiter keeps its place and is
+            # granted as soon as the editor answers.
+            frozen = (not editor_down and not mine and rc is False
+                      and _needs_live_editor(mode, reason) and _editor_answers_nothing(project))
+            if not editor_down and not frozen and _grantable(state, mode, agent) \
                     and (mine or _turn_ok(state, mode, agent)) \
                     and (mine or _reaper_holder(state) is None):
+                from_queue = (polls > 1 or resume or requeued or queued
+                              or any(w.get("agent") != agent for w in state.get("waiters", [])))
                 _dequeue(state, agent)
                 (state.get("lost_waiters") or {}).pop(agent, None)
                 # A fresh grant supersedes any "you were evicted" note this agent had pending.
@@ -1376,6 +1709,11 @@ def acquire(project: str | None, mode: str, *, reason: str = "", agent: str | No
                        "acquired_at": _now(), "heartbeat_at": _now(), "ttl": ttl,
                        "task": task or prev.get("task", ""),
                        "requested_by": requested_by or prev.get("requested_by", "")}
+                if from_queue and not mine and not pid:
+                    # A grant that came out of a wait must be CLAIMED (any uap call with this
+                    # token moves heartbeat_at) within the grace, or it is handed on; see
+                    # _evict_unclaimed_grant.
+                    rec["claim_by"] = _now() + _claim_grace()
                 if mode == "exclusive":
                     state["exclusive"] = rec
                     state["shared"] = [h for h in state["shared"] if h.get("agent") != agent]
@@ -1399,7 +1737,7 @@ def acquire(project: str | None, mode: str, *, reason: str = "", agent: str | No
                 return res
             holder = (state.get("exclusive") or (state.get("shared") or [None])[0]
                       or _reaper_holder(state))
-            if editor_down and holder is None:
+            if (editor_down or frozen) and holder is None:
                 holder = {"agent": "(editor)", "reason": "unresponsive"}
             position = _queue_position(state, agent)
             ahead = _queue_ahead(state, agent)
@@ -1428,6 +1766,10 @@ def acquire(project: str | None, mode: str, *, reason: str = "", agent: str | No
             if editor_down:
                 res.update({"editor_down": True, "rc_down_seconds": down_for,
                             "hint": _EDITOR_DOWN_HINT.format(n=down_for)})
+            elif frozen:
+                res.update({"editor_not_answering": True, "hint": _EDITOR_FROZEN_HINT})
+            if not editor_down and not (frozen and holder.get("agent") == "(editor)"):
+                res.update(_exclusive_busy_note(project, holder, agent))
             return res
         if _now() >= deadline:
             # Give the slot back: a caller that has stopped waiting must not hold up the queue
@@ -1465,6 +1807,10 @@ def acquire(project: str | None, mode: str, *, reason: str = "", agent: str | No
             if editor_down:
                 res.update({"editor_down": True, "rc_down_seconds": down_for,
                             "hint": _EDITOR_DOWN_HINT.format(n=down_for)})
+            elif frozen:
+                res.update({"editor_not_answering": True, "hint": _EDITOR_FROZEN_HINT})
+            if not editor_down and not (frozen and holder.get("agent") == "(editor)"):
+                res.update(_exclusive_busy_note(project, holder, agent))
             return res
         if wait > 0 and holder is not None and _now() >= next_note and progress_enabled():
             next_note = _now() + _POSITION_NOTE_EVERY
@@ -1815,6 +2161,9 @@ _INFLIGHT_MAX_AGE = 7200.0        # a call record this old belongs to a process 
 _pie_session_probe: Callable[[str], dict | None] | None = None
 # Stop PIE in this project's editor and confirm it: -> {"stopped": bool, ...}
 _pie_stopper: Callable[[str], dict] | None = None
+# Put the editor's play layout back to Standalone / 1 client. Run when a lease expired on its
+# holder (the holder never ran `lease release`, so the release hook never fired).
+_net_normaliser: Callable[[str], object] | None = None
 
 
 def pie_reaper_enabled() -> bool:
@@ -1845,6 +2194,8 @@ def _ttl_expired_exclusive(state: dict, project: str | None) -> dict | None:
     if _is_rebuild_reason(ex.get("reason")):
         return None
     if _now() - float(ex.get("heartbeat_at", 0)) <= float(ex.get("ttl", _DEFAULT_TTL)):
+        return None
+    if _blocked_in_call(state, ex):
         return None
     return ex
 
@@ -2014,6 +2365,15 @@ def _reap(project: str | None) -> dict | None:
         else:
             # Somebody took the lease or started a new session while we probed: theirs now.
             live = "superseded"
+
+    if (cause == "lease_ttl" and _net_normaliser is not None
+            and (live is False or outcome.get("stopped"))):
+        # The holder vanished without releasing: its test layout must not outlive it. Only when no
+        # PIE is left running (a session that is not ours is not ours to reconfigure).
+        try:
+            _net_normaliser(target)
+        except Exception:
+            pass
 
     rec = _record_reap(project, token, cause, sess, pending, live, started_at, stop, idle_since,
                        info)
@@ -2233,7 +2593,7 @@ def note_pie_stopped(project: str | None) -> None:
         _release_filelock(project)
 
 
-def begin_call(project: str | None, verb: str = "") -> None:
+def begin_call(project: str | None, verb: str = "", *, agent: str | None = None) -> None:
     """A uap verb is about to run against this editor: it counts as activity until `end_call`.
 
     The reaper never stops PIE under a call in flight (a long `sample`, `input hold` or `exec`
@@ -2243,7 +2603,7 @@ def begin_call(project: str | None, verb: str = "") -> None:
     try:
         state = _load(project)
         state.setdefault("inflight", {})[str(os.getpid())] = {"verb": sanitize_label(verb),
-                                                              "at": _now()}
+                                                              "agent": agent, "at": _now()}
         state["last_uap_at"] = _now()
         _save(project, state)
     finally:
@@ -2254,6 +2614,12 @@ def end_call(project: str | None) -> None:
     _acquire_filelock(project)
     try:
         state = _load(project)
+        rec = (state.get("inflight") or {}).get(str(os.getpid())) or {}
+        # Judged while the record is still there: a hold this call kept alive past its TTL gets a
+        # fresh one; one that lapsed beyond the bound is not revived.
+        for h in [state.get("exclusive"), *state.get("shared", [])]:
+            if h and rec.get("agent") and h.get("agent") == rec["agent"] and _hold_alive(state, h):
+                h["heartbeat_at"] = _now()
         (state.get("inflight") or {}).pop(str(os.getpid()), None)
         state["last_uap_at"] = _now()
         _save(project, state)
@@ -2317,7 +2683,7 @@ def guard_pass(project: str | None, *, agent: str, verb: str = "", task: str | N
                         h["task"] = task
         if track:
             state.setdefault("inflight", {})[str(os.getpid())] = {"verb": sanitize_label(verb),
-                                                                  "at": now}
+                                                                  "agent": agent, "at": now}
             state["last_uap_at"] = now
             res["tracked"] = True
         _save(project, state)

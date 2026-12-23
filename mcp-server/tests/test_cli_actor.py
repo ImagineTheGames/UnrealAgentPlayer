@@ -44,7 +44,7 @@ def test_probe_code_compiles_and_writes_no_property():
 
 def test_probe_embeds_values_and_escapes_actor():
     code = actor_move.teleport_code('a"b', 1, None, 3.5)
-    assert 'a\\"b' in code and "_dx, _dy, _dz = 1.0, None, 3.5" in code
+    assert 'a\\"b' in code and '_actor_main("a\\"b", 1.0, None, 3.5, [None], False)' in code
 
 
 def test_teleport_default_is_server_world(monkeypatch, capsys):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from unreal_agent_player import coordination as _coord
 from unreal_agent_player.errors import ErrorCode, error_response, ok_response
 from unreal_agent_player.reporting import session as sess
 from unreal_agent_player.reporting import viewer as _viewer
@@ -66,16 +67,28 @@ async def report_finish(*, rc: Any = None, py_exec: Any = None,
     # happened (known-issues #25).
     pie_stopped = False
     pie_stop_error = None
+    pie_left_running = None
     if rc is not None and py_exec is not None:
         try:
             from unreal_agent_player.tools import pie as _pie
             st = await _pie.pie_status(rc=rc, py_exec=py_exec)
             if st.get("phase") not in (None, "NotPlaying"):
-                res = await _pie.pie_stop(rc=rc, py_exec=py_exec)
-                pie_stopped = bool(res.get("stopped"))
-                pie_stop_error = None if pie_stopped else res.get("error")
-                s.add_note("PIE auto-stopped on report finish (teardown confirmed)." if pie_stopped
-                           else f"PIE stop NOT confirmed on report finish: {pie_stop_error}")
+                # Shared editor: only the session's owner stops PIE (ClickUp 17tm467ee1c, same
+                # gap the CLI closed in 17tm466wp41). Identity = $UAP_AGENT_ID, else this pid.
+                who = _coord.default_agent_id()
+                own = _coord.pie_ownership(getattr(s, "project", None) or None, who)
+                if not own["owner"]:
+                    pie_left_running = (f"PIE left running: caller {who!r} does not own it "
+                                        f"({own['reason']}). Stop it as its owner or with "
+                                        "`uap pie stop`.")
+                    s.add_note(pie_left_running)
+                else:
+                    res = await _pie.pie_stop(rc=rc, py_exec=py_exec)
+                    pie_stopped = bool(res.get("stopped"))
+                    pie_stop_error = None if pie_stopped else res.get("error")
+                    s.add_note("PIE auto-stopped on report finish (teardown confirmed)."
+                               if pie_stopped
+                               else f"PIE stop NOT confirmed on report finish: {pie_stop_error}")
         except Exception:
             pass  # editor gone / RC unreachable -- still render the report
 
@@ -84,8 +97,8 @@ async def report_finish(*, rc: Any = None, py_exec: Any = None,
     try:
         html_path.write_text(render(s.to_dict()), encoding="utf-8")
         # Reuses one browser window across a session instead of adding a tab per report;
-        # Opening is OFF unless UAP_REPORT_OPEN=1 (reporting/viewer.py): a new window takes the
-        # OS foreground, and uap never activates a window.
+        # Opening is ON by default (reporting/viewer.py); opt out with UAP_REPORT_NO_OPEN=1 or
+        # UAP_NO_BROWSER=1. Browser pages are fine; only game/editor windows are never raised.
         opened = bool(_viewer.open_report(html_path).get("opened"))
     except Exception as exc:
         sess.clear_active()
@@ -96,4 +109,6 @@ async def report_finish(*, rc: Any = None, py_exec: Any = None,
            "pie_stopped": pie_stopped}
     if pie_stop_error:
         out["pie_stop_error"] = pie_stop_error
+    if pie_left_running:
+        out["pie_left_running"] = pie_left_running
     return ok_response(out)

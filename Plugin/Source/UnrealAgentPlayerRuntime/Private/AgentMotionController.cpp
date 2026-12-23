@@ -2,6 +2,7 @@
 #include "Features/IModularFeatures.h"
 #include "CoreGlobals.h"
 #include "AgentWorld.h"
+#include "AgentInput.h"
 #include "UnrealAgentPlayerRuntimeModule.h"
 #include "Engine/World.h"
 #include "Engine/Engine.h"
@@ -11,6 +12,26 @@
 #include "UObject/UnrealType.h"
 
 static const FName GAgentMCDeviceType = TEXT("UAPAgentController");
+
+// Opt-in [17tm467e9u6]: keep the injected head's X/Y lean on a pawn that does not retain roomscale.
+// VRExpansion's OnRep_ReplicatedCameraTransform zeroes the camera's relative X/Y in that case (it
+// offsets by the capsule instead), so `xr pose head x y z` moved only Z and a swing/lean read off the
+// camera never saw the lean. 1 = after the OnRep call write the FULL pose to the camera's relative
+// transform. 0 (default) = unchanged behaviour. Set by `uap xr pose head --keep-lean`.
+static TAutoConsoleVariable<int32> CVarUAPXRHeadKeepLean(
+    TEXT("uap.XRHeadKeepLean"), 0,
+    TEXT("1 = after the OnRep, write the injected head pose's full X/Y/Z to the VR camera's relative "
+         "location when the pawn does not retain roomscale (VRE otherwise zeroes X/Y). 0 = off (default)."),
+    ECVF_Default);
+
+namespace
+{
+    // The whole decision, pure so a test can pin it: only when asked AND VRE would have zeroed X/Y.
+    bool UAPHeadKeepLeanApplies(int32 CVarValue, bool bPawnRetainsRoomscale)
+    {
+        return CVarValue != 0 && !bPawnRetainsRoomscale;
+    }
+}
 
 FAgentMotionController::FAgentMotionController() {}
 FAgentMotionController::~FAgentMotionController() { Unregister(); }
@@ -146,6 +167,7 @@ namespace
 
 bool FAgentMotionController::TickHead(float)
 {
+    TickThrows();
     bool bAny = false;
     for (const TPair<int32, FClientState>& Pair : Clients)
     {
@@ -229,9 +251,191 @@ void FAgentMotionController::ApplyHead(UWorld* World, FHandState& Head)
     Cam->ProcessEvent(OnRep, nullptr);
     if (SmoothProp && bSmooth) { SmoothProp->SetPropertyValue_InContainer(Cam, true); }
 
+    // Opt-in lean: VRE's OnRep zeroed camera X/Y because the pawn does not retain roomscale. Put the
+    // injected pose back, so the camera (and anything reading its relative location) sees the lean.
+    // A pawn without the property is treated as not retaining, which is what VRE does for a null one.
+    bool bRetain = false;
+    if (const FBoolProperty* RetainProp = CastField<FBoolProperty>(Pawn->GetClass()->FindPropertyByName(TEXT("bRetainRoomscale"))))
+    {
+        bRetain = RetainProp->GetPropertyValue_InContainer(Pawn);
+    }
+    Head.bLeanApplied = false;
+    if (UAPHeadKeepLeanApplies(CVarUAPXRHeadKeepLean.GetValueOnGameThread(), bRetain))
+    {
+        if (USceneComponent* SceneCam = Cast<USceneComponent>(Cam))
+        {
+            SceneCam->SetRelativeLocationAndRotation(Head.Pose.Position, Head.Pose.Orientation);
+            Head.bLeanApplied = true;
+        }
+    }
+
     ++Head.ApplyCount;
     Head.bEverApplied = true;
     Head.Note.Reset();
+}
+
+// ---- Throw: move a hand along a line over a few frames, release the grip on the last ---------
+
+namespace
+{
+    FString UAPThrowGripKey(EAgentXRHand Hand, const TCHAR* Suffix)
+    {
+        return FString::Printf(TEXT("OculusTouch_%s_Grip_%s"), Hand == EAgentXRHand::Left ? TEXT("Left") : TEXT("Right"), Suffix);
+    }
+
+    UWorld* UAPThrowWorldForSlot(int32 Slot)
+    {
+        TArray<UWorld*> Worlds;
+        FAgentWorld::GetAllGameWorlds(Worlds);
+        for (UWorld* W : Worlds)
+        {
+            if (FAgentWorld::GetClientIndex(W) == Slot) { return W; }
+        }
+        return nullptr;
+    }
+
+    FString UAPVecJsonFwd(const FVector& V)
+    {
+        return FString::Printf(TEXT("[%.3f,%.3f,%.3f]"), V.X, V.Y, V.Z);
+    }
+
+    FString UAPThrowEsc(const FString& S)
+    {
+        return S.Replace(TEXT("\\"), TEXT("\\\\")).Replace(TEXT("\""), TEXT("\\\""));
+    }
+
+    FString UAPThrowRefuse(const FString& Why)
+    {
+        UE_LOG(LogUAPRuntime, Warning, TEXT("ThrowXRController refused: %s"), *Why);
+        return FString::Printf(TEXT("{\"ok\":false,\"status\":\"refused\",\"error\":\"%s\"}"), *UAPThrowEsc(Why));
+    }
+}
+
+FString FAgentMotionController::ThrowJson(const FString& Client, EAgentXRHand Hand, const FVector& Velocity, int32 Frames, bool bWorldSpace)
+{
+    if (Hand == EAgentXRHand::Head) { return UAPThrowRefuse(TEXT("a throw is a controller motion: Hand must be Left or Right")); }
+    if (Client.TrimStartAndEnd().Equals(TEXT("all"), ESearchCase::IgnoreCase)) { return UAPThrowRefuse(TEXT("throw drives ONE client: name it with --client N")); }
+    TArray<int32> Slots;
+    FString Error;
+    if (!ResolveSlots(Client, Slots, Error) || Slots.Num() != 1) { return UAPThrowRefuse(Error.IsEmpty() ? TEXT("no such client") : Error); }
+    const int32 Slot = Slots[0];
+    if (Velocity.IsNearlyZero()) { return UAPThrowRefuse(TEXT("velocity is zero: nothing to throw with")); }
+    Frames = FMath::Clamp(Frames, 2, 120);
+
+    FClientState* CS = Clients.Find(Slot);
+    FHandState* HS = CS ? &CS->Hands[(int32)Hand] : nullptr;
+    if (!HS || !HS->bActive || !HS->Pose.bTracked)
+    {
+        return UAPThrowRefuse(TEXT("this hand has no injected tracked pose: put it on the item first (`uap xr reach <hand> <item>`), then `uap xr grip <hand> --seconds N`, then throw"));
+    }
+    UWorld* World = UAPThrowWorldForSlot(Slot);
+    if (!World) { return UAPThrowRefuse(TEXT("no game world for this client (PIE not running?)")); }
+    for (const FThrowRun& R : Throws)
+    {
+        if (R.Slot == Slot && R.Hand == Hand && !R.bDone) { return UAPThrowRefuse(TEXT("a throw is already running on this hand")); }
+    }
+
+    const float WorldDt = World->GetDeltaSeconds() > KINDA_SMALL_NUMBER ? World->GetDeltaSeconds() : (1.f / 60.f);
+    const double Need = Frames * WorldDt + 0.3;
+    const FString AxisKey = UAPThrowGripKey(Hand, TEXT("Axis"));
+    const FString ClickKey = UAPThrowGripKey(Hand, TEXT("Click"));
+    float Remaining = -1.f;
+    {
+        TArray<FAgentHeldInputInfo> Held;
+        FAgentInput::GetHeld(Held);
+        for (const FAgentHeldInputInfo& H : Held)
+        {
+            if (H.Client == Slot && (H.Key == AxisKey || H.Key == ClickKey)) { Remaining = FMath::Max(Remaining, H.RemainingSeconds); }
+        }
+    }
+    if (Remaining < Need)
+    {
+        return UAPThrowRefuse(FString::Printf(TEXT("the %s grip is %s: the throw needs it held for about %.2f s so the release lands on the last frame (a one-second CLI round trip is lost first). Run `uap xr grip %s --seconds 6` right before the throw"),
+            Hand == EAgentXRHand::Left ? TEXT("left") : TEXT("right"),
+            Remaining < 0.f ? TEXT("not held") : *FString::Printf(TEXT("held only %.2f s more"), Remaining),
+            Need, Hand == EAgentXRHand::Left ? TEXT("left") : TEXT("right")));
+    }
+
+    FVector VelTracking = Velocity;
+    if (bWorldSpace)
+    {
+        APlayerController* PC = GEngine ? GEngine->GetFirstLocalPlayerController(World) : nullptr;
+        APawn* Pawn = PC ? PC->GetPawn() : nullptr;
+        if (!Pawn) { return UAPThrowRefuse(TEXT("world-space velocity needs this client's pawn (none yet); pass --tracking for a tracking-space velocity")); }
+        // Tracking space is the pawn's frame: yaw only (a VR pawn does not pitch or roll its origin).
+        VelTracking = FRotator(0.f, Pawn->GetActorRotation().Yaw, 0.f).UnrotateVector(Velocity);
+    }
+
+    // Drop an older finished run of this hand: one record per hand.
+    Throws.RemoveAll([&](const FThrowRun& R) { return R.Slot == Slot && R.Hand == Hand; });
+    FThrowRun Run;
+    Run.Slot = Slot;
+    Run.Hand = Hand;
+    Run.VelTracking = VelTracking;
+    Run.Start = HS->Pose.Position;
+    Run.End = HS->Pose.Position;
+    Run.Frames = Frames;
+    Run.Status = TEXT("running");
+    Throws.Add(Run);
+    UE_LOG(LogUAPRuntime, Log, TEXT("xr throw: client %d %s start %s vel(tracking) %s cm/s over %d frames (dt %.4f, grip held %.2f s)"),
+        Slot, Hand == EAgentXRHand::Left ? TEXT("left") : TEXT("right"), *Run.Start.ToString(), *VelTracking.ToString(), Frames, WorldDt, Remaining);
+    return FString::Printf(TEXT("{\"ok\":true,\"status\":\"started\",\"client\":%d,\"hand\":\"%s\",\"frames\":%d,\"frame_dt\":%.5f,\"vel_tracking\":%s,\"start\":%s,\"grip_hold_remaining\":%.2f}"),
+        Slot, Hand == EAgentXRHand::Left ? TEXT("left") : TEXT("right"), Frames, WorldDt,
+        *UAPVecJsonFwd(VelTracking), *UAPVecJsonFwd(Run.Start), Remaining);
+}
+
+void FAgentMotionController::TickThrows()
+{
+    for (FThrowRun& Run : Throws)
+    {
+        if (Run.bDone) { continue; }
+        UWorld* World = UAPThrowWorldForSlot(Run.Slot);
+        FClientState* CS = Clients.Find(Run.Slot);
+        FHandState* HS = CS ? &CS->Hands[(int32)Run.Hand] : nullptr;
+        if (!World || !HS || !HS->bActive)
+        {
+            Run.bDone = true;
+            Run.Status = World ? TEXT("aborted: the hand's injected pose was cleared mid-throw") : TEXT("aborted: the PIE session ended mid-throw");
+            continue;
+        }
+        const float Dt = FMath::Max(World->GetDeltaSeconds(), 1.f / 240.f);
+        HS->Pose.Position += Run.VelTracking * Dt;
+        Run.End = HS->Pose.Position;
+        if (Run.Step < Run.Frames) { Run.MotionSeconds += Dt; }
+        if (Run.Step == Run.Frames - 1)
+        {
+            // The last motion frame: the hand is moving at full speed as the grip opens. The axis
+            // goes to 0 on the hold ticker's next frame, the click is dropped now.
+            FAgentWorld::FScope Scope(World);
+            FAgentInput::ReleaseHeld(FKey(*UAPThrowGripKey(Run.Hand, TEXT("Click"))));
+            FAgentInput::ReleaseHeld(FKey(*UAPThrowGripKey(Run.Hand, TEXT("Axis"))));
+            Run.ReleaseFrame = Run.Step;
+            Run.ReleaseWorldTime = World->GetTimeSeconds();
+            UE_LOG(LogUAPRuntime, Log, TEXT("xr throw: client %d %s grip released on frame %d at pos %s (world t=%.3f, hand speed %.0f cm/s tracking)"),
+                Run.Slot, Run.Hand == EAgentXRHand::Left ? TEXT("left") : TEXT("right"), Run.Step, *Run.End.ToString(), Run.ReleaseWorldTime, Run.VelTracking.Size());
+        }
+        ++Run.Step;
+        if (Run.Step >= Run.Frames + ThrowFollowFrames)
+        {
+            Run.bDone = true;
+            Run.Status = TEXT("done");
+        }
+    }
+}
+
+FString FAgentMotionController::ThrowRunsJson(int32 Slot) const
+{
+    FString Out;
+    for (const FThrowRun& R : Throws)
+    {
+        if (R.Slot != Slot) { continue; }
+        Out += FString::Printf(TEXT("%s{\"hand\":\"%s\",\"status\":\"%s\",\"frames\":%d,\"frames_driven\":%d,\"release_frame\":%d,\"release_world_time\":%.4f,\"motion_seconds\":%.5f,\"vel_tracking\":%s,\"start\":%s,\"end\":%s}"),
+            Out.IsEmpty() ? TEXT("") : TEXT(","),
+            R.Hand == EAgentXRHand::Left ? TEXT("left") : TEXT("right"),
+            *UAPThrowEsc(R.Status), R.Frames, R.Step, R.ReleaseFrame, R.ReleaseWorldTime, R.MotionSeconds,
+            *UAPVecJsonFwd(R.VelTracking), *UAPVecJsonFwd(R.Start), *UAPVecJsonFwd(R.End));
+    }
+    return Out;
 }
 
 FName FAgentMotionController::GetMotionControllerDeviceTypeName() const { return GAgentMCDeviceType; }
@@ -431,17 +635,17 @@ FString FAgentMotionController::OneClientStateJson(int32 Slot) const
     const UActorComponent* HeadTarget = Hd.Target.Get();
     const FString HeadTargetJson = HeadTarget ? FString::Printf(TEXT("\"%s\""), *HeadTarget->GetPathName().Replace(TEXT("\\"), TEXT("\\\\")).Replace(TEXT("\""), TEXT("\\\""))) : FString(TEXT("null"));
     const FString HeadNoteJson = Hd.Note.Replace(TEXT("\\"), TEXT("\\\\")).Replace(TEXT("\""), TEXT("\\\""));
-    const FString HeadJson = FString::Printf(TEXT("{\"active\":%s,\"tracked\":%s,\"pos\":%s,\"rot\":%s,\"applied_to\":%s,\"apply_count\":%d,\"note\":\"%s\"}"),
+    const FString HeadJson = FString::Printf(TEXT("{\"active\":%s,\"tracked\":%s,\"pos\":%s,\"rot\":%s,\"applied_to\":%s,\"apply_count\":%d,\"keep_lean\":%s,\"note\":\"%s\"}"),
         Hd.bActive ? TEXT("true") : TEXT("false"),
         (Hd.bActive && Hd.Pose.bTracked) ? TEXT("true") : TEXT("false"),
         *UAPVecJson(Hd.Pose.Position), *UAPRotJson(Hd.Pose.Orientation),
-        *HeadTargetJson, Hd.ApplyCount, *HeadNoteJson);
-    return FString::Printf(TEXT("{\"ok\":true,\"client\":%d,\"registered\":%s,\"aim_emulation\":%s,\"right_grip_to_aim\":{\"loc\":%s,\"rot\":%s},\"hands\":{%s},\"head\":%s,\"note\":\"%s\"}"),
+        *HeadTargetJson, Hd.ApplyCount, Hd.bLeanApplied ? TEXT("true") : TEXT("false"), *HeadNoteJson);
+    return FString::Printf(TEXT("{\"ok\":true,\"client\":%d,\"registered\":%s,\"aim_emulation\":%s,\"right_grip_to_aim\":{\"loc\":%s,\"rot\":%s},\"hands\":{%s},\"head\":%s,\"throws\":[%s],\"note\":\"%s\"}"),
         Slot,
         bRegistered ? TEXT("true") : TEXT("false"),
         State.bAimEmulation ? TEXT("true") : TEXT("false"),
         *UAPVecJson(R.GetLocation()), *UAPRotJson(R.Rotator()),
-        *HandsJson, *HeadJson,
+        *HandsJson, *HeadJson, *ThrowRunsJson(Slot),
         State.bAimEmulation
             ? TEXT("aim pose EMULATED: <Hand>Aim = grip_to_aim * grip")
             : TEXT("aim pose NOT emulated: <Hand>Aim == grip (a real runtime differs; Quest is pitch -60)"));

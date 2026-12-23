@@ -112,6 +112,17 @@ namespace
     }
 
     /**
+     * The flat PIE window's viewport reports its type as SPIEViewport (a subclass of SViewport),
+     * not SViewport, so an exact "SViewport" compare never matched it: the capture was never
+     * handed back and every `uap click` in a flat PIE window was a silent no-op (17tm467gg29,
+     * click on "ready up" reported clicked, no button fired, holder SPIEViewport).
+     */
+    bool UAPIsGameViewportWidgetType(const FName& Type)
+    {
+        return Type == FName(TEXT("SViewport")) || Type == FName(TEXT("SPIEViewport"));
+    }
+
+    /**
      * Is this pointer captured by the game's SViewport? The same-named failure as above but on a
      * FOREGROUND client (17tm466y7g0): once the viewport holds the capture - after a click on
      * non-interactive text, or a menu opened while the viewport captures permanently -
@@ -127,7 +138,7 @@ namespace
         if (!SlateUser.IsValid() || !SlateUser->HasCapture(PointerIndex)) { return false; }
         for (const FWidgetPath& P : SlateUser->GetCaptorPaths())
         {
-            if (P.IsValid() && P.Widgets.Num() > 0 && P.Widgets.Last().Widget->GetType() == FName(TEXT("SViewport")))
+            if (P.IsValid() && P.Widgets.Num() > 0 && UAPIsGameViewportWidgetType(P.Widgets.Last().Widget->GetType()))
             {
                 return true;
             }
@@ -2114,7 +2125,7 @@ namespace
             }
         }
         O->SetStringField(TEXT("pointer_capture_holder"), Holder);
-        if (Holder.Contains(TEXT("SViewport")))
+        if (Holder.Contains(TEXT("Viewport")))
         {
             // The click itself takes the capture back (see UAPViewportHoldsPointerCapture): informational.
             O->SetStringField(TEXT("pointer_capture_warning"), FString::Printf(

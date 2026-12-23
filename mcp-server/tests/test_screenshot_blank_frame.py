@@ -8,6 +8,8 @@ paths. The PIE path now judges the PNG it just got.
 import os
 import random
 
+import pytest
+
 from unreal_agent_player import cli
 from unreal_agent_player import window_capture as wc
 from unreal_agent_player.png_stats import png_blank_stats
@@ -169,3 +171,57 @@ def test_dark_scene_with_a_black_half_is_not_blank(tmp_path):
     p = _write(tmp_path, "half.png", 640, 480,
                lambda x, y: (0, 0, 0) if x < 320 else (20 + rnd.randrange(30),) * 3)
     assert png_blank_stats(p)["blank"] is False
+
+
+# --- DIAGNOSIS: why the world is black (light/sky actor census) ---
+
+
+@pytest.fixture(autouse=True)
+def _no_editor_probe(monkeypatch):
+    """Never reach a real editor from these tests; individual tests override."""
+    monkeypatch.setattr(cli, "_blank_scene_diagnosis", lambda project=None: None)
+
+
+class _FakeExec:
+    answer = ""
+
+    def __init__(self, node_project_substr=""):
+        pass
+
+    def eval_quiet(self, code):
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+def _diag_with(monkeypatch, answer):
+    monkeypatch.undo()  # drop the autouse stub, keep real _blank_scene_diagnosis
+    _FakeExec.answer = answer
+    monkeypatch.setattr(cli, "PythonRemoteExecClient", _FakeExec)
+    return cli._blank_scene_diagnosis("SchoolsOut")
+
+
+def test_diagnosis_names_a_map_with_no_lights(monkeypatch):
+    d = _diag_with(monkeypatch, '{"DirectionalLight": 0, "SkyLight": 0, "SkyAtmosphere": 0, '
+                                '"PostProcessVolume": 0, "ExponentialHeightFog": 0}')
+    assert d.startswith("DIAGNOSIS: map has 0 light/sky actors")
+    assert "persistent/hub level" in d
+
+
+def test_diagnosis_reports_counts_when_lights_exist(monkeypatch):
+    d = _diag_with(monkeypatch, '{"DirectionalLight": 1, "SkyLight": 0}')
+    assert "DirectionalLight=1" in d and "0 light/sky actors" not in d
+
+
+def test_diagnosis_is_none_when_world_unreadable(monkeypatch):
+    assert _diag_with(monkeypatch, cli.AgentError(cli.ErrorCode.SCHEMA_VALIDATION, "x")) is None
+    assert _diag_with(monkeypatch, "not json") is None
+
+
+def test_refusal_carries_the_diagnosis(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_blank_scene_diagnosis",
+                        lambda project=None: "DIAGNOSIS: map has 0 light/sky actors (x)")
+    p = _write(tmp_path, "d.png", 640, 480, lambda x, y: (0, 0, 0))
+    body = cli._refuse_blank_frame({"ok": True, "exists": True, "path": p}, p, False, "SchoolsOut")
+    assert body["diagnosis"].startswith("DIAGNOSIS: map has 0")
+    assert "2+ game windows" in body["error"] and "DIAGNOSIS: map has 0" in body["error"]

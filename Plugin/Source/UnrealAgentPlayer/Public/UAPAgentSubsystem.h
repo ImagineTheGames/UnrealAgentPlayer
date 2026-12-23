@@ -52,14 +52,16 @@ public:
     // own standalone game, so each signs in to Photon/EOS separately), "listen" (listen server +
     // clients) or "client" (in-process dedicated server + clients); Clients = PlayNumberOfClients
     // (1..16); bRunUnderOneProcess = the "Run Under One Process" checkbox. Writes ULevelEditorPlaySettings
-    // IN MEMORY (never SaveConfig, so the user's ini is not dirtied) and remembers the values it
-    // replaced; RestorePIENet puts them back. Refused while PIE is live (the layout is read at start).
+    // IN MEMORY (no SaveConfig, so a test layout never reaches the ini) and
+    // remembers Run Under One Process; RestorePIENet puts the layout back to Standalone / 1 client. Refused while PIE is live (the layout is read at start).
     // Returns {"ok":true,"net_mode":..,"clients":N,"one_process":bool,"previous":{...}} or {"ok":false,"error":..}.
     UFUNCTION(BlueprintCallable, Category="Agent|PIE")
     FString ConfigurePIENet(FString NetMode, int32 Clients, bool bRunUnderOneProcess);
 
-    // Restores the settings ConfigurePIENet replaced. Idempotent: with nothing saved it is a no-op
-    // ({"ok":true,"restored":false}). Call it after `pie stop`.
+    // Returns the editor's play layout to the baseline: Standalone, 1 client (Run Under One Process
+    // as ConfigurePIENet found it), then SaveConfig. Runs whether or not ConfigurePIENet was called,
+    // so a layout left behind any other way is normalised too. Idempotent: already at the baseline
+    // it is a no-op ({"ok":true,"restored":false}). StopPIEEx calls it; so does `uap lease release`.
     UFUNCTION(BlueprintCallable, Category="Agent|PIE")
     FString RestorePIENet();
 
@@ -147,6 +149,12 @@ public:
 
     UFUNCTION(BlueprintCallable, Category="Agent|Input")
     FString ClickMouse(EAgentMouseButton Button, FString X, FString Y, FString Client);
+
+    // Press a WORLD-SPACE widget (VR menu kiosk) with no headset: aims an own UWidgetInteractionComponent
+    // at the control reading Label and sends the laser press/release. Action: click (default) | hover | list.
+    // Index is a string so omitted != 0. See AgentWorldWidget.h. [17tm467hjmt]
+    UFUNCTION(BlueprintCallable, Category="Agent|Input")
+    FString ClickWorldWidget(FString Label, FString Index, FString Action, FString Client);
 
     // SlateUser: "" (or omitted) resolves the target Slate user automatically; "0"/"1"/... targets
     // one explicitly and REFUSES LOUDLY if Slate has no such user. It is a string because
@@ -247,6 +255,14 @@ public:
 
     UFUNCTION(BlueprintCallable, Category="Agent|Input")
     bool ClearXRControllerOverride(EAgentXRHand Hand, FString Client);
+
+    // THROW [17tm467f25u]: move this client's injected controller at Velocity (cm/s) for Frames frames
+    // IN-ENGINE and release the grip on the last motion frame, so the grab/release path computes a real
+    // release velocity. See FAgentMotionController::ThrowJson. bWorldSpace: Velocity is world cm/s.
+    // {"ok":true,"status":"started",...} or {"ok":false,"status":"refused","error":...}; the result
+    // is read back from GetXRControllerState ("throws").
+    UFUNCTION(BlueprintCallable, Category="Agent|Input")
+    FString ThrowXRController(EAgentXRHand Hand, FVector Velocity, int32 Frames, bool bWorldSpace, FString Client);
 
     // Opt-in aim-pose emulation for the injected controllers (OFF by default). With it ON the
     // "<Hand>Aim" motion source answers GripToAim * grip instead of the grip pose itself, so a

@@ -53,6 +53,7 @@ import contextlib
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -74,6 +75,9 @@ HEARTBEAT_EVERY = 5.0
 LEASE_WAIT_SECONDS = 3600       # Restart-Editor -LeaseWaitSeconds: only the current holder is ahead
 _KEEP_RUNS = 30
 _KEEP_SERVED_SECONDS = 24 * 3600.0
+LOCK_PAUSE_FIRST = 1.0          # pause after a busy answer from the state lock, doubling
+LOCK_PAUSE_MAX = 30.0
+LOCK_PATIENCE = 60.0            # request / cancel retry this long (a tool call is killed at ~120s)
 
 # Restart-Editor.ps1 exit codes (header of that script).
 EXIT_OK = 0
@@ -131,14 +135,61 @@ def logs_dir() -> pathlib.Path:
     return d
 
 
-@contextlib.contextmanager
-def _locked(project: str | None):
-    """The broker state's mutex: O_EXCL lockfile, broken when older than the lease stale limit.
+class BrokerLockBusy(_coord.LeaseUnavailable):
+    """The state lock stayed held. Never a build result: whoever sees it tries again later."""
 
-    Every critical section here is a sub-millisecond read-modify-write, exactly like the lease
-    file's, so the same rules apply: wait briefly, break a wedged lock, never proceed unlocked.
-    """
-    lp = _lock_path(project)
+    def __init__(self, message: str, waiting: str):
+        super().__init__(message)
+        self.waiting = waiting          # "waiting for the lock, held by <pid>"
+
+
+def _holder_pid(lp: pathlib.Path) -> int:
+    try:
+        head = lp.read_text(encoding="utf-8").strip().split(":")[0]
+    except (OSError, ValueError):
+        return 0
+    return int(head) if head.isdigit() else 0
+
+
+def _abandoned(lp: pathlib.Path) -> bool:
+    """The holder's process is gone, or the lock is older than the stale limit."""
+    pid = _holder_pid(lp)
+    if pid and not _coord._pid_alive(pid):
+        return True
+    try:
+        return _now() - lp.stat().st_mtime > _coord._FILELOCK_STALE
+    except OSError:
+        return False
+
+
+def _break_abandoned(lp: pathlib.Path) -> bool:
+    """Remove an abandoned lock. Only the owner of the `.takeover` guard may do it, and it looks
+    again under the guard: without that, two contenders that both saw the dead holder would let the
+    second one delete the lock the first had just taken."""
+    if not _abandoned(lp):
+        return False
+    guard = lp.with_name(lp.name + ".takeover")
+    try:
+        os.close(os.open(str(guard), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except (FileExistsError, PermissionError):
+        with contextlib.suppress(OSError):          # its owner died in these few microseconds
+            if _now() - guard.stat().st_mtime > _coord._FILELOCK_STALE:
+                guard.unlink()
+        return False
+    try:
+        if _abandoned(lp):
+            lp.unlink()
+            return True
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            guard.unlink()
+    return False
+
+
+def _acquire(lp: pathlib.Path) -> str:
+    """One attempt of up to _FILELOCK_TIMEOUT. Returns the token written into the lock."""
     token = f"{os.getpid()}:{uuid.uuid4().hex}"
     deadline = _now() + _coord._FILELOCK_TIMEOUT
     while True:
@@ -148,20 +199,39 @@ def _locked(project: str | None):
                 os.write(fd, token.encode())
             finally:
                 os.close(fd)
-            break
+            return token
         except (FileExistsError, PermissionError):
-            try:
-                if _now() - lp.stat().st_mtime > _coord._FILELOCK_STALE:
-                    lp.unlink()
-                    continue
-            except OSError:
-                pass
+            if _break_abandoned(lp):
+                continue
             if _now() > deadline:
-                raise _coord.LeaseUnavailable(
-                    f"could not take the rebuild-broker lock {lp} within "
-                    f"{_coord._FILELOCK_TIMEOUT:.0f}s; refusing to change the request queue "
-                    f"without it.") from None
-            time.sleep(0.02)
+                waiting = f"waiting for the lock, held by {_holder_pid(lp) or 'unknown'}"
+                raise BrokerLockBusy(
+                    f"{waiting}: could not take the rebuild-broker lock {lp} within "
+                    f"{_coord._FILELOCK_TIMEOUT:.0f}s. Nothing was changed; try again.",
+                    waiting) from None
+            _sleep(0.02)
+
+
+@contextlib.contextmanager
+def _locked(project: str | None, *, give_up_at: float | None = 0.0, on_wait=None):
+    """The broker state's mutex: an O_EXCL lockfile holding `<pid>:<uuid>`.
+
+    A busy lock is retried with a growing pause until `give_up_at` (default: one attempt;
+    None: for ever, which is what the runner does). Never proceeds unlocked.
+    """
+    lp = _lock_path(project)
+    pause = LOCK_PAUSE_FIRST
+    while True:
+        try:
+            token = _acquire(lp)
+            break
+        except BrokerLockBusy as exc:
+            if give_up_at is not None and _now() >= give_up_at:
+                raise
+            if on_wait:
+                on_wait(exc.waiting)
+            _sleep(pause)
+            pause = min(pause * 2, LOCK_PAUSE_MAX)
     try:
         yield
     finally:
@@ -224,7 +294,25 @@ def _save(project: str | None, st: dict) -> None:
 
 # --- runner liveness ------------------------------------------------------------------------
 
-def _runner_alive(r: dict | None) -> bool:
+def _beat_path(project: str | None) -> pathlib.Path:
+    return _coord._leases_dir() / f"{_key(project)}.rebuild.beat"
+
+
+def _touch_beat(project: str | None) -> None:
+    """The runner's heartbeat that needs no lock, so a long lock hold cannot make it look dead."""
+    with contextlib.suppress(OSError):
+        _beat_path(project).write_text(f"{os.getpid()} {_now()}", encoding="utf-8")
+
+
+def _side_beat(project: str | None, pid: int) -> float:
+    try:
+        owner, at = _beat_path(project).read_text(encoding="utf-8").split()
+        return float(at) if int(owner) == pid else 0.0
+    except (OSError, ValueError):
+        return 0.0
+
+
+def _runner_alive(r: dict | None, project: str | None) -> bool:
     """A runner counts as alive while its pid lives AND its heartbeat is fresh, or while a spawn
     claim is younger than CLAIM_TTL (the spawned process has not registered yet)."""
     if not r:
@@ -232,9 +320,67 @@ def _runner_alive(r: dict | None) -> bool:
     now = _now()
     if r.get("state") == "starting" and not r.get("pid"):
         return now - float(r.get("claimed_at") or 0) < CLAIM_TTL
-    if now - float(r.get("heartbeat_at") or 0) > RUNNER_STALE:
+    beat = max(float(r.get("heartbeat_at") or 0), _side_beat(project, int(r.get("pid") or 0)))
+    if now - beat > RUNNER_STALE:
         return False
     return _coord._pid_alive(int(r.get("pid") or 0))
+
+
+_REAP_LOG_TAIL = 65536
+
+
+def _stale_rebuild_agents(log: str | None) -> list[str]:
+    """`rebuild-<pid>` lease tokens named in a run's log whose pid is dead (Restart-Editor takes
+    its lease as rebuild-$PID; a killed restart leaves that hold until its TTL)."""
+    if not log:
+        return []
+    try:
+        with open(log, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - _REAP_LOG_TAIL))
+            text = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    agents = []
+    for pid in dict.fromkeys(re.findall(r"\brebuild-(\d+)\b", text)):
+        if not _coord._pid_alive(int(pid)):
+            agents.append(f"rebuild-{pid}")
+    return agents
+
+
+def _reap_dead_runner(st: dict, project: str | None) -> dict | None:
+    """Under the lock: when the runner is dead (pid gone or heartbeat stale), mark every run still
+    `running` as failed with a note, clear the runner and return {runs, agents}. A run that is
+    `running` but is not the live runner's own run_id is an orphan of an earlier dead runner.
+    The run's requests stay pending, so the next runner serves them. None = nothing to reap."""
+    r = st.get("runner")
+    alive = _runner_alive(r, project)
+    live_run = (r or {}).get("run_id") if alive else None
+    orphans = [x for x in st.get("runs", [])
+               if x.get("result") == "running" and x.get("id") != live_run]
+    if not orphans and (alive or not r):
+        return None
+    now = _now()
+    agents: list[str] = []
+    for x in orphans:
+        x.update({"result": "failed", "finished_at": now, "editor_up": None,
+                  "error": "the runner process died mid-run (pid gone or heartbeat stale); "
+                           "reaped by the broker. Its requests stay pending and are re-served."})
+        agents += _stale_rebuild_agents(x.get("log"))
+    if not alive:
+        st["runner"] = None
+    return {"runs": [x.get("id") for x in orphans], "agents": list(dict.fromkeys(agents))}
+
+
+def _release_stale_leases(project: str | None, reaped: dict | None) -> list[dict]:
+    """Outside the broker lock: release the rebuild leases a dead restart left behind."""
+    out = []
+    for agent in (reaped or {}).get("agents", []):
+        try:
+            out.append(_coord.release(project, agent=agent))
+        except Exception as exc:                       # best effort: the lease TTL still reclaims it
+            out.append({"agent": agent, "error": str(exc)})
+    return out
 
 
 def _pending(st: dict) -> list[dict]:
@@ -357,7 +503,12 @@ def run_command(cmd, env: dict, log_path: pathlib.Path, heartbeat) -> int:
         nxt = 0.0
         while proc.poll() is None:
             if _now() >= nxt:
-                heartbeat()
+                # Best effort: an exception here would report the restart as failed while the
+                # child keeps running.
+                try:
+                    heartbeat()
+                except Exception as exc:
+                    print(f"[uap rebuild broker] heartbeat skipped: {exc}", file=sys.stderr)
                 nxt = _now() + HEARTBEAT_EVERY
             time.sleep(0.5)
         return int(proc.returncode)
@@ -385,9 +536,9 @@ def spawn_runner(project: str | None) -> int | None:
     return None
 
 
-def _claim_runner(st: dict) -> bool:
+def _claim_runner(st: dict, project: str | None) -> bool:
     """Under the lock: mark a runner as starting if none is alive. True = the caller must spawn."""
-    if _runner_alive(st.get("runner")):
+    if _runner_alive(st.get("runner"), project):
         return False
     st["runner"] = {"pid": 0, "state": "starting", "claimed_at": _now(), "heartbeat_at": _now()}
     return True
@@ -400,7 +551,8 @@ def _ensure_runner(project: str | None, claimed: bool) -> dict:
         pid = spawn_runner(project)
         return {"runner_started": True, "runner_pid": pid}
     except Exception as exc:          # never leave a claim that blocks the next spawn for 30s
-        with _locked(project):
+        with contextlib.suppress(BrokerLockBusy), \
+                _locked(project, give_up_at=_now() + LOCK_PATIENCE):
             st = _load(project)
             r = st.get("runner") or {}
             if r.get("state") == "starting" and not r.get("pid"):
@@ -422,15 +574,17 @@ def request(project: str | None, *, agent: str, task: str = "", reason: str = ""
         return {"ok": False, "error": str(exc)}
     rec = {"id": uuid.uuid4().hex[:12], "agent": agent, "task": _coord.sanitize_label(task),
            "reason": _coord.sanitize_label(reason), "requested_at": _now(), "served_by": None}
-    with _locked(project):
+    with _locked(project, give_up_at=_now() + LOCK_PATIENCE):
         st = _load(project)
         _prune(st)
         st["requests"].append(rec)
-        claimed = _claim_runner(st)
+        reaped = _reap_dead_runner(st, project)
+        claimed = _claim_runner(st, project)
         _save(project, st)
         pend = len(_pending(st))
         fa = fires_at(st)
         runner = dict(st.get("runner") or {})
+    _release_stale_leases(project, reaped)
     res = {"ok": True, "requested": True, "request_id": rec["id"], "agent": agent,
            "pending": pend, "runner_state": runner.get("state"),
            "fires_in_s": max(0, round(fa - _now())) if fa else None,
@@ -455,7 +609,7 @@ def cancel(project: str | None, *, agent: str, request_id: str = "") -> dict:
     """
     if not agent:
         return {"ok": False, "error": "--agent <token> is required (or $UAP_AGENT_ID)."}
-    with _locked(project):
+    with _locked(project, give_up_at=_now() + LOCK_PATIENCE):
         st = _load(project)
         running = {i for r in st.get("runs", []) if r.get("result") == "running"
                    for i in (r.get("batch") or [])}
@@ -514,23 +668,40 @@ def wait(project: str | None, *, agent: str, seconds: float = 110.0,
         return {"ok": False, "error": "--agent <token> is required (or $UAP_AGENT_ID)."}
     deadline = _now() + max(0.0, seconds)
     started = _now()
+    pause = LOCK_PAUSE_FIRST
     while True:
-        with _locked(project):
-            st = _load(project)
-            mine = [r for r in st.get("requests", []) if r.get("agent") == agent]
-            req = max(mine, key=lambda r: float(r.get("requested_at") or 0)) if mine else None
-            claimed = False
-            if req is not None and req.get("served_by"):
-                run = _run_for(st, req["served_by"])
-            else:
-                run = None
-                if req is not None and not req.get("cancelled_at"):
-                    claimed = _claim_runner(st)     # the runner died: replace it
-                    if claimed:
-                        _save(project, st)
-            runner = dict(st.get("runner") or {})
-            fa = fires_at(st)
-            pend = len(_pending(st))
+        try:
+            with _locked(project):
+                st = _load(project)
+                reaped = _reap_dead_runner(st, project)
+                if reaped:
+                    _save(project, st)
+                mine = [r for r in st.get("requests", []) if r.get("agent") == agent]
+                req = max(mine, key=lambda r: float(r.get("requested_at") or 0)) if mine else None
+                claimed = False
+                if req is not None and req.get("served_by"):
+                    run = _run_for(st, req["served_by"])
+                else:
+                    run = None
+                    if req is not None and not req.get("cancelled_at"):
+                        claimed = _claim_runner(st, project)     # the runner died: replace it
+                        if claimed:
+                            _save(project, st)
+                runner = dict(st.get("runner") or {})
+                fa = fires_at(st)
+                pend = len(_pending(st))
+        except BrokerLockBusy as exc:
+            # Not an answer about the build: the request stays queued. Only --seconds ends this.
+            if _now() >= deadline:
+                return {"ok": False, "done": False, "still_waiting": True, "agent": agent,
+                        "lock": exc.waiting, "waited_seconds": round(_now() - started, 1),
+                        "resume": f"uap rebuild wait --agent {agent} --seconds 110",
+                        "hint": "your request stays queued; call wait again."}
+            _sleep(max(0.05, min(pause, deadline - _now())))
+            pause = min(pause * 2, LOCK_PAUSE_MAX)
+            continue
+        pause = LOCK_PAUSE_FIRST
+        _release_stale_leases(project, reaped)
         if req is None:
             return {"ok": False, "done": False, "not_requested": True, "agent": agent,
                     "error": "no rebuild request from this agent. `uap rebuild request --agent "
@@ -568,14 +739,34 @@ def wait(project: str | None, *, agent: str, seconds: float = 110.0,
 
 
 def status(project: str | None) -> dict:
-    with _locked(project):
-        st = _load(project)
+    """Also heals: a dead runner's runs are failed, its stale leases released, and a fresh runner
+    is started when requests are pending (nothing else would, until someone filed another)."""
+    lock, reaped, claimed, leases, extra = None, None, False, [], {}
+    try:
+        with _locked(project):
+            st = _load(project)
+            reaped = _reap_dead_runner(st, project)
+            claimed = bool(_pending(st)) and _claim_runner(st, project)
+            if reaped or claimed:
+                _save(project, st)
+        leases = _release_stale_leases(project, reaped)
+        extra = _ensure_runner(project, claimed)
+        with _locked(project):
+            st = _load(project)
+    except BrokerLockBusy as exc:
+        lock = exc.waiting
+        st = _load(project)          # read only: the file is replaced whole, never half written
     runner = st.get("runner")
     fa = fires_at(st)
-    return {"ok": True, "project": _key(project),
+    heal = {"lock": lock} if lock else {}
+    if reaped:
+        heal["reaped"] = {**reaped, "released_leases": leases}
+    if claimed:
+        heal.update(extra)
+    return {"ok": True, "project": _key(project), **heal,
             "pending": [{k: r.get(k) for k in ("id", "agent", "task", "reason", "requested_at")}
                         for r in _pending(st)],
-            "runner": runner, "runner_alive": _runner_alive(runner),
+            "runner": runner, "runner_alive": _runner_alive(runner, project),
             "fires_in_s": max(0, round(fa - _now())) if fa else None,
             "window_s": round(window_seconds()),
             "last_runs": [{k: r.get(k) for k in ("id", "result", "exit_code", "started_at",
@@ -602,6 +793,63 @@ def _classify(code: int) -> tuple[str, dict]:
     if code in (EXIT_BUILD_FAILED, EXIT_LAUNCH_FAILED):
         return "failed", {"editor_up": False, "note": notes.get("down")}
     return "failed", {"editor_up": None, "error": f"restart exited {code}"}
+
+
+# --- the layout guard (ClickUp 17tm467hhqf) ------------------------------------------------------
+# A restart builds for minutes while other agents keep editing headers. UBT compiles each object at
+# its own moment, so a header saved mid-build can leave the DLL with some objects compiled against
+# the old class layout and some against the new: the editor then crashes at the first tick over the
+# mismatched object (FWeakObjectPtr in a tickable, 2026-12-20). The restart script always does a
+# full kill -> build -> relaunch, so there is no hot relink to divert; the guard instead refuses to
+# trust a build that raced an edit: if any compiled source is newer than the moment the restart
+# started, the build is stale, the run is repeated (a full restart again) and only a run that saw a
+# quiet tree is reported ok.
+# Only headers and build rules can change a class layout or module defines; a .cpp-only edit cannot
+# mix layouts between modules, and agents edit .cpp all night (it would rerun 3 times, then fail).
+LAYOUT_EXTS = (".h", ".hpp", ".inl", ".build.cs", ".target.cs")
+LAYOUT_SLACK = 2.0                  # seconds: coarse filesystem mtimes
+MAX_STALE_RERUNS = 3
+_SKIP_DIRS = {"intermediate", "binaries", "saved", ".git"}
+
+
+def _scan_roots() -> list[pathlib.Path]:
+    root = project_root()
+    if root is None:
+        return []
+    roots = [root / "Source"]
+    plugins = root / "Plugins"
+    try:
+        roots += [p / "Source" for p in plugins.iterdir() if p.is_dir()]
+    except OSError:
+        pass
+    return [r for r in roots if r.is_dir()]
+
+
+def sources_changed_since(since: float, limit: int = 8) -> list[str]:
+    """Compiled sources (Source/ and Plugins/*/Source, .h/.hpp/.inl/*.Build.cs/*.Target.cs) modified after `since`
+    (epoch seconds). Returns up to `limit` paths, newest first; [] when none or no project root."""
+    cutoff = since + LAYOUT_SLACK
+    hits: list[tuple[float, str]] = []
+    for base in _scan_roots():
+        for dirpath, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if d.lower() not in _SKIP_DIRS]
+            for f in files:
+                if not f.lower().endswith(LAYOUT_EXTS):
+                    continue
+                fp = os.path.join(dirpath, f)
+                try:
+                    m = os.stat(fp).st_mtime
+                except OSError:
+                    continue
+                if m > cutoff:
+                    hits.append((m, fp))
+    hits.sort(reverse=True)
+    return [p for _, p in hits[:limit]]
+
+
+def _log_note(log_path, text: str) -> None:
+    with contextlib.suppress(OSError), open(log_path, "ab") as f:
+        f.write(("\n[uap rebuild broker] " + text + "\n").encode("utf-8", "replace"))
 
 
 def down_note() -> dict | None:
@@ -640,18 +888,32 @@ def serve(project: str | None, *, window: float | None = None, retry: float | No
     run = run or run_command
     poll = SERVE_POLL if poll is None else poll
     me = os.getpid()
-    with _locked(project):
+
+    def _waiting(message: str) -> None:
+        _touch_beat(project)
+        print(f"[uap rebuild broker] {message}", file=sys.stderr, flush=True)
+
+    def _held():
+        """The lock, however long it takes: a busy lock never fails or drops a request."""
+        return _locked(project, give_up_at=None, on_wait=_waiting)
+
+    with _held():
         st = _load(project)
         r = st.get("runner")
-        if r and r.get("pid") and int(r["pid"]) != me and _runner_alive(r):
+        if r and r.get("pid") and int(r["pid"]) != me and _runner_alive(r, project):
             return {"ok": True, "served_runs": 0, "already_running": r.get("pid")}
+        reaped = None
+        if not (r and int(r.get("pid") or 0) == me):
+            reaped = _reap_dead_runner(st, project)
         st["runner"] = {"pid": me, "state": "window", "started_at": _now(),
                         "heartbeat_at": _now(), "deferrals": 0}
         _save(project, st)
+    _release_stale_leases(project, reaped)
     runs_done = 0
 
     def _beat(**fields) -> None:
-        with _locked(project):
+        _touch_beat(project)
+        with contextlib.suppress(BrokerLockBusy), _locked(project):
             s = _load(project)
             rr = s.get("runner") or {}
             if int(rr.get("pid") or 0) != me:
@@ -665,10 +927,10 @@ def serve(project: str | None, *, window: float | None = None, retry: float | No
         while True:
             # The editor probe reads the process list: never inside the lock, and only when there
             # is something to serve.
-            with _locked(project):
+            with _held():
                 has_pending = bool(_pending(_load(project)))
             down = _editor_down(project) if has_pending else False
-            with _locked(project):
+            with _held():
                 st = _load(project)
                 rr = st.get("runner") or {}
                 if int(rr.get("pid") or 0) != me:
@@ -723,14 +985,39 @@ def serve(project: str | None, *, window: float | None = None, retry: float | No
                 tasks = [q.get("task") or q.get("agent") for q in pend]
                 env["UAP_TASK"] = _coord.sanitize_label(
                     f"rebuild broker: {len(batch)} request(s): " + ", ".join(tasks))
-                try:
-                    code, extra_err = run(cmd, env, log, _beat), None
-                except Exception as exc:
-                    code, extra_err = -1, f"could not run the restart: {exc}"
+                stale_reruns, stale_files = 0, []
+                while True:
+                    started = _now()
+                    try:
+                        code, extra_err = run(cmd, env, log, _beat), None
+                    except Exception as exc:
+                        code, extra_err = -1, f"could not run the restart: {exc}"
+                    if code not in (EXIT_OK, EXIT_SLOW):
+                        break
+                    stale_files = sources_changed_since(started)
+                    if not stale_files:
+                        break
+                    if stale_reruns >= MAX_STALE_RERUNS:
+                        break
+                    stale_reruns += 1
+                    _log_note(log, f"STALE BUILD: {len(stale_files)}+ source file(s) changed after "
+                                   f"the restart started (e.g. {stale_files[0]}); the DLL may mix "
+                                   f"class layouts. Running a full restart again "
+                                   f"({stale_reruns}/{MAX_STALE_RERUNS}).")
             result, extra = _classify(code)
             if extra_err:
                 extra["error"] = extra_err
-            with _locked(project):
+            if cmd is not None:
+                if stale_reruns:
+                    extra["stale_reruns"] = stale_reruns
+                if stale_files and code in (EXIT_OK, EXIT_SLOW):
+                    result = "failed"
+                    extra["editor_up"] = True
+                    extra["error"] = (f"sources kept changing during {stale_reruns + 1} restarts "
+                                      f"(e.g. {stale_files[0]}): the DLL may mix class layouts "
+                                      f"(ClickUp 17tm467hhqf). Do NOT play on it; request a rebuild "
+                                      f"again once edits settle.")
+            with _held():
                 st = _load(project)
                 rr = st.get("runner") or {}
                 rec = _run_for(st, run_id) or {}
@@ -769,7 +1056,8 @@ def serve(project: str | None, *, window: float | None = None, retry: float | No
                 _save(project, st)
     except BaseException:
         # A dying runner must not leave a claim that blocks its replacement until it goes stale.
-        with contextlib.suppress(Exception), _locked(project):
+        with contextlib.suppress(Exception), \
+                _locked(project, give_up_at=_now() + LOCK_PATIENCE):
             st = _load(project)
             rr = st.get("runner") or {}
             if int(rr.get("pid") or 0) == me:

@@ -107,3 +107,81 @@ def test_clear_active(tmp_path, monkeypatch):
     sess_mod.start_session(task="x")
     sess_mod.clear_active()
     assert sess_mod.active() is None
+
+
+def test_persist_is_atomic_under_concurrent_writers(tmp_path):
+    # Two sessions on one run dir (the shared-report-slot hazard). With truncate+write a longer
+    # old file under a shorter new write left tail junk -> "Extra data" on the next json.loads.
+    import threading
+    s1 = _new(tmp_path)
+    s2 = ReportSession.load(s1.run_dir)
+    s1.summary = "x" * 20000
+    s1._persist()
+    s2.summary = "y"
+    errors = []
+    stop = threading.Event()
+
+    def reader():
+        while not stop.is_set():
+            try:
+                json.loads((s1.run_dir / "data.json").read_text(encoding="utf-8"))
+            except json.JSONDecodeError as e:
+                errors.append(e)
+            except OSError:
+                pass  # Windows: open() can lose the race with os.replace; not corruption
+
+    def writer(s, text):
+        for _ in range(60):
+            s.summary = text
+            s._persist()
+
+    r = threading.Thread(target=reader)
+    ws = [threading.Thread(target=writer, args=(s1, "x" * 20000)),
+          threading.Thread(target=writer, args=(s2, "y"))]
+    r.start()
+    [w.start() for w in ws]
+    [w.join() for w in ws]
+    stop.set()
+    r.join()
+    assert errors == []
+    json.loads((s1.run_dir / "data.json").read_text(encoding="utf-8"))
+    assert list(s1.run_dir.glob("*.tmp")) == []
+
+
+def test_persist_retries_sharing_violation_on_replace(tmp_path, monkeypatch):
+    import os
+    s = _new(tmp_path)
+    real = os.replace
+    calls = {"n": 0}
+
+    def flaky(src, dst):
+        calls["n"] += 1
+        if calls["n"] <= 3:
+            raise PermissionError(5, "sharing violation")
+        return real(src, dst)
+
+    monkeypatch.setattr("unreal_agent_player.atomic_io.os.replace", flaky)
+    monkeypatch.setattr("unreal_agent_player.atomic_io.SHARING_RETRY_SLEEP", 0)
+    s.summary = "after retry"
+    s._persist()
+    assert calls["n"] == 4
+    assert json.loads((s.run_dir / "data.json").read_text(encoding="utf-8"))["summary"] == "after retry"
+    assert list(s.run_dir.glob("*.tmp")) == []
+
+
+def test_persist_leaves_old_data_and_no_tmp_when_replace_never_succeeds(tmp_path, monkeypatch):
+    import pytest
+    s = _new(tmp_path)
+    before = (s.run_dir / "data.json").read_text(encoding="utf-8")
+
+    def always(src, dst):
+        raise PermissionError(5, "locked")
+
+    monkeypatch.setattr("unreal_agent_player.atomic_io.os.replace", always)
+    monkeypatch.setattr("unreal_agent_player.atomic_io.SHARING_RETRIES", 3)
+    monkeypatch.setattr("unreal_agent_player.atomic_io.SHARING_RETRY_SLEEP", 0)
+    s.summary = "never lands"
+    with pytest.raises(PermissionError):
+        s._persist()
+    assert (s.run_dir / "data.json").read_text(encoding="utf-8") == before
+    assert list(s.run_dir.glob("*.tmp")) == []

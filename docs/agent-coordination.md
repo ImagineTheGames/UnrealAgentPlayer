@@ -595,6 +595,14 @@ agent's code as for six, so agents now ASK for a restart and one restart serves 
 - **Lease.** The restart's lease carries `requested_by: rebuild-broker`; `_rebuild_first` moves
   that waiter to the head of the queue. It still waits for the CURRENT holder -- a running PIE is
   never preempted -- but not behind every queued verifier.
+- **A busy state lock is not a failure.** The lockfile holds `<pid>:<uuid>`. When it cannot be
+  taken in 10 s the runner keeps every request pending and tries again with a growing pause
+  (1 s doubling to 30 s), for as long as it takes. `wait` does the same until its `--seconds`;
+  `request` / `cancel` retry for 60 s and then say nothing was changed. `status` and `wait` show
+  `"lock": "waiting for the lock, held by <pid>"`. A holder whose process is gone is taken over
+  at once, any other lock after 30 s; only the owner of the `.takeover` guard file removes it.
+  Heartbeats that need no lock go to `<project>.rebuild.beat`. A request fails only on a real
+  build or restart result (including the deferral limit above).
 - **No windows.** The runner and its children run with `CREATE_NO_WINDOW` (a hidden console the
   restart's powershell / UBT inherit), never a visible or activated console.
 - Run logs: `<reports>/.leases/rebuild-logs/`. Tests: `tests/test_rebuild_broker.py` (restart
@@ -620,3 +628,15 @@ The machine-wide lock ships the same way, and needs nothing from either project:
 `uap.ps1` launchers already resolve to the same repo and venv, so it is live for both the moment
 this lands. Nothing in a launcher changes -- `UAP_PROJECT` is what the lock reads to tell the two
 apart, and both already pin it.
+
+## Blocked is not abandoned (17tm466gazq)
+
+An attended call that opens a modal dialog freezes the game thread and makes no further calls,
+so TTL alone cannot tell it from an abandoned lease.
+
+- While the holder's own uap call is still running (live process), its lease neither ages out on
+  TTL nor is evicted as `editor_unresponsive`. Bounded by `UAP_BLOCKED_HOLD_MAX` (900 s from the
+  start of the call). A dead or finished call gives no protection, so abandoned leases still expire.
+- A fresh non-rebuild exclusive lease is not granted while the editor process is up and Remote
+  Control does not answer (`editor_not_answering`). The waiter keeps its place. This covers the
+  case where the call already timed out and its lease lapsed while the dialog is still open.

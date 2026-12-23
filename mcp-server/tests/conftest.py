@@ -1,10 +1,32 @@
+import os
+import sys
 import webbrowser
 
 import pytest
 
+from tests._rebuild_fakes import Clock
 from unreal_agent_player import cli
 from unreal_agent_player import coordination as _coordination
+from unreal_agent_player import rebuild_broker as rb
 from unreal_agent_player.reporting import viewer
+
+# A socket open to the network makes Windows Firewall ask the developer to approve python.exe, so
+# the suite stays on loopback. Set at import (not in a fixture): skipif probes run at collection,
+# and child processes inherit it.
+os.environ["UAP_MULTICAST_BIND"] = "127.0.0.1"
+
+
+def _refuse_network_bind(event, args):
+    if event != "socket.bind":
+        return
+    address = args[1]
+    if isinstance(address, tuple) and not (str(address[0]).startswith("127.")
+                                           or address[0] in ("::1", "localhost")):
+        # RuntimeError, not OSError: the "is multicast available" probes swallow OSError.
+        raise RuntimeError(f"test tried to bind {address!r}; bind 127.0.0.1 only")
+
+
+sys.addaudithook(_refuse_network_bind)    # refuses before the OS sees the bind
 
 
 @pytest.fixture
@@ -110,3 +132,46 @@ def _no_default_head(monkeypatch):
     tests/test_cli_pie_default_head.py opts back in by restoring the real function."""
     from unreal_agent_player import cli
     monkeypatch.setattr(cli, "_pie_default_head", lambda args: {"applied": False, "skipped": "test"})
+
+
+@pytest.fixture(autouse=True)
+def _no_busy_gate(monkeypatch):
+    """`uap exec` pings the real machine's remote-exec group before it does anything else
+    (cli._exec_editor_busy_refusal). A test must neither hear a developer's real editor nor
+    talk to its RC port; tests of the gate itself set UAP_BUSY_GATE=1 and fake the pieces."""
+    monkeypatch.setenv("UAP_BUSY_GATE", "0")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_launch_registry(tmp_path_factory, monkeypatch):
+    """--instance <name> reads the launch registry for ownership; never the developer's real one."""
+    monkeypatch.setenv("SOVR_LAUNCH_REGISTRY", str(tmp_path_factory.mktemp("launch-registry")))
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    c = Clock()
+    monkeypatch.setattr(rb, "_now", c.now)
+    monkeypatch.setattr(rb, "_sleep", c.sleep)
+    monkeypatch.setattr(rb, "SERVE_POLL", 60.0)      # fewer fake-clock iterations, same logic
+    return c
+
+
+@pytest.fixture
+def proj_root(tmp_path, monkeypatch):
+    """A project root with a Restart-Editor.ps1, pinned like uap.ps1 pins it."""
+    root = tmp_path / "Proj"
+    (root / "Saved" / "Logs").mkdir(parents=True)
+    (root / "Restart-Editor.ps1").write_text("# never run by these tests\n", encoding="utf-8")
+    monkeypatch.setenv("UAP_UPROJECT", str(root / "BrokerProj.uproject"))
+    monkeypatch.delenv("UAP_REBUILD_COMMAND", raising=False)
+    monkeypatch.delenv("UAP_REBUILD_WINDOW", raising=False)
+    monkeypatch.delenv("UAP_REBUILD_RETRY", raising=False)
+    return root
+
+
+@pytest.fixture
+def spawns(monkeypatch):
+    calls = []
+    monkeypatch.setattr(rb, "spawn_runner", lambda project: calls.append(project) or 4242)
+    return calls

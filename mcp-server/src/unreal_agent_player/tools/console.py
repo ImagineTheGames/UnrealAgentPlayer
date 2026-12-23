@@ -31,7 +31,8 @@ _WORLD_COMMAND_RE = re.compile(
 
 WORLD_COMMAND_REFUSAL = ("refused: this console command needs a live PIE world; with no world the "
                          "engine asserts (UnrealEngine.cpp:16996 HandleInvalidWorldContext) and kills "
-                         "the editor. Start PIE first; the command was NOT run.")
+                         "the editor. Start PIE first; the command was NOT run. To travel a standalone -game test "
+                         "client instead, pass --instance pid:<n> (`uap instances`): that client is not the editor.")
 
 # Python `execute_console_command(None, ...)` / `ExecuteConsoleCommand(None, ...)`: no world context.
 NONE_WORLD_CALL_RE = re.compile(
@@ -45,6 +46,22 @@ NONE_WORLD_REFUSAL = ("refusing: this Python calls execute_console_command with 
                       "UnrealEngine.cpp:16996 HandleInvalidWorldContext and kill the SHARED editor "
                       "(2026-11-15/16). Use `uap rc ExecuteConsoleCommand Command=<cmd>` (the game "
                       "resolves the world) or pass a real world object (UAP_WORLD). The script was NOT run.")
+
+
+# Automation tests while a PIE world is live: the controller ends PIE mid-run and Iris frees a
+# replication state descriptor a live fragment still uses (IsAligned check in
+# DestructPropertyReplicationState, crash 17tm467hhep / 17tm467gw0d). Tooling never starts it.
+_AUTOMATION_RUN_RE = re.compile(
+    r"^\s*(?:defer\s+)?automation\s+(?:runtests?|runall|runfilter)\b", re.IGNORECASE)
+AUTOMATION_SCAN_RE = re.compile(
+    r"\bautomation\s+(?:runtests?|runall|runfilter)\b", re.IGNORECASE)
+
+AUTOMATION_PIE_REFUSAL = ("PIE is live: automation refused (Iris teardown crash 17tm467hhep); "
+                          "stop PIE or wait. The command was NOT run.")
+
+
+def is_automation_run_command(command: str) -> bool:
+    return bool(_AUTOMATION_RUN_RE.match(command or ""))
 
 
 def is_net_emulation_command(command: str) -> bool:
@@ -71,6 +88,8 @@ async def exec_console(
     t0 = time.monotonic()
     if is_world_command(command) and await _get_phase(rc) not in _LIVE_PHASES:
         return {"ok": False, "error": WORLD_COMMAND_REFUSAL, "duration_ms": 0}
+    if is_automation_run_command(command) and await _get_phase(rc) in _LIVE_PHASES:
+        return {"ok": False, "error": AUTOMATION_PIE_REFUSAL, "duration_ms": 0}
     output = await rc.exec_console(command)
     dt_ms = int((time.monotonic() - t0) * 1000)
     return {"ok": True, "output": output, "duration_ms": dt_ms}

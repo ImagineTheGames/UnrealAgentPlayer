@@ -1315,7 +1315,7 @@ foreground window, and every client must be drivable without it.
   AttachThreadInput, SetForegroundWindow), a persistent `ForegroundLockTimeout=0` write at module startup (it let
   any background process jump in front of the user; a leftover 0 is restored to the 200000 ms default),
   `FSlateApplication::SetCursorPos` and `APlayerController::SetMouseLocation` (both end in the OS cursor), and a
-  browser window opened by `report finish`. All removed; `report finish --open` / `UAP_REPORT_OPEN=1` opts in. The
+  browser window opened by `report finish`. All removed except the browser window, which owner 2026-12-15 re-allowed (browser pages are fine): `report finish` opens the report by default; `--no-open` / `UAP_REPORT_NO_OPEN=1` / `UAP_NO_BROWSER=1` opt out. The
   editor's 3 fps not-foreground throttle is switched off in memory for the PIE session instead of by taking focus.
 
 **BREAKING (plugin):** 13 UFUNCTIONs gained a trailing `FString Client` parameter, `FocusEditorWindow` was removed.
@@ -1704,3 +1704,39 @@ PNG with `ok:true, exists:true`.
 * **`uap exec --defer "<console cmd>"`:** sends `DEFER <cmd>` through `ExecuteConsoleCommand` with the `--client` index (default 0 = host); the plugin ticker runs it on the next tick in that world, outside any Python frame, so RPCs it triggers go over the wire (e.g. `--defer "ke <actor> <func>"`). It takes a CONSOLE command, not Python: the guard is taken around every UFunction call Python makes, on any tick, so a deferred Python snippet would still run locally. Python-looking input is refused and nothing is queued.
 * **Not covered:** a `-game` standalone client selected with `--instance` has no editor Python, so exec is passed through with no NetMode and no warning. The NetMode probe is exercised against a fake `unreal` only (no editor was touched); confirm `get_net_mode` / `SystemLibrary` names on a live editor.
 * Tests: `mcp-server/tests/test_cli_exec_net_warning.py`.
+
+## 55. `uap exec` hung >180 s on a busy editor, and its HTTP polls made the engine log `socket_send_failure` -- FIXED (17tm467bn38, 17tm467c0tw)
+
+**Symptoms.** (a) `uap exec` on a plain asset read sat for 180+ s while the editor ran something
+long. (b) During a long editor automation test the engine logged `socket_send_failure` as an
+ERROR and failed specs that never asserted it (seen in SweptFill specs, next to
+`HttpListener unable to bind to 127.0.0.1:9848`).
+
+**Causes.**
+- (a) A busy editor still answers multicast discovery and connects back, but not the identity
+  probe. The probe waited the 30 s COMMAND timeout and re-advertised 4 times per node: 120 s per
+  node, more with two nodes or the logged-probe fallback, and no error said "busy".
+- (b) Every RemoteControl HTTP call has a client timeout. While the game thread is held the call
+  times out, the client closes the socket, and the engine later fails to write the reply.
+  `uap exec` made up to four such calls (PIE transition state, IsPIEInProgress, IsInPIE) before
+  running any code.
+- The `:9848` bind failure is NOT uap: this repo never binds or calls 9848. It is a second editor
+  (or another plugin instance) losing a port race. It is engine-log noise that a spec counting
+  errors will trip on whatever uap does; fix it in the project, not here.
+
+**Fix.**
+- Identity probes wait `$UAP_EXEC_PROBE_TIMEOUT` (default 6 s) once, the whole discover+identify
+  phase is bounded by `$UAP_EXEC_SELECT_TIMEOUT` (25 s); either expiring is `UE_EDITOR_BUSY`
+  ("the script was NOT run"), not a hang.
+- `uap exec` / `exec-file` first sends a UDP remote-exec ping (no HTTP, nothing to abandon). No
+  pong from a process whose RC port still accepts TCP = alive but busy: refused with
+  `UE_EDITOR_BUSY` before any HTTP poll or script is sent. Tune `$UAP_BUSY_PING_TIMEOUT` (2 s);
+  disable with `UAP_BUSY_GATE=0`. Fails open when it cannot tell (no cached RC port, nothing
+  listening).
+
+**What agents should expect.** While an editor automation test (or import / level load) runs,
+`uap exec` answers `UE_EDITOR_BUSY` in about 2 s. Do not loop retries and do not poll with
+`uap rc` / `uap status` / `uap log` HTTP verbs either: every poll the editor answers after the
+client gave up is an engine-side ERROR. Wait for the test to finish, then continue. Residual: the
+gate covers `exec`/`exec-file` only; other verbs still use bounded RC HTTP calls, and a pong
+from a different project's editor satisfies the ping (the bounded probe then catches it).

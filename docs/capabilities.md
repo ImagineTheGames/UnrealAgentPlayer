@@ -192,6 +192,15 @@ CLI verbs for the same surface (`uap xr ...`):
 
 > **VR pose caveat:** in HMD-less PIE with an active OpenXR runtime, the runtime's own motion controller can win modular-feature precedence, so an injected pose may not move the live component. Button injection is unaffected. See [architecture.md](architecture.md).
 
+**Limits of `uap xr` (what poses can and cannot prove):**
+
+- **Hand poses only take effect with an HMD/XR system active.** On the VR pawn in `uap pie start --mode vr`, a hand pose moves the live hand. In flat PIE (`uap pie start`) the pose is stored but ignored, so a flat-PIE hand check proves nothing. A pending change will make flat-PIE hand poses refuse with `XR_POSE_NO_EFFECT` instead of silently passing; until it lands, do not read a flat-PIE hand pose as a pass.
+- **Head pose works in vr-mode PIE** (`uap pie start --mode vr`). It is the client's HMD copy; verify it on the server's pawn (see the head row above).
+- **Poses persist until `uap xr clear`.** A hand pose stays applied across PIE sessions until `uap xr clear left|right|both` (or `all`). A head is dropped when its PIE session ends; clear it explicitly if a later test must not inherit it.
+- **A pose does not make the game believe an HMD is present.** Code that branches on `IsHeadMountedDisplayEnabled()` sees the real state. A pose-only test can run the flat branch and still pass. Check the branch the player takes.
+- **A believable two-handed belt draw is not proven by poses alone.** A pose places a hand; it does not hold the grip. Use `uap xr grip left|right --seconds N` (a timed hold) with the pose, then read `uap xr state` and a screenshot. Measure both hands.
+- **Pose plus grip is not a full VR input model.** Poses bypass real tracking, so reach, arm length and comfort still need a headset run.
+
 ---
 
 ## Logs
@@ -278,6 +287,8 @@ Pure Python — no engine change. Use it to fail a change that regresses the fra
 `exec_python` is the escape hatch for anything not exposed as a tool: load a level, read a pawn transform, possess a pawn, spawn an actor, query subsystems.
 
 > **Multi-editor targeting.** Python Remote Execution is multicast; if more than one editor is open, the first responder answers. The client supports a project-substring filter so you can target a specific editor. Remote Control (HTTP, per-port) is unambiguous by port.
+>
+> **Network exposure.** The command port listens on `127.0.0.1` only. The UDP discovery socket binds `0.0.0.0` by default, because an editor whose *Multicast Bind Address* is `0.0.0.0` does not hear a loopback-only client. If every editor uses `127.0.0.1` (UE's default), set `UAP_MULTICAST_BIND=127.0.0.1`.
 
 ---
 
@@ -336,7 +347,7 @@ involved, and it does not wait on the editor lease or machine lock.
 - **Blank check:** a frame that is >=99.5% black or one flat colour fails the call and is not
   attached. A minimised window is refused (restore it; focus is not needed).
 - **Burst:** `--frames N --interval-ms M` (N <= 60) writes `<stem>_f01.png`...; the result reports
-  `changed_from_previous` per frame and warns when every frame is identical.
+  `changed_from_previous` per frame and warns when every frame is identical. Spacing is `frames[].offset_ms` (capture time since the first grab; `achieved_interval_ms` is the median gap, `requested_interval_ms` what you asked). File mtimes are NOT the spacing: every frame is captured first, then encoded and written afterwards. If one capture takes longer than the interval the result sets `warning_interval` ("achieved interval X ms > requested Y ms").
 
 ### `uap screenshot <abs.png>` with NO PIE: the LEVEL EDITOR viewport [17tm466fv84 / 17tm466ft2k]
 With no PIE running, `uap screenshot` captures the **level editor viewport**. The plugin
@@ -403,7 +414,7 @@ happens to be showing a report is never touched. With no Chromium installed it f
 to the old behaviour, a tab via the default browser.
 
 - `uap report finish ... --no-open` or `UAP_REPORT_NO_OPEN=1` renders the report without
-  showing it (the older `UAP_NO_BROWSER=1` still works). The `html` path is printed either
+  showing it (reports OPEN by default; opening a browser page is fine) (the older `UAP_NO_BROWSER=1` still works). The `html` path is printed either
   way, so an agent that only quotes the path can skip the browser entirely.
 - `UAP_BROWSER_EXE` forces which browser gets the app window;
   `UAP_REPORT_OPEN_TIMEOUT` (default 6s) caps how long `finish` waits to identify the
@@ -450,13 +461,15 @@ uap never raises, focuses or sends OS input to a window. `FocusEditorWindow` was
 Everything it was for is done in-engine instead:
 
 - **Input** is injected inside the engine (viewport route / Slate route), so it needs no focus. With several PIE clients, `--client N` / `--client all` picks the client (see "Multi-client PIE" below).
-- **The 3 fps not-foreground throttle** is turned off by the plugin for the whole PIE session (`UEditorPerformanceSettings::bThrottleCPUWhenNotForeground`, in memory only) and put back when PIE ends.
+- **The 3 fps not-foreground throttle** is turned off by the plugin for the whole editor session, PIE or not (`UEditorPerformanceSettings::bThrottleCPUWhenNotForeground`, set in the subsystem's Initialize, in memory only) and put back when the subsystem shuts down.
 - **Screenshots** use the game backbuffer (`CaptureViewportWithUI`), an in-engine draw + readback of the level viewport when no PIE runs (`CaptureLevelViewport`), or a passive `PrintWindow` of a standalone client; none needs the window in front.
-- `uap report finish` no longer opens a browser window by default (a new window takes the foreground); pass `--open` or set `UAP_REPORT_OPEN=1`.
+- `uap report finish` opens the report in the browser by default (owner 2026-12-15: browser pages are fine; only real OS input and raising/focusing GAME/EDITOR windows are banned). Opt out with `--no-open`, `UAP_REPORT_NO_OPEN=1` or `UAP_NO_BROWSER=1`.
 
 ## Multi-client PIE (`--client`)
 
 With `PlayNumberOfClients > 1` the editor runs several game worlds in one process. Every input / hold / release / click / read-ui verb, and `sample start` (actor names resolve in that client's world), takes `--client <N|all>` (or `$UAP_CLIENT`): the PIE instance index, or every client. `uap input clients` lists them (index, net mode, window title, pawn). Without `--client` the first game world is used, as before. **`screenshot --client N` captures that client's own game viewport** [17tm466zx5y] (`CaptureViewportWithUI` has a `Client` parameter; it used to always return the first client's, the host's, view). A client that does not exist, or `--client all`, is refused; no flag = first PIE viewport as before. A hold belongs to the client it started on (the same key held on two clients is two holds). An older plugin copy that lacks the parameter is refused (it would silently drive client 0), never ignored. **`exec` / `exec-file --client N` run with client N's PIE world as `UAP_WORLD`** [17tm466zztw] (it used to ignore the flag and read the host): `UAP_CLIENT` and `UAP_WORLD` are defined for the script; a missing client, no PIE, `--client all`, or a script calling `get_game_world()` (which cannot be redirected) is refused with the script NOT run. CLI-only, works with any plugin copy. **A PIE `screenshot` that is all black / one flat colour is refused** (`ok:false, blank:true`, picture kept at `blank_file`) unless `--allow-blank`; see known-issues #50.
+
+**`exec` / `exec-file` run isolated by default; `--shared-globals` opts out** [17tm466r7xu]. Each run gets a PRIVATE globals dict (`__name__ == "__main__"`, `__file__` = the script's absolute path for `exec-file`, `None` for inline code, `unreal` pre-imported), so two scripts no longer see or overwrite each other's top-level names. Consequence: a helper `def` or config global (`AO_TEXTURE_MODE`, `HS_SAVE`, `SPRAY_ASSETS_ONLY`) set in one call is NOT visible to the next. Either do it in ONE call, or pass `--shared-globals` on BOTH calls (`uap exec --shared-globals ...` / `uap exec-file --shared-globals ...`): that runs in the editor's one shared console dict, the pre-isolation behaviour (and the world-reference caution in known-issues applies again: do not park a `UWorld` in it). Cross-call hints, best effort: an isolated run that dies with `NameError` on a name that EXISTS in the shared dict re-raises it with a message naming the name and `--shared-globals`; an isolated script that reads such a name through `globals().get('X')` / `.pop('X')` / `globals()['X']` / `'X' in globals()` prints `WARNING uap exec: this script reads the global 'X' ...` before it runs (the silent-default case). A name never defined anywhere is an ordinary NameError with no hint.
 
 ---
 

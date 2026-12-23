@@ -16,10 +16,23 @@ from datetime import datetime as datetime_cls
 from datetime import timezone
 
 from unreal_agent_player import coordination as _coord
+from unreal_agent_player import imaging
+from unreal_agent_player import instance_scope as _instance_scope
+from unreal_agent_player import packaged_scan as _packaged_scan
 from unreal_agent_player import social_guard as _social
 from unreal_agent_player import throttle as _throttle
 from unreal_agent_player import vr_simulator as _vr_sim
 from unreal_agent_player.errors import AgentError, ErrorCode
+from unreal_agent_player.matexpr_guard import delete_expression_refusal
+from unreal_agent_player.nav_guard import (
+    EXEC_NAV_ALIAS_RE as _EXEC_NAV_ALIAS_RE,
+)
+from unreal_agent_player.nav_guard import (
+    EXEC_NAV_STATIC_RE as _EXEC_NAV_STATIC_RE,
+)
+from unreal_agent_player.nav_guard import (
+    nav_refusal_message,
+)
 from unreal_agent_player.reporting import session as sess
 
 
@@ -321,9 +334,14 @@ def _device_shot(args, platform: str, ident: str, file: str | None) -> tuple[dic
         body["error"] = f"device capture failed: {exc}"
         return body, 1
     os.makedirs(os.path.dirname(file) or ".", exist_ok=True)
-    with open(file, "wb") as fh:
+    imaging.set_png_mode(bool(getattr(args, "png", False)))
+    file = imaging.resolve_target(file, imaging.PNG_MODE)
+    raw = file if not imaging.is_jpeg_path(file) else imaging.raw_png_path(file)
+    with open(raw, "wb") as fh:
         fh.write(png)
-    stats = png_blank_stats(file)
+    stats = png_blank_stats(raw)
+    if raw != file and stats.get("blank") is not True:
+        imaging.finish_jpeg({}, raw, file)
     body.update({"path": file, "exists": True, "source": dc.describe(stamp), "stamp": stamp,
                  "provenance": dc.provenance(stamp), "blank": stats.get("blank")})
     if stats.get("blank") is True:
@@ -334,7 +352,8 @@ def _device_shot(args, platform: str, ident: str, file: str | None) -> tuple[dic
         body["report"] = refusal
     elif s is not None:
         rel = s.add_screenshot(file, getattr(args, "caption", "") or "",
-                               provenance=dc.provenance(stamp), source=stamp)
+                               provenance=dc.provenance(stamp), source=stamp,
+                               keep_png=imaging.PNG_MODE)
         body["attached"] = rel
         try:
             s.add_tool_call("device screenshot", {"platform": platform, "device": ident, "file": file},
@@ -376,8 +395,17 @@ def _report_screenshot(args) -> int:
     s = _require_active(getattr(args, "agent", None))
     if s is None:
         return 2
-    rel = s.add_screenshot(args.file, args.caption)
-    _emit({"ok": rel is not None, "attached": rel, "file": args.file})
+    imaging.set_png_mode(bool(getattr(args, "png", False)))
+    rel = s.add_screenshot(args.file, args.caption, keep_png=imaging.PNG_MODE)
+    body = {"ok": rel is not None, "attached": rel, "file": args.file}
+    if rel is not None:
+        # A file attach has provenance=None; `report finish pass` downgrades a pass whose only
+        # screenshots are such attaches. Say so now, not at finish.
+        body["warning_provenance"] = (
+            "attached from disk, provenance=None: this will NOT count as pass proof and "
+            "`report finish pass` will downgrade to fail if it is the only screenshot. "
+            "Capture with `uap screenshot` during the run instead.")
+    _emit(body)
     return 0 if rel is not None else 1
 
 
@@ -432,6 +460,43 @@ def _parse_perf(unit_text: str, fps_text: str, rhi_text: str = "") -> dict:
     return perf
 
 
+def _diag_loads(raw) -> dict | None:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _diag_from_game(tgt: dict, project: str | None) -> dict | None:
+    """`report diag --instance <standalone -game client>`: world and perf from THAT process,
+    over its own RC port. One synchronous read per value, no polling."""
+    _RC_TARGET[0] = tgt
+    try:
+        ver = _rc_call("GetPluginVersion", {}, project)
+        clients = _rc_json("ListClients", {}, project,
+                           needs="reading the world of a -game client")
+        rows = [c for c in (clients.get("clients") or []) if isinstance(c, dict)]
+        row = next((c for c in rows if c.get("default")), rows[0] if rows else None)
+        diag: dict = {"plugin_version": ver if isinstance(ver, str) else None,
+                      "world": (row or {}).get("world"), "is_in_pie": False,
+                      "unit": "", "fps": "", "rhi": ""}
+        try:
+            for grp in ("unit", "fps", "rhi"):
+                raw = _rc_call("GetStatGroupText", {"GroupName": grp}, project)
+                diag[grp] = raw if isinstance(raw, str) else ""
+        except AgentError as exc:
+            diag["unit"] = diag["fps"] = diag["rhi"] = ""
+            diag["perf_unavailable"] = (f"this -game client's runtime preset has no stat route "
+                                        f"({exc}); no perf was recorded, not the editor's")
+        if not diag["world"]:
+            return None
+        return diag
+    finally:
+        _RC_TARGET[0] = None
+
+
 def _report_diag(args) -> int:
     """Capture editor diagnostics (env + perf/frame timing) into the active report. Sourced
     via `exec` (targets the editor by project name) so it is accurate even when another editor
@@ -458,17 +523,28 @@ def _report_diag(args) -> int:
         "'rhi': ss.get_stat_group_text('rhi')})\n"
     )
     body: dict = {"ok": True}
+    sel = (getattr(args, "instance", None) or "").strip()
+    target_note: dict = {"instance": sel or "editor", "process": "editor"}
     try:
-        client = PythonRemoteExecClient(node_project_substr=args.project)
-        raw = client.eval_quiet(code)
         diag = None
-        if isinstance(raw, str):
-            try:
-                diag = json.loads(raw)
-            except json.JSONDecodeError:
-                diag = None
-        if not isinstance(diag, dict):
-            diag = None
+        if sel and sel.lower() != "editor":
+            # --instance names a process. Resolve it with the verbs' own resolver; never fall
+            # back to the editor (ClickUp 17tm466v5z2: Map_Boot / 60 fps recorded for a client
+            # that ran L_DevTest at 144+ Hz).
+            tgt = _resolve_instance_target(sel, args.project,
+                                           _agent_token(getattr(args, "agent", None)),
+                                           getattr(args, "any_agent", False))
+            target_note.update({"pid": tgt.get("pid"), "process": tgt.get("role") or "game"})
+            if tgt.get("role") == "game":
+                diag = _diag_from_game(tgt, args.project)
+            else:
+                client = PythonRemoteExecClient(node_project_substr=args.project, node_instance=sel,
+                                                agent=_agent_token(getattr(args, "agent", None)),
+                                                any_agent=getattr(args, "any_agent", False))
+                diag = _diag_loads(client.eval_quiet(code))
+        else:
+            client = PythonRemoteExecClient(node_project_substr=args.project)
+            diag = _diag_loads(client.eval_quiet(code))
         if diag is None:
             body = {"ok": False, "error": "no diagnostics returned from editor"}
         else:
@@ -478,7 +554,10 @@ def _report_diag(args) -> int:
                 "is_in_pie": diag.get("is_in_pie"),
                 "project": args.project,
                 "bridge": {"remote_exec_reachable": True},
+                "target": target_note,
             }
+            if diag.get("perf_unavailable"):
+                env["perf_unavailable"] = diag["perf_unavailable"]
             perf = _parse_perf(diag.get("unit", ""), diag.get("fps", ""), diag.get("rhi", ""))
             env["rhi"] = _parse_rhi(diag.get("rhi", ""))
             s.set_env(env)
@@ -486,6 +565,9 @@ def _report_diag(args) -> int:
                 s.set_perf(perf)
             body["env"] = env
             body["perf"] = perf
+            body["target"] = target_note
+            if diag.get("perf_unavailable"):
+                body["perf_unavailable"] = diag["perf_unavailable"]
             # A ~3 fps reading is the editor's not-foreground throttle, not the game. Say so
             # HERE, in the output the agent is reading. The HTML report says it too, but
             # render.py re-derives it from these same numbers rather than us writing a note --
@@ -499,7 +581,68 @@ def _report_diag(args) -> int:
     return 0 if body["ok"] else 1
 
 
+_FINISH_NOT_DONE = "The report was NOT finished, it is still open."
+_FINISH_USAGE = ('usage: uap report finish pass|fail ("<summary>" | --summary TEXT | '
+                 '--summary-file PATH, - for stdin) [--agent TOKEN] [--keep-pie] [--no-open]')
+
+
+def _read_summary_file(path: str) -> str:
+    """The summary from a file, or stdin for '-'. Honours a BOM: Windows PowerShell 5.1 writes
+    UTF-16 with `>` and UTF-8-with-BOM with Set-Content -Encoding utf8."""
+    if path == "-":
+        raw = sys.stdin.buffer.read()
+    else:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    bom16 = raw.startswith((b"\xff\xfe", b"\xfe\xff"))
+    text = raw.decode("utf-16" if bom16 else "utf-8-sig").strip()
+    if not text:
+        raise ValueError("it is empty")
+    return text
+
+
+def _finish_summary(args) -> str:
+    """The one summary `report finish` was given; ValueError names what is wrong."""
+    path = getattr(args, "summary_file", None)
+    given = [v for v in (args.summary, getattr(args, "summary_flag", None), path) if v is not None]
+    if len(given) != 1:
+        raise ValueError("give the summary exactly once: the positional, --summary TEXT or "
+                         "--summary-file PATH")
+    if path is None:
+        return given[0]
+    try:
+        return _read_summary_file(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot use --summary-file {path}: {exc}") from exc
+
+
+def _parse_argv(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
+    """parse_args, except that leftovers on `report finish` are handled here. argparse fills an
+    optional positional as soon as it has passed `verdict`, so a summary written AFTER an option
+    (`finish pass --agent x "text"`) comes back as a leftover. A real leftover is reported under
+    `report finish`, not as the top-level `usage: uap` (ClickUp 17tm466gr3g)."""
+    args, extra = parser.parse_known_args(argv)
+    if not extra:
+        return args
+    if getattr(args, "rcmd", None) != "finish":
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")
+    if args.summary is None and len(extra) == 1 and not extra[0].startswith("--"):
+        args.summary = extra[0]
+        return args
+    shown = ", ".join(repr(e if len(e) <= 60 else e[:60] + "...") for e in extra[:4])
+    more = f" (+{len(extra) - 4} more)" if len(extra) > 4 else ""
+    print(f"report finish: unrecognized argument(s): {shown}{more}. A long or quoted summary "
+          f"that the shell split apart goes in --summary-file. {_FINISH_NOT_DONE}\n"
+          f"{_FINISH_USAGE}", file=sys.stderr)
+    raise SystemExit(2)
+
+
 def _report_finish(args) -> int:
+    try:
+        summary = _finish_summary(args)
+    except ValueError as exc:
+        print(f"report finish: {exc}. {_FINISH_NOT_DONE}", file=sys.stderr)
+        return 2
     s = _require_active(getattr(args, "agent", None))
     if s is None:
         return 2
@@ -556,7 +699,7 @@ def _report_finish(args) -> int:
         except Exception:
             pass
 
-    s.finish(args.verdict, args.summary)
+    s.finish(args.verdict, summary)
     html_path = s.run_dir / "index.html"
     try:
         html_path.write_text(render(s.to_dict()), encoding="utf-8")
@@ -690,6 +833,7 @@ _CLIENT: list = [None]
 # or read the UI of a game world. Anything else is not per-client and never gets the field.
 _CLIENT_VERBS = frozenset({
     "InjectKey", "InjectMouseMove", "InjectMouseButton", "SetMousePosition", "ClickMouse",
+    "ClickWorldWidget",
     "InjectAxis", "InjectGamepad", "InjectXRButton", "HoldKey", "HoldAxis", "ReleaseHeldInput",
     "GetHeldInput", "DumpViewportUI", "RunInputSequence", "GetInputSequenceLog",
     # The Slate key route [17tm467crcd]: the plugin checks that THIS client's viewport holds the
@@ -698,6 +842,7 @@ _CLIENT_VERBS = frozenset({
     # The injected XR hands are per client too [17tm466zwx5]: a pose with no --client reaches client 0
     # ONLY (it used to reach every PIE player).
     "InjectXRControllerPose", "ClearXRControllerOverride", "SetXRAimEmulation", "GetXRControllerState",
+    "ThrowXRController",
     # `screenshot --client N` captures THAT client's own game viewport; it used to always return
     # the first client's (the host's) view [17tm466zx5y].
     "CaptureViewportWithUI",
@@ -748,7 +893,8 @@ _INSTANCE_RC_CMDS = frozenset({"input", "xr", "pawn", "actor", "click", "tab", "
 _EDITOR_ONLY_CMDS = frozenset({"status", "pie", "level"})
 
 
-def _resolve_instance_target(instance: str | None, project: str | None) -> dict | None:
+def _resolve_instance_target(instance: str | None, project: str | None,
+                             agent: str | None = None, any_agent: bool = False) -> dict | None:
     """Where --instance <sel> points: the RC port + preset of that standalone client.
 
     None for no selector / 'editor' (the editor, as always). Raises AgentError, naming the fix,
@@ -762,7 +908,21 @@ def _resolve_instance_target(instance: str | None, project: str | None) -> dict 
     probe = PythonRemoteExecClient(node_project_substr=project or "", node_instance=sel)
     nodes = [n for n in probe.list_nodes()
              if probe._matches_project(n) and probe._matches_instance(n)]
+    for n in nodes:
+        _instance_scope.check_owner(n, sel, agent, any_agent)
     if not nodes:
+        # A PACKAGED client has no Python, so it never answers discovery. Find it by its RC port
+        # on the OS command line instead [17tm467d432].
+        packaged = _packaged_scan.select_packaged(_packaged_scan.scan_packaged_clients(), sel)
+        for r in packaged:
+            _instance_scope.check_owner(r, sel, agent, any_agent)
+        if len(packaged) == 1:
+            return {"port": packaged[0]["port"], "preset": _RUNTIME_PRESET,
+                    "pid": packaged[0]["pid"], "role": "game", "discovery": "os-process-scan"}
+        if len(packaged) > 1:
+            raise AgentError(ErrorCode.INSTANCE_NOT_FOUND,
+                             f"--instance {sel!r} matches {len(packaged)} packaged clients "
+                             f"({', '.join(str(r['pid']) for r in packaged)}); use pid:<n> or port:<n>.")
         raise AgentError(ErrorCode.INSTANCE_NOT_FOUND,
                          f"--instance {sel!r} matches no running Unreal process of this project. "
                          f"`uap instances` lists what is answering.")
@@ -1022,7 +1182,8 @@ def _capture(tool: str, args: dict, body: dict, ms: int) -> None:
         if tool == "screenshot" and body.get("path") and body.get("exists"):
             prov = body.get("provenance")
             s.add_screenshot(body["path"], body.get("caption", ""), provenance=prov,
-                             source={"kind": "editor", "project": prov} if prov else None)
+                             source={"kind": "editor", "project": prov} if prov else None,
+                             keep_png=imaging.PNG_MODE)
     except Exception:
         pass
 
@@ -1327,7 +1488,8 @@ def _rc_batch(args) -> int:
     """
     cmds = list(args.commands)
     for c in cmds:
-        net = _quit_console_refusal(str(c)) or _net_emulation_refusal(str(c), args.project, scan=False)
+        net = (_quit_console_refusal(str(c)) or _net_emulation_refusal(str(c), args.project, scan=False)
+               or _automation_pie_refusal(str(c), args.project, scan=False))
         if net:
             _emit({"ok": False, "error": net})
             return 1
@@ -1422,6 +1584,49 @@ _CONSOLE_ALIASES = frozenset({"execconsole", "execute_console", "executeconsole"
                               "execconsolecommand", "consolecommand"})
 
 
+_HELPER_UNKNOWN_HINT = ("helper not found: use Class::Function; list them with `uap helpers` "
+                        "(a bare function name works when exactly one helper has it)")
+
+
+def _resolve_helper_name(name: str, helpers: list) -> tuple:
+    """Map a bare helper function name onto its full `Class::Function` name.
+
+    Returns (kind, value): ("full", name) when the name already has `::` or nothing matched
+    (the plugin decides), ("resolved", full) for exactly one match, ("ambiguous", [full, ...])
+    for several. Only the part after the last `::` is compared, exactly (case-sensitive) first,
+    then case-insensitively when the exact pass found nothing.
+    """
+    if "::" in name:
+        return "full", name
+    fulls = [str(h.get("name") or "") for h in helpers]
+    for fold in (False, True):
+        key = name.lower() if fold else name
+        hits = [f for f in fulls
+                if f and (f.rsplit("::", 1)[-1].lower() if fold else f.rsplit("::", 1)[-1]) == key]
+        if len(hits) == 1:
+            return "resolved", hits[0]
+        if hits:
+            return "ambiguous", sorted(hits)
+    return "full", name
+
+
+def _decorate_helper_unknown(result):
+    """Give the plugin's terse HELPER_UNKNOWN the same actionable text (older plugins say only
+    'helper not found'). Leaves every other result untouched."""
+    raw = result
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except ValueError:
+            return raw
+    if (isinstance(result, dict) and result.get("ok") is False
+            and isinstance(result.get("error"), dict)
+            and result["error"].get("code") == "HELPER_UNKNOWN"):
+        result["error"]["message"] = _HELPER_UNKNOWN_HINT
+        return result
+    return raw
+
+
 def _rc(args) -> int:
     """The raw UFUNCTION passthrough -- and the one verb whose parameters arrive as untyped
     shell text, so it is where a mistyped argument gets silently dropped by RemoteControl. It
@@ -1460,10 +1665,26 @@ def _rc(args) -> int:
 
     if func == "ExecuteConsoleCommand":
         net = (_quit_console_refusal(str(params.get("Command", "")))
-               or _net_emulation_refusal(str(params.get("Command", "")), args.project, scan=False))
+               or _net_emulation_refusal(str(params.get("Command", "")), args.project, scan=False)
+               or _automation_pie_refusal(str(params.get("Command", "")), args.project, scan=False))
         if net:
             _emit({"ok": False, "error": net})
             return 1
+
+    if func == "CallTestHelper" and isinstance(params.get("Name"), str):
+        try:
+            kind, val = _resolve_helper_name(params["Name"], _helpers_payload(args.project))
+        except (AgentError, json.JSONDecodeError):
+            kind, val = "full", params["Name"]  # cannot list: send as given, plugin decides
+        if kind == "ambiguous":
+            _emit({"ok": False, "error": {
+                "code": "HELPER_AMBIGUOUS", "domain": "cli", "recoverable": True,
+                "message": (f"`{params['Name']}` matches {len(val)} helpers; use the full "
+                            "Class::Function name: " + ", ".join(val)),
+                "candidates": val}})
+            return 1
+        if kind == "resolved":
+            params["Name"] = val
 
     t0 = time.monotonic()
     body: dict = {"ok": True}
@@ -1474,6 +1695,8 @@ def _rc(args) -> int:
             body["via"] = twin
         else:
             body["result"] = _rc_call(func, params, args.project)
+            if func == "CallTestHelper":
+                body["result"] = _decorate_helper_unknown(body["result"])
     except (AgentError, json.JSONDecodeError) as exc:
         body = _err(exc)
     if guessed and body.get("ok"):
@@ -1563,6 +1786,60 @@ def _exec_pie_transition_refusal(project: str | None, wait_s: float | None = Non
 _DEFER_PYTHON_RE = re.compile(r"(^|\n)\s*(import |from \w+ import |unreal\.)|\bunreal\.\w|\bprint\(")
 
 
+_BUSY_PING_TIMEOUT = 2.0
+
+
+def _tcp_alive(port: int) -> bool:
+    """Does something accept TCP on 127.0.0.1:port? The kernel accepts into the listen backlog
+    even while the owning process's game thread is busy, so True means "process alive"."""
+    import socket as _socket
+    try:
+        with _socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _exec_editor_busy_refusal(project: str | None) -> dict | None:
+    """None when exec may proceed; else an UE_EDITOR_BUSY body, WITHOUT sending the editor anything.
+
+    Every RemoteControl HTTP call this CLI makes has a client timeout. When the editor's game
+    thread is held (a long automation test, an import, a level load) the call times out, the
+    client closes the socket, and when the engine finally gets to the request it fails to write
+    the reply: `socket_send_failure`, logged as an ERROR -- which fails any automation spec that
+    counts errors although it never asserted this one [17tm467c0tw]. `uap exec` made up to four
+    such calls (transition state, IsPIEInProgress, IsInPIE, nav checks) BEFORE it ever ran code.
+
+    A remote-exec ping is a UDP datagram, not an HTTP request: nothing to abandon, nothing for
+    the engine to fail to answer. No pong from a process whose RC port still accepts TCP =
+    alive but busy, so refuse here instead of provoking the error. Fails OPEN when it cannot tell
+    (no cached RC port, nothing listening): the normal path then reports its own error."""
+    if os.environ.get("UAP_BUSY_GATE", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    try:
+        if PythonRemoteExecClient(node_project_substr=project).responds_to_ping(
+                _float_env("UAP_BUSY_PING_TIMEOUT", _BUSY_PING_TIMEOUT)):
+            return None
+        env = os.environ.get("UAP_RC_PORT")
+        port = int(env) if env and env.isdigit() else _read_port_cache(project or "_default")
+    except Exception:
+        return None
+    if not port or not _tcp_alive(int(port)):
+        return None
+    exc = AgentError(
+        ErrorCode.UE_EDITOR_BUSY,
+        f"refusing: the editor process is alive (RemoteControl port {port} accepts connections) "
+        f"but did not answer a remote-exec ping within "
+        f"{_float_env('UAP_BUSY_PING_TIMEOUT', _BUSY_PING_TIMEOUT):g}s, so its game thread is "
+        "occupied (a long automation test, import, level load or shader wait) or Remote "
+        "Execution is off. Nothing was sent to it: no HTTP poll, no script. A poll the editor "
+        "answers after we gave up is logged by the engine as an ERROR (socket_send_failure) and "
+        "fails any automation spec that counts errors.",
+        retry_hint="Wait for the editor to be free (Saved/Logs shows the test or import ending), "
+                   "then re-run; do not loop retries. Override: UAP_BUSY_GATE=0.")
+    return _err(exc)
+
+
 def _exec_defer(args) -> int:
     """`uap exec --defer "<console cmd>"`: queue a CONSOLE command for the next game tick.
 
@@ -1612,7 +1889,12 @@ def _exec(args) -> int:
     body: dict = {"ok": True}
     refusal = None if getattr(args, "unsafe_level_load", False) else _exec_level_load_refusal(code)
     level_warning = None
-    if refusal and getattr(args, "level_guard", "refuse") == "warn":
+    if getattr(args, "level_guard", "refuse") == "warn" and not getattr(args, "unsafe_level_load", False):
+        # exec-file only WARNS about load_level (builders open their own map) but NEVER lets a
+        # new_level through [ClickUp 17tm467fq2x].
+        refusal = _exec_new_level_refusal(code) or refusal
+    if refusal and not refusal.startswith(_NEW_LEVEL_REFUSAL_PREFIX) \
+            and getattr(args, "level_guard", "refuse") == "warn":
         # exec-file: the map-builder scripts open their own map first, so it is a warning there.
         level_warning = refusal.replace("refusing: ", "WARNING (ran anyway, exec-file): ")                                .replace(" The script was NOT run.", "")
         refusal = None
@@ -1621,9 +1903,30 @@ def _exec(args) -> int:
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
         _emit(body)
         return 1
+    # Before anything that talks to the editor. No override flag: the editor does not survive it.
+    source = getattr(args, "scan_code", None) or code
+    dm = delete_expression_refusal(source, _exec_included_source(source, getattr(args, "script_path", None)))
+    if dm:
+        body = {"ok": False, "error": dm}
+        _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
+        _emit(body)
+        return 1
+    if not getattr(args, "allow_pie_transition", False):
+        busy_ed = _exec_editor_busy_refusal(args.project)
+        if busy_ed:
+            _capture("exec", {"code": code[:200]}, busy_ed, int((time.monotonic() - t0) * 1000))
+            _emit(busy_ed)
+            return 1
     nav = _exec_nav_cdo_refusal(code, args.project)
     if nav:
         body = {"ok": False, "error": nav}
+        _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
+        _emit(body)
+        return 1
+    from unreal_agent_player.asset_rename import exec_rename_refusal as _exec_rename_refusal
+    rn = _exec_rename_refusal(getattr(args, "scan_code", None) or code)
+    if rn:
+        body = {"ok": False, "error": rn}
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
         _emit(body)
         return 1
@@ -1657,8 +1960,11 @@ def _exec(args) -> int:
     from unreal_agent_player.tools import console as _console
     net = _console.NONE_WORLD_REFUSAL if _console.none_world_console_call(code) else None
     net = net or _net_emulation_refusal(code, args.project, scan=True)
+    net = net or _automation_pie_refusal(code, args.project, scan=True)
     if not net and not getattr(args, "unsafe_level_load", False)             and getattr(args, "level_guard", "refuse") != "warn":
         net = _exec_travel_refusal(code)
+    if not net and _EXEC_EDITOR_ONLY_RE.search(scan) and _standalone_instance_selected(args, None):
+        net = _exec_editor_only_refusal(scan)
     if net:
         body = {"ok": False, "error": net}
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
@@ -1671,7 +1977,9 @@ def _exec(args) -> int:
             _emit(busy)
             return 1
     client = PythonRemoteExecClient(node_project_substr=args.project,
-                                    node_instance=getattr(args, "instance", None))
+                                    node_instance=getattr(args, "instance", None),
+                                    agent=_agent_token(getattr(args, "agent", None)),
+                                    any_agent=getattr(args, "any_agent", False))
     try:
         # --client N: run with client N's PIE world as the target world. It used to be IGNORED
         # here, so a 2-client "client reads" script read the host twice [17tm466zztw].
@@ -1686,10 +1994,18 @@ def _exec(args) -> int:
         if not (auto and _standalone_instance_selected(args, None))                 and not _exec_client_is_noop(args, sel):
             from unreal_agent_player import exec_client as _xc
             try:
-                code = _xc.build_client_code(code, sel, _agent_token(getattr(args, "agent", None)))
+                code = _xc.build_client_code(code, sel, _agent_token(getattr(args, "agent", None)),
+                                             _script_file(args),
+                                             shared_globals=bool(getattr(args, "shared_globals", False)))
             except ValueError as exc:
                 raise AgentError(ErrorCode.SCHEMA_VALIDATION, str(exc)) from exc
             wrapped = True
+        else:
+            # -game standalone client: no client preamble, but the shared console dict is the same
+            # one, so isolate the run [17tm466r7xu].
+            from unreal_agent_player import exec_client as _xc
+            code = _xc.build_isolated_code(code, _script_file(args),
+                                           shared_globals=bool(getattr(args, "shared_globals", False)))
         res = client.exec_python(code)
         body["result"] = res.get("result")
         body["output"] = [o.get("output", "") for o in (res.get("output") or [])]
@@ -1740,6 +2056,12 @@ def _exec(args) -> int:
     return 0 if body["ok"] else 1
 
 
+def _script_file(args) -> str | None:
+    """Absolute path of the script `exec-file` runs (its `__file__`), None for inline code."""
+    path = getattr(args, "script_path", None)
+    return os.path.abspath(path) if path else None
+
+
 def _exec_client_is_noop(args, sel: str) -> bool:
     """`--client 0` against a `-game` standalone client: that process has exactly one game world
     (and no editor Python), so there is nothing to select and the preamble would not work."""
@@ -1771,10 +2093,18 @@ def _instances(args) -> int:
                 "role": info.get("role"),
                 "project": info.get("project"),
                 "cmdline": info.get("cmdline"),
+                "gc_fix": info.get("gc_fix"),      # py_type_fix: "fixed" or "not needed" is healthy
                 "selected_by_default": (client._matches_project(info)
                                         and info.get("role") == "editor"),
                 "describe": PythonRemoteExecClient.describe_node(info),
             })
+        # Packaged clients never answer discovery (no Python); list them from the OS [17tm467d432].
+        for pk in _packaged_scan.scan_packaged_clients():
+            rows.append({"pid": pk["pid"], "role": "packaged", "project": None,
+                         "cmdline": pk["cmdline"], "rc_port": pk["port"],
+                         "selected_by_default": False,
+                         "describe": f"packaged client pid={pk['pid']} rc_port={pk['port']} "
+                                     f"(found by OS process scan; use --instance pid:{pk['pid']})"})
         body["instances"] = rows
         body["project_filter"] = args.project or None
         if not any(r["selected_by_default"] for r in rows):
@@ -1817,7 +2147,8 @@ def _exec_file(args) -> int:
                                     level_guard="warn", agent=getattr(args, "agent", None),
                                     script_path=args.path,
                                     allow_pie_writes=getattr(args, "allow_pie_writes", False),
-                                    allow_pie_transition=getattr(args, "allow_pie_transition", False)))
+                                    allow_pie_transition=getattr(args, "allow_pie_transition", False),
+                                    shared_globals=getattr(args, "shared_globals", False)))
 
 
 def _pie_net_wanted(args) -> tuple[str, int, bool] | None:
@@ -1875,8 +2206,8 @@ def _pie_configure_net(wanted: tuple[str, int, bool], project: str | None) -> di
 
 
 def _pie_restore_net(project: str | None) -> dict | None:
-    """Put back the layout `pie start --clients` replaced. None when the plugin predates the verb
-    (then nothing was ever changed). Never raises: a stop must not fail on its own cleanup."""
+    """Put the editor's play layout back to Standalone / 1 client. None when the plugin predates the
+    verb (then nothing was ever changed). Never raises: a stop must not fail on its own cleanup."""
     try:
         raw = _rc_call("RestorePIENet", {}, project)
     except AgentError:
@@ -1885,6 +2216,27 @@ def _pie_restore_net(project: str | None) -> dict | None:
         return json.loads(raw) if isinstance(raw, str) else (raw or {})
     except json.JSONDecodeError:
         return None
+
+
+def _log_net_restored(res: dict | None, why: str) -> None:
+    """One stderr line when the play layout really was changed back (stdout stays pure JSON)."""
+    if not res or not res.get("restored") or res.get("changed") is False:
+        return
+    print(f"[uap] play settings restored to Standalone / 1 client "
+          f"(was {res.get('was_net_mode', '?')} / {res.get('was_clients', '?')} clients) - {why}",
+          file=sys.stderr)
+
+
+def _enforce_standalone_net(project: str | None, why: str) -> dict | None:
+    """Reset Level Editor Play settings to Standalone / 1 client and log it. Called when an agent
+    hands the editor back (lease release, lease TTL reap), so a multi-client test layout cannot
+    outlive the agent that set it. Never raises; None when the editor/plugin cannot answer."""
+    try:
+        res = _pie_restore_net(project)
+    except Exception:
+        return None
+    _log_net_restored(res, why)
+    return res
 
 
 def _pie_start(mode: str, project: str | None) -> dict:
@@ -2042,7 +2394,8 @@ def _pie_stop(project: str | None, timeout: float) -> dict:
     if res.get("via"):
         out["via"] = res["via"]
     if res.get("net_restored"):
-        out["net_restored"] = res["net_restored"]   # `pie start --clients` layout put back
+        out["net_restored"] = res["net_restored"]   # play layout put back to Standalone / 1
+        _log_net_restored(res["net_restored"], "pie stop")
     if degraded:
         out["degraded"] = True
         out["note"] = _DEGRADED_NOTE
@@ -2760,6 +3113,9 @@ _NEEDS_XR_STATE = "reading back what the injected XR controllers answer (grip AN
 _XR_HANDS = {"left": "Left", "right": "Right", "head": "Head"}
 _NEEDS_XR_HEAD = ("placing the HEAD (HMD) of a PIE client, so the server's copy of that player's head "
                   "moves as it would with a real headset")
+_NEEDS_XR_THROW = ("driving a controller along a velocity over a few frames in-engine and releasing the grip "
+                   "on the last one (`uap xr throw`)")
+_THROW_WAIT_S = 12.0
 _XR_AXES = {"grip": "Grip_Axis", "trigger": "Trigger_Axis"}
 _XR_CLICKS = {"grip": "Grip_Click", "trigger": "Trigger_Click"}
 _XR_CLICK_THRESHOLD = 0.5
@@ -2818,9 +3174,94 @@ def _xr_rotation(args) -> tuple[float, float, float]:
                          recoverable=False) from None
 
 
+def _xr_grip_status(project, hand: str) -> dict:
+    """What the grip hold on this hand is doing, read from the hold ledger (no editor call).
+
+    `xr pose` only stores a pose; it never touches input, so it cannot drop a grip. The grip is a
+    TIMED hold (`xr grip --seconds`, default 1.0) that ends in-engine by itself, and every CLI call
+    is a ~1 s round trip, so a grip started before a reach/pose is usually already gone when the
+    pose lands (17tm467f0a7: Chair Race lets go of the throttle below its grip threshold and the
+    lever then follows the hand). Say so instead of leaving the caller to guess."""
+    key = f"OculusTouch_{hand}_Grip_Axis"
+    e = _hold_ledger_read(project).get(_hold_ledger_id(key))
+    if not e:
+        return {}
+    left = float(e.get("ends_at") or 0) - time.time()
+    if left > 0:
+        return {"grip_hold_remaining_seconds": round(left, 2)}
+    return {"grip_hold_remaining_seconds": 0.0,
+            "grip_warning": (f"the {hand.lower()} grip hold ended {-left:.1f}s ago (`xr grip` is a timed "
+                             f"hold, default 1s): this pose moved a hand that is no longer squeezing. "
+                             f"Start the grip with `uap xr grip {hand.lower()} --seconds N` N long enough "
+                             f"to cover every following pose, or re-issue it before the pose.")}
+
+
+def _xr_vec3(raw, what: str) -> tuple[float, float, float]:
+    parts = [p for p in re.split(r"[,\s]+", str(raw).strip()) if p]
+    try:
+        if len(parts) == 3:
+            return float(parts[0]), float(parts[1]), float(parts[2])
+    except ValueError:
+        pass
+    raise AgentError(ErrorCode.SCHEMA_VALIDATION,
+                     f"{what} wants X,Y,Z (three numbers), got {raw!r}", recoverable=False)
+
+
+def _xr_throw(args) -> int:
+    """`uap xr throw --hand left|right --vel x,y,z [--frames N] [--tracking]` [17tm467f25u].
+
+    The plugin moves the injected controller along the velocity over N game frames IN-ENGINE (a CLI
+    pose call costs ~1 s, so `xr pose` cannot give a released item any speed) and lets go of the
+    grip on the last motion frame; the grab/release path computes the release velocity from that
+    motion, as for a player. The actor's physics are never set. The grip must already be held
+    (`uap xr grip <hand> --seconds 6`) and the hand posed on the item (`uap xr reach`). The verb
+    returns when the run is done and reports what the hand did; read the ITEM from the game."""
+    t0 = time.monotonic()
+    body: dict = {"ok": True, "action": "xr throw", "hand": args.hand}
+    try:
+        vx, vy, vz = _xr_vec3(args.vel, "--vel")
+        frames = int(args.frames)
+        if frames < 2:
+            raise AgentError(ErrorCode.SCHEMA_VALIDATION, "--frames must be at least 2 (velocity needs two poses)",
+                             recoverable=False)
+        params = {"Hand": _XR_HANDS[args.hand], "Velocity": {"X": vx, "Y": vy, "Z": vz},
+                  "Frames": frames, "bWorldSpace": not args.tracking}
+        started = _rc_json("ThrowXRController", params, args.project, needs=_NEEDS_XR_THROW)
+        body.update(started)
+        body["velocity_space"] = "tracking" if args.tracking else "world"
+        if started.get("ok"):
+            deadline = time.monotonic() + _THROW_WAIT_S
+            run = None
+            while time.monotonic() < deadline:
+                st = _rc_json("GetXRControllerState", {}, args.project, needs=_NEEDS_XR_STATE)
+                blocks = st.get("clients") if isinstance(st.get("clients"), list) else [st]
+                runs = [r for b in blocks if isinstance(b, dict) for r in (b.get("throws") or [])
+                        if r.get("hand") == args.hand]
+                run = runs[0] if runs else None
+                if run and run.get("status") != "running":
+                    break
+                time.sleep(0.2)
+            body["throw"] = run
+            if not run or run.get("status") != "done":
+                body["ok"] = False
+                body["error"] = f"the throw did not finish: {(run or {}).get('status', 'no run reported')}"
+            else:
+                body["note"] = ("the hand moved and the grip was released in-engine; read the ITEM's own "
+                                "velocity / position afterwards (`uap sample`, `uap exec`) to see what the "
+                                "grab/release path made of it")
+    except (AgentError, json.JSONDecodeError) as exc:
+        body = _err(exc)
+    _capture("xr:throw", {k: v for k, v in vars(args).items() if k in ("hand", "vel", "frames", "tracking")},
+             body, int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body.get("ok") else 1
+
+
 def _xr(args) -> int:
-    """`uap xr pose|clear|aim|state|grip|trigger`. See the block comment above."""
+    """`uap xr pose|clear|aim|state|grip|trigger|throw`. See the block comment above."""
     sub = args.xr_cmd
+    if sub == "throw":
+        return _xr_throw(args)
     if sub == "release":
         # ONE hand's squeeze: its axis key and its click key, nothing else (the bare `input
         # release` used to drop every hold, the other hand's grip included).
@@ -2864,6 +3305,10 @@ def _xr(args) -> int:
             pitch, yaw, roll = _xr_rotation(args)
             if hand == "Head":
                 _xr_require_head_support(args.project)
+                if getattr(args, "keep_lean", False):
+                    # Opt-in (17tm467e9u6): VRE zeroes the camera's X/Y on a pawn that does not retain
+                    # roomscale; this makes the plugin write the full pose back after its OnRep.
+                    _rc_call("ExecuteConsoleCommand", {"Command": "uap.XRHeadKeepLean 1"}, args.project)
             params = {"Hand": hand,
                       "Position": {"X": args.x, "Y": args.y, "Z": args.z},
                       "Orientation": {"Pitch": pitch, "Yaw": yaw, "Roll": roll},
@@ -2882,11 +3327,17 @@ def _xr(args) -> int:
                                 "moves like it does with a real headset. `uap xr state` shows "
                                 "head.applied_to / head.apply_count; `uap xr clear head` stops it "
                                 "(the head stays where it was last put).")
+            if hand == "Head" and getattr(args, "keep_lean", False):
+                body["keep_lean"] = True
+            if hand in ("Left", "Right"):
+                body.update(_xr_grip_status(args.project, hand))
             if not applied:
                 body["ok"] = False
                 body["error"] = "InjectXRControllerPose returned false (no such PIE client - `uap input clients` lists them - or the agent motion controller is missing; the log names which)"
         elif sub == "clear" and args.hand in ("head", "all"):
             _xr_require_head_support(args.project)
+            # Back to VRE's own camera placement (the --keep-lean opt-in is per head injection).
+            _rc_call("ExecuteConsoleCommand", {"Command": "uap.XRHeadKeepLean 0"}, args.project)
             cleared = {}
             for hand in _xr_hands(args.hand):
                 cleared[hand] = bool(_rc_call("ClearXRControllerOverride", {"Hand": hand}, args.project))
@@ -2929,6 +3380,20 @@ def _xr(args) -> int:
     return 0 if body.get("ok") else 1
 
 
+def _game_close_prewait() -> list[str]:
+    """17tm467bnqy: never close a client mid seamless travel (engine crash on exit). Wait on the client's
+    own log markers for the travel to finish; the bounded timeout is only the fallback that closes anyway."""
+    from unreal_agent_player import client_shutdown as _cs
+    from unreal_agent_player.coordination import _pid_alive
+    from unreal_agent_player.tools import game as _game_tools
+    target = _RC_TARGET[0] or _INSTANCE_TARGET[0] or {}
+    pid = target.get("pid")
+    log = _cs.find_client_log(target.get("port"), _game_tools.client_logs_dir())
+    # shutdown_timeout=0: a close request is about to START the shutdown, so only travel is waited on.
+    return asyncio.run(_cs.settle_before_stop(log, lambda: _pid_alive(int(pid)) if pid else True,
+                                              shutdown_timeout=0))
+
+
 def _game(args) -> int:
     """`uap game close --instance <pid:N|name>`: close a standalone -game client's window IN-ENGINE.
 
@@ -2945,8 +3410,11 @@ def _game(args) -> int:
                     "error": "game close needs --instance <pid:N|name> naming a standalone -game client "
                              "(`uap instances` lists them); it never closes the editor"}
         else:
+            notes = _game_close_prewait()
             body.update(_rc_json("CloseGameWindow", {}, args.project,
                                  needs="in-engine window close for a -game client"))
+            if notes:
+                body["notes"] = notes
     except AgentError as exc:
         body = _err(exc)
     _capture("game:close", {"instance": getattr(args, "instance", None)}, body,
@@ -3029,7 +3497,9 @@ def _exec_probe(code: str, args) -> dict:
     from unreal_agent_player import exec_client as _xc
     from unreal_agent_player import xr_reach as _xrr
     client = PythonRemoteExecClient(node_project_substr=args.project,
-                                    node_instance=getattr(args, "instance", None))
+                                    node_instance=getattr(args, "instance", None),
+                                    agent=_agent_token(getattr(args, "agent", None)),
+                                    any_agent=getattr(args, "any_agent", False))
     wrapped = _xc.build_client_code(code, _client_tag() or "auto",
                                     _agent_token(getattr(args, "agent", None)))
     res = client.exec_python(wrapped)
@@ -3052,6 +3522,28 @@ def _reach_probe(args, offset, is_game: bool) -> dict:
 
 
 _REACH_SETTLE_S = 0.4
+_REACH_STALL_CM = 1.0  # a correction that moves the grab sphere less than this did not land
+_REACH_STABLE_CM = 0.5  # two reads this close = the hand has stopped moving
+_REACH_MAX_POLLS = 6
+
+
+def _vdist(a, b) -> float:
+    return sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
+
+
+def _reach_settled_probe(args, offset, is_game: bool) -> dict:
+    """Probe after a pose, repeating until two consecutive reads agree (the hand has stopped)."""
+    time.sleep(_REACH_SETTLE_S)
+    probe = _reach_probe(args, offset, is_game)
+    for _ in range(_REACH_MAX_POLLS):
+        if not probe.get("ok"):
+            return probe
+        time.sleep(_REACH_SETTLE_S / 2)
+        nxt = _reach_probe(args, offset, is_game)
+        if not nxt.get("ok") or _vdist(nxt["grab"], probe["grab"]) <= _REACH_STABLE_CM:
+            return nxt
+        probe = nxt
+    return probe
 
 
 def _reach_offset(args) -> tuple[float, float, float] | None:
@@ -3089,14 +3581,17 @@ def _xr_reach(args) -> int:
             pose = list(probe["ctrl_rel_loc"])
             rot = _xr_rotation(args) if getattr(args, "rotation", None) else probe["ctrl_rel_rot"]
             tried = 0
+            stalls = 0
+            stall_note = None
             while True:
-                dist = sum(c * c for c in (a - b for a, b in zip(probe["target"], probe["grab"]))) ** 0.5
+                dist = _vdist(probe["target"], probe["grab"])
                 done = dist <= args.tolerance
                 if tried and (done or tried >= args.iterations):
                     break
                 if not tried and done and getattr(args, "rotation", None) is None:
                     break
-                pose = [p + d for p, d in zip(pose, probe["delta_tracking"])]
+                step = list(probe["delta_tracking"])
+                pose = [p + d for p, d in zip(pose, step)]
                 ok = _rc_call("InjectXRControllerPose",
                               {"Hand": hand,
                                "Position": {"X": pose[0], "Y": pose[1], "Z": pose[2]},
@@ -3107,11 +3602,28 @@ def _xr_reach(args) -> int:
                                  "(no such PIE client, or the agent motion controller is missing)"})
                     break
                 tried += 1
-                time.sleep(_REACH_SETTLE_S)
-                probe = _reach_probe(args, offset, is_game)
+                before = probe["grab"]
+                # Read the grab sphere only once it has STOPPED moving: the hand follows the pose
+                # with lag, and a mid-flight read makes the next correction add the part of the
+                # last one that has not landed yet (integrator wind-up: the pose drifts).
+                probe = _reach_settled_probe(args, offset, is_game)
                 if not probe.get("ok"):
                     body.update({"ok": False, "error": probe.get("error", "probe failed")})
                     break
+                moved = _vdist(before, probe["grab"])
+                if dist > 2 * args.tolerance and moved < _REACH_STALL_CM:
+                    # Commanded a move, the sphere did not. Undo the step so the reported pose is
+                    # not a wound-up number, and stop after two such rounds.
+                    pose = [p - d for p, d in zip(pose, step)]
+                    stalls += 1
+                    if stalls >= 2:
+                        stall_note = (f"the grab sphere moved {moved:.1f} cm after the pose was moved "
+                                      f"{_vdist([0, 0, 0], step):.1f} cm (twice): the hand is not following "
+                                      "InjectXRControllerPose (flat pawn: use a VR pawn / --mode vr; or the "
+                                      "hand is blocked by collision), so something is clamping the hand.")
+                        break
+                else:
+                    stalls = 0
             if body["ok"]:
                 dist = sum(c * c for c in (a - b for a, b in zip(probe["target"], probe["grab"]))) ** 0.5
                 body.update({"distance_cm": round(dist, 2), "reached": dist <= args.tolerance,
@@ -3127,7 +3639,7 @@ def _xr_reach(args) -> int:
                     body["ok"] = False
                     body["error"] = (f"grab sphere is still {dist:.1f} cm from the target after "
                                      f"{tried} correction(s) (tolerance {args.tolerance} cm): "
-                                     "something is clamping the hand (arm reach / collision).")
+                                     + (stall_note or "something is clamping the hand (arm reach / collision)."))
     except (AgentError, json.JSONDecodeError, ValueError) as exc:
         body = _err(exc) if isinstance(exc, AgentError) else {"ok": False, "error": str(exc)}
     _capture("xr:reach", {"hand": args.hand, "target": args.target}, body,
@@ -3786,15 +4298,54 @@ def _helpers(args) -> int:
 _NEEDS_UI = "reading/driving on-screen UI (read-ui, click, tab, nav)"
 
 
-def _find_clickable(elements: list, label: str) -> dict | None:
-    """Choose the on-screen element to click for a label: exact (case-insensitive) match
-    first, then a substring match. Returns the element dict (with x/y) or None."""
+def _find_clickable(elements: list, label: str) -> list:
+    """Every on-screen element a label can mean: the exact (case-insensitive) matches, or if
+    there are none the substring matches. Screen order (top-to-bottom, then left-to-right),
+    each with the `index` `read-ui` prints; a plugin too old to send one gets its position in
+    that same order [17tm466g08h]."""
+    ordered = sorted(elements, key=lambda e: (round(e.get("y", 0)), round(e.get("x", 0)),
+                                              str(e.get("text", ""))))
+    ordered = [{**e, "index": e.get("index", i)} for i, e in enumerate(ordered)]
     low = label.strip().lower()
-    exact = [e for e in elements if str(e.get("text", "")).strip().lower() == low]
-    if exact:
-        return exact[0]
-    subs = [e for e in elements if low in str(e.get("text", "")).lower()]
-    return subs[0] if subs else None
+    exact = [e for e in ordered if str(e.get("text", "")).strip().lower() == low]
+    return exact or [e for e in ordered if low in str(e.get("text", "")).lower()]
+
+
+_NEEDS_WORLD_CLICK = ("pressing a world-space (VR menu) widget with no headset: `click --world` needs "
+                      "the ClickWorldWidget verb [17tm467hjmt]")
+
+
+def _click_world(args) -> int:
+    """Press a WORLD-SPACE widget (a VR menu kiosk chip) on the flat pawn, in-engine.
+
+    `click` aims the 2D Slate viewport layer, so a UWidgetComponent menu is invisible to it
+    (hit=""). This verb has the plugin aim its own UWidgetInteractionComponent at the control
+    that reads LABEL and send the laser press/release -- the same route a trigger pull takes, no
+    headset, no OS input, no window focus. `--list` prints every addressable text first."""
+    t0 = time.monotonic()
+    action = "list" if args.list_world else ("hover" if args.hover else "click")
+    label = args.label or ""
+    if action != "list" and not label:
+        body = {"ok": False, "clicked": False, "error": "give the LABEL of the control (or --list)"}
+    elif _client_tag() == "all":
+        body = {"ok": False, "clicked": False,
+                "error": "--client all makes no sense for a click: name one client (--client 0 / 1)"}
+    elif action == "click" and _social.guarded_label(label):
+        # The social guard needs the on-screen frame to count seeded rows; a world-space
+        # widget has no such frame to check, so the guarded buttons are not pressed here.
+        body = {"ok": False, "clicked": False, "refused": "social-guard",
+                "error": f"{label!r} is a guarded social button; `click --world` cannot verify the "
+                         "seeded rows, so nothing was sent."}
+    else:
+        try:
+            params = {"Label": label, "Index": "" if args.index is None else str(args.index),
+                      "Action": action}
+            body = _rc_json("ClickWorldWidget", params, args.project, needs=_NEEDS_WORLD_CLICK)
+        except (AgentError, json.JSONDecodeError) as exc:
+            body = _err(exc)
+    _capture("click", {"label": label, "world": True}, body, int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body.get("ok") else 1
 
 
 def _click(args) -> int:
@@ -3802,6 +4353,11 @@ def _click(args) -> int:
     real mouse move+down+up at its position. The easy path that used to require composing
     read-ui + InjectMouse* by hand. (Clicks the element's reported position; a future read-ui
     center coord will improve precision for large widgets -- see docs/agent-discoverability.md.)"""
+    if getattr(args, "world", False):
+        return _click_world(args)
+    if not args.label:
+        _emit({"ok": False, "clicked": False, "error": "give the LABEL of the element to click"})
+        return 1
     t0 = time.monotonic()
     body: dict = {"ok": True, "label": args.label}
     if _client_tag() == "all":
@@ -3813,11 +4369,19 @@ def _click(args) -> int:
         ui_raw = _rc_require("DumpViewportUI", {}, args.project, _NEEDS_UI)
         ui = json.loads(ui_raw) if isinstance(ui_raw, str) else (ui_raw or {})
         elements = ui.get("texts") or []
-        match = _find_clickable(elements, args.label)
-        if match is None:
+        found = _find_clickable(elements, args.label)
+        listed = [{k: e[k] for k in ("index", "text", "x", "y", "enabled") if k in e} for e in found]
+        match = next((e for e in found if args.index in (None, e["index"])), None)
+        if not found:
             body = {"ok": False, "error": f"no on-screen element matching {args.label!r}",
                     "seen": [e.get("text") for e in elements]}
+        elif match is None:
+            body = {"ok": False, "label": args.label, "clicked": False, "matches": listed,
+                    "error": f"index {args.index} is not one of the matches for {args.label!r}; "
+                             "nothing was sent"}
         else:
+            if len(listed) > 1:
+                body.update({"index": match["index"], "matches": listed})
             # Checked on the SAME dump the click position comes from: a guarded social button
             # (Accept / Accept all / Decline all / Remove / Block) goes out only for seeded rows.
             seeded = _social.parse_seeded_ids(getattr(args, "seeded_ids", None))
@@ -4038,6 +4602,8 @@ def _window_screenshot(args) -> int:
     if not os.path.isabs(args.file):
         body["error"] = f"pass an ABSOLUTE path for the image, got {args.file!r}"
         return _done(body)
+    imaging.set_png_mode(bool(getattr(args, "png", False)))
+    args.file = imaging.resolve_target(args.file, imaging.PNG_MODE)
     if frames < 1 or frames > _MAX_FRAMES:
         body["error"] = f"--frames must be 1..{_MAX_FRAMES}, got {frames}"
         return _done(body)
@@ -4085,8 +4651,11 @@ def _window_screenshot(args) -> int:
                               width=w, height=h, frame=i, frames=frames, offset_ms=off,
                               captured_at=at)
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(path, "wb") as fh:
-            fh.write(wc.bgra_to_png(w, h, px))
+        if imaging.is_jpeg_path(path):
+            imaging.bgra_to_jpeg(w, h, px, path)
+        else:
+            with open(path, "wb") as fh:
+                fh.write(wc.bgra_to_png(w, h, px))
         row = {"path": path, "frame": i, "offset_ms": off, "size": [w, h],
                "blank": stats["blank"], "stats": stats, "source": stamp}
         if stats["blank"]:
@@ -4110,6 +4679,18 @@ def _window_screenshot(args) -> int:
             body["warning"] = ("every frame in the burst is IDENTICAL -- no motion was captured. "
                                "If you meant to show animation, the client may be paused, "
                                "frozen or not rendering.")
+    if frames > 1:
+        offs = [f["offset_ms"] for f in out_frames]
+        gaps = sorted(b - a for a, b in itertools.pairwise(offs))
+        achieved = gaps[len(gaps) // 2]
+        body["requested_interval_ms"] = interval_ms
+        body["achieved_interval_ms"] = achieved
+        if achieved > interval_ms * 1.25 and achieved - interval_ms > 10:
+            body["warning_interval"] = (
+                f"achieved interval {achieved} ms > requested {interval_ms} ms: capturing one "
+                f"frame of this window takes longer than the interval, so the burst cannot keep "
+                f"the pace. Raise --interval-ms or shrink the window. Spacing is in "
+                f"frames[].offset_ms, not file mtimes.")
     if not target.info.get("project"):
         body["warning_provenance"] = (
             "could not tell which project this window belongs to (no .uproject on its command "
@@ -4128,7 +4709,7 @@ def _window_screenshot(args) -> int:
             if frames > 1:
                 cap = f"{cap} (frame {row['frame']}/{frames}, +{row['offset_ms']} ms)".strip()
             rel = s.add_screenshot(row["path"], cap, provenance=target.info.get("project"),
-                                   source=row["source"])
+                                   source=row["source"], keep_png=imaging.PNG_MODE)
             if rel:
                 attached.append(rel)
         body["attached"] = attached
@@ -4210,7 +4791,38 @@ def _screenshot_level_viewport(args, out_path: str) -> dict:
     return body
 
 
-def _refuse_blank_frame(body: dict, file: str, allow_blank: bool) -> dict:
+_LIGHT_CLASSES = ("DirectionalLight", "SkyLight", "SkyAtmosphere", "PostProcessVolume",
+                  "ExponentialHeightFog")
+
+
+def _blank_scene_diagnosis(project: str | None) -> str | None:
+    """Count light/sky actors in the world the editor shows; say so when there are none.
+
+    A lit world with no DirectionalLight/SkyLight/SkyAtmosphere/PostProcessVolume/fog renders
+    black while unlit UI still draws (a map opened alone whose light lives in the hub/persistent
+    level). One exec call, no timers. None when the world cannot be read."""
+    code = ("import unreal, json\n"
+            "_n = {}\n"
+            f"for _c in {list(_LIGHT_CLASSES)!r}:\n"
+            "    _k = getattr(unreal, _c, None)\n"
+            "    _n[_c] = len(unreal.GameplayStatics.get_all_actors_of_class("
+            "unreal.EditorLevelLibrary.get_editor_world(), _k)) if _k else -1\n"
+            "_uap_out = json.dumps(_n)\n")
+    try:
+        raw = PythonRemoteExecClient(node_project_substr=(project or "")).eval_quiet(code)
+        counts = json.loads(raw)
+    except (AgentError, ValueError, TypeError):
+        return None
+    if not isinstance(counts, dict):
+        return None
+    shown = ", ".join(f"{k}={v}" for k, v in counts.items())
+    if all(v == 0 for v in counts.values()):
+        return ("DIAGNOSIS: map has 0 light/sky actors (" + shown + "): its light lives elsewhere. "
+                "Open its persistent/hub level instead of this map alone.")
+    return "DIAGNOSIS: light/sky actor counts: " + shown + " (the map has some, so look at the 2-window case)."
+
+
+def _refuse_blank_frame(body: dict, file: str, allow_blank: bool, project: str | None = None) -> dict:
     """A PIE capture that is all black / one flat colour is NOT a screenshot [17tm466zztw].
 
     The engine rendered that frame (an OS PrintWindow of the same window was black too), so it is
@@ -4243,6 +4855,10 @@ def _refuse_blank_frame(body: dict, file: str, allow_blank: bool) -> dict:
                      "PIE session with 2+ game windows until dynamic shadows are off "
                      "(docs/known-issues.md #50). The rejected image is kept at blank_file; "
                      "`--allow-blank` returns it anyway.")
+    diag = _blank_scene_diagnosis(project)
+    if diag:
+        body["diagnosis"] = diag
+        body["error"] += " " + diag
     return body
 
 
@@ -4283,6 +4899,10 @@ def _screenshot(args) -> int:
         # relative to ITS OWN: a relative path is checked in the wrong place and reads as "no
         # frame rendered" (ClickUp 17tm466ft2k, Prom report). Always hand the engine an absolute path.
         args.file = _screenshot_out_path(args.file, args.project, getattr(args, "agent", None))
+        imaging.set_png_mode(bool(getattr(args, "png", False)))
+        final_file = imaging.resolve_target(args.file, imaging.PNG_MODE)
+        # The engine writes a PNG; it is encoded to JPEG here once the frame is judged non-blank.
+        args.file = imaging.raw_png_path(final_file) if imaging.is_jpeg_path(final_file) else final_file
         head_info = None
         if getattr(args, "head_at", None) or getattr(args, "head", False):
             head_info = _screenshot_head(args)
@@ -4315,7 +4935,10 @@ def _screenshot(args) -> int:
                 time.sleep(0.25)
             body = _screenshot_body(args.file, os.path.exists(args.file))
             if body.get("exists"):
-                body = _refuse_blank_frame(body, args.file, bool(getattr(args, "allow_blank", False)))
+                body = _refuse_blank_frame(body, args.file, bool(getattr(args, "allow_blank", False)), args.project)
+        if body.get("exists") and body.get("ok") and args.file != final_file:
+            body = imaging.finish_jpeg(body, args.file, final_file)
+            args.file = body["path"]
         body["caption"] = args.caption
         if head_info:
             body["head_pose"] = head_info
@@ -4377,6 +5000,31 @@ _EXEC_TRAVEL_RE = re.compile(
     r"(?i)(?:[\"'`]\s*(?:open|servertravel|clienttravel|travel)\s+\S|"
     r"\b(?:server_travel|client_travel|seamless_travel|open_level_by_soft_object_ptr)\b|"
     r"\b(?:ServerTravel|ClientTravel|SeamlessTravel|OpenLevelBySoftObjectPtr)\b)")
+
+
+# Creating a level from Python tears the current world down the same nested way load_level does.
+# 2026-12-15 an exec-file `new_level` crashed the shared editor ("World Memory Leaks: 1 leaks objects
+# and packages"), because exec-file only warned. [ClickUp 17tm467fq2x]
+_EXEC_NEW_LEVEL_RE = re.compile(
+    r"\b(new_level|new_level_from_template|new_blank_map|new_map_from_template|"
+    r"NewLevel|NewLevelFromTemplate|NewBlankMap|NewMapFromTemplate)\b")
+_NEW_LEVEL_REFUSAL_PREFIX = "refusing: this Python creates a level with"
+
+
+def _exec_new_level_refusal(code: str) -> str | None:
+    """Refusal for Python that creates a level (EditorLevelLibrary.new_level, LevelEditorSubsystem
+    .new_level / new_level_from_template ...), or None. Refused in exec-file too; only
+    --unsafe-level-load overrides."""
+    m = _EXEC_NEW_LEVEL_RE.search(code or "")
+    if not m:
+        return None
+    return (f"{_NEW_LEVEL_REFUSAL_PREFIX} `{m.group(1)}`. Creating a level from editor Python (exec "
+            "AND exec-file) tears the current world down inside a Python frame and crashed the SHARED "
+            "editor on 2026-12-15 (World Memory Leaks, ClickUp 17tm467fq2x). Open an existing map "
+            "with `uap level open <map>`, or build in a scratch map: duplicate a template map asset "
+            "into Content/Developers/_AgentScratch/<token>/ (AssetTools.duplicate_asset), "
+            "`uap level open` it, and build into that. Override only on a throwaway editor with "
+            "--unsafe-level-load. The script was NOT run.")
 
 
 def _exec_level_load_refusal(code: str) -> str | None:
@@ -4550,15 +5198,6 @@ def _exec_pie_write_refusal(code: str, client_tag: str = "", allowlisted: bool =
 # and UNavigationSystemV1::GetWorld ensures on its CDO (`!HasAnyFlags(RF_ClassDefaultObject)`,
 # NavigationSystem.h:293) -> crash report + editor incident (2026-11-23, jobs e0072e28 / 022041e5).
 # Passing a PIE world does NOT help. The no-world spelling is refused even with no PIE (always wrong).
-from unreal_agent_player.nav_guard import (
-    EXEC_NAV_ALIAS_RE as _EXEC_NAV_ALIAS_RE,
-)
-from unreal_agent_player.nav_guard import (
-    EXEC_NAV_STATIC_RE as _EXEC_NAV_STATIC_RE,
-)
-from unreal_agent_player.nav_guard import (
-    nav_refusal_message,
-)
 
 _EXEC_NAV_NOWORLD_RE = re.compile(r"\bNavigationSystemV1\s*\.\s*[A-Za-z_]\w*\s*\(\s*(?:\)|None\b|,)")
 
@@ -4604,6 +5243,26 @@ def _exec_matprop_loop_refusal(code: str) -> str | None:
             "use (e.g. MP_BASE_COLOR, MP_NORMAL), one explicit call each. The script was NOT run.")
 
 
+_EXEC_EDITOR_ONLY_RE = re.compile(
+    r"\b(EditorLevelLibrary|EditorAssetLibrary|EditorActorSubsystem|LevelEditorSubsystem|"
+    r"EditorUtilityLibrary|EditorFilterLibrary|EditorStaticMeshLibrary|UnrealEditorSubsystem)\b|"
+    r"\b(get_editor_subsystem)\s*\(\s*(?!(?:unreal\s*\.\s*)?UAP)\w")
+
+
+def _exec_editor_only_refusal(code: str) -> str | None:
+    """Refusal for editor-only Python modules aimed at a `-game` client [17tm466fbe0]. The classes
+    exist there (WITH_EDITOR is true) so a getattr guard passes, but the call dereferences editor
+    state that is absent and ends the client (EXCEPTION_ACCESS_VIOLATION in EvalString)."""
+    m = _EXEC_EDITOR_ONLY_RE.search(code or "")
+    if not m:
+        return None
+    name = m.group(1) or m.group(2)
+    return ("refusing: editor-only module `" + name + "` on a -game client crashes it "
+            "(access violation in FPythonScriptPlugin::EvalString, 17tm466fbe0). Read state with "
+            "`uap rc CallTestHelper` or the client -ABSLOG log instead; run this script on the "
+            "editor (no --instance, or --instance editor). The script was NOT run.")
+
+
 def _exec_travel_refusal(code: str) -> str | None:
     """Refusal for `open <map>` / `servertravel` console commands and their Python spellings."""
     tm = _EXEC_TRAVEL_RE.search(code or "")
@@ -4637,6 +5296,22 @@ def _net_emulation_refusal(text: str, project: str | None, *, scan: bool) -> str
     except (AgentError, json.JSONDecodeError):
         return None  # editor unreachable: nothing to crash, the real call will report that
     return _console.NET_EMULATION_REFUSAL if scan else _console.WORLD_COMMAND_REFUSAL
+
+
+def _automation_pie_refusal(text: str, project: str | None, *, scan: bool) -> str | None:
+    """Refusal for an `Automation RunTests ...` console command while PIE is live in the target
+    editor (Iris teardown crash 17tm467hhep). `scan` searches inside Python text. A standalone
+    -game target has no editor PIE, so it is never refused. Editor unreachable: not refused (the
+    real call reports that)."""
+    from unreal_agent_player.tools import console as _console
+    tgt = _RC_TARGET[0]
+    if tgt and tgt.get("role") == "game":
+        return None
+    hit = _console.AUTOMATION_SCAN_RE.search(text or "") if scan else _console.is_automation_run_command(text)
+    if not hit:
+        return None
+    in_pie, _how = _pie_state_for_lease(project)
+    return _console.AUTOMATION_PIE_REFUSAL if in_pie else None
 
 
 _LEVEL_OPEN_TIMEOUT = 180.0
@@ -4712,6 +5387,37 @@ def _level_open(args) -> dict:
     return out
 
 
+def _asset_rename_body(args) -> dict:
+    from unreal_agent_player import asset_rename as _ar
+    for label, path in (("old", args.old), ("new", args.new)):
+        if not str(path).startswith("/"):
+            raise AgentError(ErrorCode.SCHEMA_VALIDATION,
+                             f"{label} must be a /Game/... asset path, got {path!r}.")
+    client = PythonRemoteExecClient(node_project_substr=args.project,
+                                    node_instance=getattr(args, "instance", None),
+                                    agent=_agent_token(getattr(args, "agent", None)),
+                                    any_agent=getattr(args, "any_agent", False))
+    res = client.exec_python(_ar.build_rename_code(args.old, args.new))
+    lines = [o.get("output", "") for o in (res.get("output") or [])]
+    body = _ar.rename_body(_ar.parse_marker(lines))
+    if not res.get("success", True) and body.get("ok"):
+        body.update(ok=False, renamed=False, error="exec returned success=false; see output")
+    return body
+
+
+def _asset(args) -> int:
+    """`uap asset rename <old> <new>`: rename with a read-back; never ok:true on a no-op."""
+    t0 = time.monotonic()
+    try:
+        body = _asset_rename_body(args)
+    except AgentError as exc:
+        body = _err(exc)
+    _capture("asset", {k: v for k, v in vars(args).items() if k not in ("func",)}, body,
+             int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body.get("ok") else 1
+
+
 def _level(args) -> int:
     """`uap level open <map> [--discard]` / `uap level current`."""
     t0 = time.monotonic()
@@ -4747,7 +5453,8 @@ COMMON MISTAKES (don't)
   * Not done until `uap report finish` emits the HTML report. Read concrete state, not pixels.
   * Standalone `-game` clients (launch_2p_standalone.ps1) are NOT in the editor viewport: capture
     them with `uap screenshot <abs.png> --window Context_2` (or pid:<n> / a title substring);
-    `--frames 8 --interval-ms 250` saves a stamped burst as motion proof.
+    `--frames 8 --interval-ms 250` saves a stamped burst as motion proof. Read spacing from
+    frames[].offset_ms / achieved_interval_ms, NOT file mtimes (frames are encoded after capture).
   * A PASS requires a screenshot FROM THE EDITOR UNDER TEST -- `uap screenshot <abs.png>` via this
     project's uap.ps1 (it stamps the source editor). A shot of ANOTHER editor, or a manual attach
     of unknown origin, auto-FAILS the pass. And pixels aren't proof unless you read what they show
@@ -4804,11 +5511,12 @@ REPORT (a verification is NOT done until `report finish` emits the HTML report; 
   uap report assert "<label>" pass|fail "<evidence>"
   uap report note "<text>"
   uap report finish pass|fail "<summary>"   # pass w/o screenshot -> FAIL; also auto-stops PIE (--keep-pie to skip)
+    long or quoted summary: --summary-file <path>  (- = stdin)
   -> attach proof: `uap screenshot <abs.png>` (auto-attaches), or `uap report screenshot <file>`
-  -> finish does NOT open a browser by default (a new window takes the OS foreground; uap never
-     activates a window). `--open` (or UAP_REPORT_OPEN=1) opts in: then each run REPLACES the
-     window the previous report opened instead of leaving a tab behind. The path is printed
-     either way.
+  -> finish opens the report in the browser by default (a browser page is fine; uap never
+     activates a GAME or EDITOR window). Each run REPLACES the window the previous report
+     opened instead of leaving a tab behind. `--no-open` (or UAP_REPORT_NO_OPEN=1 /
+     UAP_NO_BROWSER=1) opts out. The path is printed either way.
 
 PLAY-IN-EDITOR
   uap pie start --clients 2 --net-mode standalone   N clients, each its OWN standalone game (separate
@@ -4904,6 +5612,8 @@ DRIVE + OBSERVE
   uap console <command...>        run a console command in the game world (no Python); same as
                                   `uap rc ExecuteConsoleCommand Command="<command>"`
   uap exec "<python>"             run `import unreal; ...` in the editor (escape hatch)
+                                  REFUSED on a -game --instance when it names editor-only modules
+                                  (EditorLevelLibrary, UnrealEditorSubsystem ...): they crash the client.
   uap read-ui                     dump on-screen UMG: [{text, x, y}, ...] + focused
                                   A hit means the widget EXISTS and its own visibility is on, NOT
                                   that it is drawn: a widget inside a Collapsed/Hidden parent can
@@ -4915,6 +5625,11 @@ DRIVE + OBSERVE
                                   friends / requests / party / crew screen is REFUSED unless
                                   --seeded-ids <id,id> names every fake row on screen: those
                                   buttons change a real account)
+  uap click "<label>" --index N   SEVERAL controls read <label> (stepper arrows, one button per
+                                  row): N is that control's `index` in `uap read-ui`. A plain
+                                  click on a repeated label takes the top-left one and lists
+                                  every candidate (index, x, y) in `matches`; the same y as a
+                                  row's name means the same row
   uap tab "<TabId>"               select a CommonUI tab by id (menus are tab-driven)
   uap nav up|down|left|right|accept|back   move UI focus / activate (Slate nav path)
   uap screenshot <file>           capture composited game+UMG frame (needs live PIE)
@@ -5045,6 +5760,15 @@ VR HANDS (the injected Quest controllers -- drive the REAL VR pawn's hands with 
                                        grip, trigger, aim, state, clear), never every player.
   Rig recipe (possess the VR pawn in flat PIE, camera as the head): the project's own docs.
   What this cannot be: real OpenXR input, an interaction profile, a stereo/Quest render, feel.
+  Worked example (VR pawn possessed, poses are TRACKING space, cm):
+    uap xr grip right 1 --seconds 60 --agent <tok>     # long hold first: the default is 1 s
+    uap xr pose right 30 20 100 --pitch -30 --agent <tok>
+    uap xr state --agent <tok>                         # what the injected controller answers
+    uap xr release right grip --agent <tok>
+    uap xr clear --agent <tok>
+  The buttons are separate from the pose: `xr grip|trigger`, or `rc InjectXRButton` for one raw
+  key event. A pose is InjectXRControllerPose; the plugin refuses it with XR_POSE_NO_EFFECT when
+  the XR system reports no enabled HMD. ok:true is not proof: read the hand or the game state.
 
 MOUSE (a captured viewport pins the pointer -- the POSITION is the hard part, not the click)
   uap input mouse move <x> <y>         put the agent cursor at an ABSOLUTE screen point
@@ -5073,6 +5797,7 @@ SAMPLING + LOGS (sub-second truth; a ~1s exec round-trip cannot see judder or a 
               | PlayerCameraManager
       property: dot path (CharacterMovement.Velocity) or a computed leaf
               (WorldLocation|WorldRotation|WorldScale|WorldTransform|ForwardVector|Velocity)
+              Velocity reads the physics body when the root simulates physics.
   uap sample read [--summary]          read the series (use with `sample start --no-wait`)
   uap sample start ... --name pawn --no-wait      SEVERAL series at once: name each one
   uap sample start ... --name fps  --no-wait      (no --name = one unnamed series, as before)
@@ -5226,16 +5951,16 @@ VERBS (uap help <verb>)
                                   get_game_world() too); a missing client is REFUSED, never the host
   level open <map> | level current   change/read the open level; never load_level via exec
   rc <Func> k=v ...              a plugin UFUNCTION over Remote Control
-  read-ui | click <text> | tab <id> | nav <dir>     on-screen UMG / CommonUI
+  read-ui | click <text> [--index N] | tab <id> | nav <dir>   on-screen UI
   screenshot <abs.png> [--window <client>]   3D + UI composite
   device screenshot <png> --quest|--frame
   input hold|axis|release|status|mouse              sustained / analog / mouse input
   sample start|read|stop         per-frame property series, --name for several at once
   log cursor|tail|since          editor log ring; --grep, cursor-based sweeps
   helpers | instances            project test helpers | which processes answer
-  batch "<cmd>" ... | --file f   several verbs in one process
+  batch "<cmd>" ... | --file f   many verbs in one process
   timing report [--agent X] [--since 1h]   per-agent uap time, waits, think-time gaps
-TOPICS: mistakes, coordination, machine, mouse, recipes, speed, flags, output
+TOPICS: mistakes, coordination, machine, mouse, xr, recipes, speed, flags, output
 MORE: docs/agent-testing.md, docs/capabilities.md, docs/known-issues.md
 """
 
@@ -5279,7 +6004,8 @@ _HELP_SECTIONS = {
     "viewport": ("DRIVE + OBSERVE",), "device": ("DRIVE + OBSERVE",),
     "level": ("LEVEL (",),
     "instances": ("DRIVE + OBSERVE", "FLAGS:"),
-    "input": ("SUSTAINED INPUT", "MOUSE"),
+    "input": ("SUSTAINED INPUT", "VR HANDS", "MOUSE"),
+    "xr": ("VR HANDS",),
     "mouse": ("MOUSE",),
     "sample": ("SAMPLING + LOGS",), "log": ("SAMPLING + LOGS",), "audio": ("SAMPLING + LOGS",),
     "recipes": ("RECIPES",),
@@ -5289,7 +6015,7 @@ _HELP_SECTIONS = {
 }
 _HELP_HEADS = ("COMMON MISTAKES", "PREFLIGHT", "REPORT", "PLAY-IN-EDITOR",
                "MULTI-AGENT COORDINATION", "TWO PROJECTS", "DRIVE + OBSERVE", "LEVEL (", "SUSTAINED INPUT",
-               "MOUSE", "SAMPLING + LOGS", "RECIPES", "SPEED:", "FLAGS:", "MORE:", "NEW:")
+               "VR HANDS", "MOUSE", "SAMPLING + LOGS", "RECIPES", "SPEED:", "FLAGS:", "MORE:", "NEW:")
 
 
 def _help_sections(text: str) -> dict:
@@ -5327,7 +6053,7 @@ def _help(args) -> int:
 
 
 # Editor-touching verbs auto-wait while another agent is rebuilding this editor (see main()).
-_REBUILD_GUARDED = {"status", "rc", "rc-batch", "exec", "exec-file", "pie", "level",
+_REBUILD_GUARDED = {"status", "rc", "rc-batch", "exec", "exec-file", "pie", "level", "asset",
                     "read-ui", "click", "tab", "nav", "stat", "screenshot", "viewport",
                     "input", "xr", "pawn", "actor", "sample", "log", "audio", "helpers"}
 
@@ -5357,7 +6083,7 @@ _RC_PIE_START = {"StartPIE", "StartPIEMode"}
 _RC_PIE_STOP = {"StopPIE", "StopPIEEx"}
 _RC_FOREGROUND = {"InjectKey", "InjectAxis", "InjectGamepad", "InjectMouseButton",
                   "InjectMouseMove", "SetMousePosition", "ClickMouse", "HoldKey", "HoldAxis",
-                  "InjectXRButton", "InjectXRControllerPose", "NavigateUI", "SelectTab",
+                  "InjectXRButton", "InjectXRControllerPose", "ThrowXRController", "NavigateUI", "SelectTab",
                   "PressKeySlate", "HoldKeySlate",
                   "CaptureViewportWithUI", "CaptureLevelViewport", "DumpViewportUI"}
 
@@ -5496,7 +6222,15 @@ def _lease_inner(args) -> int:
                              "teardown and fails if it does not happen), then release. Pass "
                              "--force only if you deliberately mean to hand over a live session.")}
         else:
+            # The agent that held the editor hands it back on Standalone / 1 client, whatever test
+            # layout it set. Before the release: afterwards the next agent may already be driving.
+            _net = None
+            if not _waiter_only and not args.force and _coord.holds_exclusive(
+                    proj, agent=args.agent or _coord.default_agent_id()):
+                _net = _enforce_standalone_net(proj, "lease release")
             res = _coord.release(proj, agent=args.agent)
+            if _net is not None:
+                res["play_settings"] = _net
             res["pie_live"] = live
             if not _waiter_only and res.get("ok", True):
                 res["exec_callbacks_released"] = _release_exec_callbacks(proj, args.agent)
@@ -5510,9 +6244,12 @@ def _lease_inner(args) -> int:
             # teammate's `pie start` hold belongs to); anyone else frees only its OWN hold. It was
             # project-wide for every caller, so a bystander's `lease release` -- with the editor
             # too busy to answer the PIE check -- freed the holder's machine turn mid-session.
+            # An evicted note (`lease_evicted`) means the caller's lease was already voided, so it
+            # owns no project turn: it frees only its own hold, never another agent's (a restart
+            # evicted `highlight`, whose release then freed `carryjitter`'s machine turn).
             res["machine"] = _coord.release_machine(
                 agent=res["agent"], project=proj,
-                project_wide=bool(res.get("was_exclusive") or res.get("lease_evicted")))
+                project_wide=bool(res.get("was_exclusive")))
     elif cmd == "heartbeat":
         res = _coord.heartbeat(proj, agent=args.agent, task=_task_label(args))
         # ...and the machine hold that went with the lease. A `2p` session is driven through
@@ -5634,8 +6371,11 @@ def build_parser() -> argparse.ArgumentParser:
     # this flag is how you ask for something else on purpose.
     proj.add_argument("--instance", default=os.environ.get("UAP_INSTANCE") or None,
                       help="which instance of that project: 'editor' (default), 'pid:<n>', or "
-                           "a substring of the process command line (e.g. Context_2). "
-                           "`uap instances` lists what is answering.")
+                           "the client's exact -DevAuthToolName= (e.g. Context_2; never a "
+                           "substring). A named client another agent launched is refused unless "
+                           "--any-agent. `uap instances` lists what is answering.")
+    proj.add_argument("--any-agent", dest="any_agent", action="store_true", default=False,
+                      help="let --instance <name> reach a client launched by a DIFFERENT agent.")
     # Which PIE client of a multi-client session (PlayNumberOfClients > 1). Without it every
     # verb acts on the FIRST game world, so a net client could never be driven. In-engine
     # injection: it needs no focus and never raises a window. [17tm466z4a6]
@@ -5696,6 +6436,8 @@ def build_parser() -> argparse.ArgumentParser:
     rsh = rep.add_parser("screenshot", parents=[common])
     rsh.add_argument("file", nargs="?", default=None)
     rsh.add_argument("--caption", default="")
+    rsh.add_argument("--png", action="store_true",
+                     help="keep a PNG as PNG in the report (default: re-encoded to JPEG q85)")
     rsh.add_argument("--source", default=None, metavar="device:quest:SERIAL|device:frame:HOST",
                      help="uap captures from that device itself (adb screencap / ssh) and stamps "
                           "it as the source, which counts as pass proof. Only a device spec uap "
@@ -5704,19 +6446,24 @@ def build_parser() -> argparse.ArgumentParser:
     rsh.set_defaults(func=_report_screenshot)
     rf = rep.add_parser("finish", parents=[common])
     rf.add_argument("verdict", choices=["pass", "fail"])
-    rf.add_argument("summary")
+    rf.add_argument("summary", nargs="?", default=None)
+    rf.add_argument("--summary", dest="summary_flag", default=None, metavar="TEXT",
+                    help="alias for the positional summary")
+    rf.add_argument("--summary-file", default=None, metavar="PATH",
+                    help="read the summary from a file, - for stdin (UTF-8, or a BOM-marked "
+                         "UTF-16). Use it for long or quoted text: a command line stops at "
+                         "32767 characters and shells split quotes. A project's uap.ps1 takes "
+                         "no PowerShell pipe: give it a path")
     rf.add_argument("--keep-pie", action="store_true",
                     help="do not auto-stop PIE on finish (default: stop it so a finished test "
                          "never leaves the editor stuck in Play-In-Editor)")
     rf.add_argument("--no-open", dest="no_open", action="store_true",
-                    help="never open the report (the default; kept for old callers, and it wins "
-                         "over --open). Same as UAP_REPORT_NO_OPEN=1")
+                    help="do not open the report in a browser (it wins over --open). Same as "
+                         "UAP_REPORT_NO_OPEN=1")
     rf.add_argument("--open", dest="open_report", action="store_true",
-                    help="OPT IN to showing the finished report in a browser window (same as "
-                         "UAP_REPORT_OPEN=1). Off by default because a new window takes the OS "
-                         "foreground over whatever the human is doing; the path is always "
-                         "printed. When on, the report REPLACES the window the previous one "
-                         "opened rather than piling up a tab per run")
+                    help="open the finished report in a browser window (the default; kept for old "
+                         "callers). The path is always printed. The report REPLACES the "
+                         "window the previous one opened rather than piling up a tab per run")
     rf.set_defaults(func=_report_finish)
 
     st = sub.add_parser("status", parents=[proj])
@@ -5769,12 +6516,19 @@ def build_parser() -> argparse.ArgumentParser:
                          "script guard, so Server RPCs it triggers go over the network. Python cannot be "
                          "deferred this way. exec warns (EXEC_NET_LOCAL) when plain Python runs in a "
                          "non-Standalone world, because its RPCs run locally.")
+    ex.add_argument("--shared-globals", action="store_true", default=False,
+                    help="run in the editor's ONE shared console globals dict (the old behaviour) "
+                         "instead of a private namespace per run. Use it for a script that defines "
+                         "helpers / sets config globals (AO_TEXTURE_MODE, HS_SAVE ...) in one call "
+                         "and reads them in a later call; pass it on BOTH calls. Default is isolated: "
+                         "an isolated run that reads a name only the shared dict has gets a NameError "
+                         "hint (or a WARNING for globals().get('X')) pointing here.")
     ex.set_defaults(func=_exec)
     exf = sub.add_parser("exec-file", parents=[proj])
     exf.add_argument("path")
     exf.add_argument("--unsafe-level-load", action="store_true", default=False,
-                     help="accepted for symmetry with `exec`; exec-file only WARNS about level "
-                          "swaps (builder scripts open their own map). Prefer `uap level open`.")
+                     help="accepted for symmetry with `exec`; exec-file only WARNS about load_level "
+                          "(builder scripts open their own map) but REFUSES new_level. Prefer `uap level open`.")
     exf.add_argument("--allow-pie-writes", action="store_true", default=False,
                     help="run Python that writes properties/transforms/attachments on a live PIE "
                          "world (set_editor_property, set_actor_*, k2_set_*, attach_to_*). Refused by "
@@ -5783,7 +6537,22 @@ def build_parser() -> argparse.ArgumentParser:
                     help="run even while PIE is starting/stopping. Refused by default (waits up to "
                          "$UAP_PIE_TRANSITION_WAIT, 30s): editor Python during a PIE transition "
                          "crashes the shared editor (TaskGraph RecursionGuard).")
+    exf.add_argument("--shared-globals", action="store_true", default=False,
+                    help="run in the editor's ONE shared console globals dict (the old behaviour) "
+                         "instead of a private namespace per run. Use it for a script that defines "
+                         "helpers / sets config globals (AO_TEXTURE_MODE, HS_SAVE ...) in one call "
+                         "and reads them in a later call; pass it on BOTH calls. Default is isolated: "
+                         "an isolated run that reads a name only the shared dict has gets a NameError "
+                         "hint (or a WARNING for globals().get('X')) pointing here.")
     exf.set_defaults(func=_exec_file)
+    asp = sub.add_parser("asset", help="asset operations that verify their result")
+    assub = asp.add_subparsers(dest="asset_cmd", required=True)
+    asr = assub.add_parser("rename", parents=[proj],
+                           help="rename an asset and read the state back: ok:false (never a silent "
+                                "ok:true) when the engine's CDO-reference modal auto-cancelled it")
+    asr.add_argument("old", help="/Game/... asset path to rename")
+    asr.add_argument("new", help="/Game/... asset path to rename to")
+    asr.set_defaults(func=_asset)
     lv = sub.add_parser("level", help="open / read the editor level SAFELY (never load_level from Python)")
     lvs = lv.add_subparsers(dest="level_cmd", required=True)
     lvo = lvs.add_parser("open", parents=[proj],
@@ -5863,7 +6632,18 @@ def build_parser() -> argparse.ArgumentParser:
     stt.add_argument("group", help="unit | fps | gpu | draw | rhi")
     stt.set_defaults(func=_stat)
     cl = sub.add_parser("click", parents=[proj], help="click an on-screen UMG element by its text")
-    cl.add_argument("label", help="visible text of the element to click")
+    cl.add_argument("label", nargs="?", default=None, help="visible text of the element to click")
+    cl.add_argument("--world", action="store_true",
+                    help="press a WORLD-SPACE (VR menu / kiosk) widget instead of the 2D viewport "
+                         "layer: the plugin aims its own widget-interaction laser at LABEL and "
+                         "presses it, no headset needed. In-engine only")
+    cl.add_argument("--index", type=int, default=None,
+                    help="which one when several controls read LABEL: the `index` that `read-ui` "
+                         "(or, with --world, `--world --list`) prints. Without it the first in "
+                         "screen order is clicked and the reply lists them all in `matches`")
+    cl.add_argument("--hover", action="store_true", help="with --world: aim only, do not press")
+    cl.add_argument("--list", dest="list_world", action="store_true",
+                    help="with --world: list every addressable world-space text and exit")
     cl.add_argument("--seeded-ids", dest="seeded_ids", default=None, metavar="ID,ID",
                     help="REQUIRED to click Accept / Accept all / Decline all / Remove / Block on "
                          "a social screen (friends, requests, party, crew): every fake id your "
@@ -5887,6 +6667,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "Ambiguous matches are refused with the candidates listed.")
     sc.add_argument("--frames", type=int, default=1,
                     help=f"with --window: capture N frames (1..{_MAX_FRAMES}) as motion proof")
+    sc.add_argument("--png", action="store_true",
+                    help="write a lossless PNG instead of the default JPEG (quality 85, full "
+                         "resolution). Only for pixel-exact needs: a PNG is ~10x larger and "
+                         "reports full of them filled the disk")
     sc.add_argument("--editor", action="store_true",
                     help="capture the LEVEL EDITOR viewport even while PIE runs (default with no PIE)")
     sc.add_argument("--allow-blank", dest="allow_blank", action="store_true",
@@ -5903,7 +6687,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="eye height for --head-at/--head, tracking-space cm (default 170)")
     _add_level_pose_args(sc)
     sc.add_argument("--interval-ms", dest="interval_ms", type=int, default=500,
-                    help="with --window --frames: milliseconds between frames (default 500)")
+                    help="with --window --frames: milliseconds between frame CAPTURES (default 500). "
+                         "Real spacing is frames[].offset_ms / achieved_interval_ms (warning_interval "
+                         "is set when capture is slower than asked). File mtimes are NOT the spacing: "
+                         "all frames are grabbed first, then encoded and written afterwards.")
     sc.set_defaults(func=_screenshot)
     vp = sub.add_parser("viewport", help="level editor viewport pose (same pane `screenshot` captures)")
     vps = vp.add_subparsers(dest="viewport_cmd", required=True)
@@ -6040,6 +6827,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="all three angles at once (degrees); overrides --pitch/--yaw/--roll")
     xp.add_argument("--untracked", action="store_true",
                     help="report the pose as NOT tracked (a real device then wins, if one exists)")
+    xp.add_argument("--keep-lean", action="store_true", dest="keep_lean",
+                    help="head only, opt-in: keep the X/Y of the pose on the camera even when the pawn "
+                         "does not retain roomscale (VRExpansion otherwise zeroes them, so a swing/lean "
+                         "read off the camera sees only Z). `xr clear head` switches it off")
     xp.set_defaults(func=_xr)
     xc = xrs.add_parser("clear", parents=[proj], help="drop the injected pose (default: both hands; "
                                                        "head = the HMD, all = hands + head)")
@@ -6062,6 +6853,16 @@ def build_parser() -> argparse.ArgumentParser:
     xrl.add_argument("hand", choices=["left", "right"])
     xrl.add_argument("control", choices=["grip", "trigger"])
     xrl.set_defaults(func=_xr)
+    xth = xrs.add_parser("throw", parents=[proj],
+                         help="move a hand at --vel over a few frames IN-ENGINE and release the grip on the "
+                              "last one (a real-path throw; needs `xr reach` + `xr grip --seconds 6` first)")
+    xth.add_argument("--hand", required=True, choices=["left", "right"])
+    xth.add_argument("--vel", required=True, metavar="X,Y,Z",
+                     help="hand velocity in cm/s (WORLD space by default; --tracking = the pawn's tracking space). "
+                          "A hard throw is 400-800 cm/s")
+    xth.add_argument("--frames", type=int, default=8, help="motion frames before the release (default 8, min 2)")
+    xth.add_argument("--tracking", action="store_true", help="--vel is in tracking space, not world space")
+    xth.set_defaults(func=_xr)
     xre = xrs.add_parser("reach", parents=[proj],
                          help="pose a hand so its GRAB SPHERE sits on an item (then `xr grip`); "
                               "returns the distance hand->target")
@@ -6097,11 +6898,12 @@ def build_parser() -> argparse.ArgumentParser:
     dvsh = dvs.add_parser("screenshot", parents=[proj],
                           help="capture the device screen itself, stamp source=device:..., attach "
                                "to the report; counts as pass proof")
-    dvsh.add_argument("file", help="absolute .png path to write")
+    dvsh.add_argument("file", help="absolute image path to write (.png is saved as .jpg unless --png)")
     dvsh.add_argument("--quest", default=None, metavar="SERIAL", help="adb serial (adb exec-out screencap)")
     dvsh.add_argument("--frame", default=None, metavar="HOST",
                       help="ssh host of the Steam Frame (grim; override with $UAP_FRAME_SHOT_CMD)")
     dvsh.add_argument("--caption", default="")
+    dvsh.add_argument("--png", action="store_true", help="write a lossless PNG instead of JPEG q85")
     dvsh.set_defaults(func=_device)
     gm = sub.add_parser("game", help="control a standalone -game client (needs --instance)")
     gms = gm.add_subparsers(dest="game_cmd", required=True)
@@ -6176,7 +6978,7 @@ def build_parser() -> argparse.ArgumentParser:
                                     "or PlayerPawn / PlayerController / PlayerCameraManager")
     sst.add_argument("property", help="dot path, e.g. CharacterMovement.Velocity, or a computed "
                                       "leaf: WorldLocation|WorldRotation|WorldScale|"
-                                      "WorldTransform|ForwardVector|Velocity")
+                                      "WorldTransform|ForwardVector|Velocity (physics body when simulating)")
     sst.add_argument("--seconds", type=float, default=2.0)
     sst.add_argument("--max-samples", dest="max_samples", type=int, default=5000)
     sst.add_argument("--no-wait", dest="no_wait", action="store_true",
@@ -6501,7 +7303,7 @@ def _batch(args) -> int:
 
         def _work(argv=argv, box=box):
             try:
-                box["code"] = _batch_run_step(parser.parse_args(_glue_negative_vectors(list(argv))))
+                box["code"] = _batch_run_step(_parse_argv(parser, _glue_negative_vectors(list(argv))))
             except SystemExit as exc:        # argparse refused the step's own arguments
                 box["code"] = int(exc.code or 2)
             except Exception as exc:         # a bad step must not kill the whole batch
@@ -6806,8 +7608,8 @@ def main(argv: list[str] | None = None) -> int:
     args = None
     rc = 1
     try:
-        args = build_parser().parse_args(
-            _glue_negative_vectors(list(sys.argv[1:] if argv is None else argv)))
+        args = _parse_argv(build_parser(), _glue_negative_vectors(
+            list(sys.argv[1:] if argv is None else argv)))
         rc = _run_parsed(args)
         return rc
     except SystemExit as exc:
@@ -6827,7 +7629,9 @@ def _run_parsed(args) -> int:
     if cmd in _INSTANCE_RC_CMDS and (getattr(args, "instance", None) or "").strip().lower() \
             not in ("", "editor"):
         try:
-            _INSTANCE_TARGET[0] = _resolve_instance_target(args.instance, getattr(args, "project", None))
+            _INSTANCE_TARGET[0] = _resolve_instance_target(
+                args.instance, getattr(args, "project", None),
+                _agent_token(getattr(args, "agent", None)), getattr(args, "any_agent", False))
         except AgentError as exc:
             _emit(_err(exc))
             return 1
@@ -7128,6 +7932,8 @@ def _reaper_pie_stop(project: str) -> dict:
 
 _coord._pie_session_probe = _reaper_pie_probe
 _coord._pie_stopper = _reaper_pie_stop
+_coord._net_normaliser = lambda project: _enforce_standalone_net(project or None,
+                                                                 "lease expired")
 
 
 def _note_pie_started(project: str | None, agent: str | None, requested_at: float,
@@ -7244,7 +8050,9 @@ def _run_under_machine_lock(args, cmd: str | None, project: str, *,
         tracked = cmd in _REBUILD_GUARDED
         if tracked:
             try:
-                _coord.begin_call(project, _machine_reason(args, cmd))
+                _coord.begin_call(project, _machine_reason(args, cmd),
+                                  agent=getattr(args, "agent", None)
+                                  or os.environ.get("UAP_AGENT_ID") or _coord.default_agent_id())
             except Exception:
                 tracked = False
     requested_at = _coord._now()

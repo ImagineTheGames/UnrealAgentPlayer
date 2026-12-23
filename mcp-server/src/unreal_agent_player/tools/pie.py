@@ -56,14 +56,20 @@ async def pie_start(
         raise AgentError(
             ErrorCode.SCHEMA_VALIDATION, f"Unknown PIE mode: {mode}", recoverable=False
         )
+    if map_path:
+        raise AgentError(
+            ErrorCode.SCHEMA_VALIDATION,
+            "pie_start no longer loads a map: load_map from editor Python runs the map load nested "
+            "inside a live Python frame and has crashed the shared editor. Open the map first with "
+            "`uap level open <map>`, then call pie_start without map_path.",
+            recoverable=False,
+        )
     # PIE (and PlayInNewWindow, a game window of its own) needs the machine-wide lock, held for the
     # session, exactly like the CLI's `pie start`. Refused, not queued: see tools/machine.py.
     grant, refusal = _machine.take_sticky("pie:start")
     if refusal is not None:
         return refusal
     lines = ["import unreal"]
-    if map_path:
-        lines.append(f"unreal.EditorLoadingAndSavingUtils.load_map('{map_path}')")
     if start_location:
         sx, sy, sz = start_location
         lines.append(
@@ -150,21 +156,30 @@ async def pie_stop(*, rc: RemoteControlClient, py_exec: Any,
     return out
 
 
+def _pause_code(paused: bool) -> str:
+    """Pause/resume probe. Runs inside a function so the world wrapper is a local that dies on
+    return, never a global in the shared remote-exec namespace (a stale world global crashed the
+    editor on level teardown, ClickUp 17tm467hj4r)."""
+    return (
+        "import unreal\n"
+        "def _uap_pause():\n"
+        "    w = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_game_world()\n"
+        "    if w:\n"
+        f"        unreal.GameplayStatics.set_game_paused(w, {paused!r})\n"
+        "_uap_pause()\n"
+        "del _uap_pause"
+    )
+
+
 async def pie_pause(*, rc: RemoteControlClient, py_exec: Any) -> dict[str, Any]:
     py_exec.exec_python(
-        "import unreal\n"
-        "w = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_game_world()\n"
-        "if w:\n"
-        "    unreal.GameplayStatics.set_game_paused(w, True)"
+        _pause_code(True)
     )
     return {"ok": True, "phase": await _get_phase(rc)}
 
 
 async def pie_resume(*, rc: RemoteControlClient, py_exec: Any) -> dict[str, Any]:
     py_exec.exec_python(
-        "import unreal\n"
-        "w = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_game_world()\n"
-        "if w:\n"
-        "    unreal.GameplayStatics.set_game_paused(w, False)"
+        _pause_code(False)
     )
     return {"ok": True, "phase": await _get_phase(rc)}

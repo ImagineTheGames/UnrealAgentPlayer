@@ -197,3 +197,51 @@ def test_look_at_sets_the_head_before_the_capture(monkeypatch, capsys, tmp_path)
     assert pose["Hand"] == "Head" and pose["Position"]["Z"] == 170.0
     assert pose["Orientation"]["Pitch"] == -12.5 and pose["Orientation"]["Yaw"] == 30.0
     assert _out(capsys)["head_pose"]["looking_at"] == "SORocketItem_6"
+
+
+# --- reach: lagging and non-following hands (17tm467gg38) ---------------------------------
+
+class _LagHand(_FakeHand):
+    """The hand reaches only half the way to the injected pose per probe, as a hand-follow lag does."""
+
+    def __init__(self, target, offset=(8.0, 0.0, 7.0)):
+        super().__init__(target, offset)
+        self.cmd = [0.0, 0.0, 0.0]
+        self.live = [0.0, 0.0, 0.0]
+
+    def probe(self, *_a, **_k):
+        self.live = [l + (c - l) * 0.5 for l, c in zip(self.live, self.cmd)]
+        self.pose = self.live
+        return super().probe()
+
+
+def test_reach_converges_with_a_lagging_hand_without_winding_up(monkeypatch, capsys):
+    hand = _LagHand([100.0, -20.0, 95.0])
+    sent = []
+
+    def fake(func, params, project=None):
+        p = params["Position"]
+        hand.cmd = [p["X"], p["Y"], p["Z"]]
+        sent.append(hand.cmd)
+        return True
+
+    monkeypatch.setattr(cli, "_rc_call", fake)
+    monkeypatch.setattr(cli, "_exec_probe", lambda code, args: hand.probe())
+    assert cli.main(["xr", "reach", "right", "SOHubPromSmokeMachine_1.PressButton"]) == 0
+    body = _out(capsys)
+    assert body["reached"] is True
+    # The commanded pose lands on the exact answer (target minus the hand offset): no overshoot.
+    assert all(abs(c - e) < 2.0 for c, e in zip(sent[-1], [92.0, -20.0, 88.0]))
+
+
+def test_reach_stops_early_and_says_so_when_the_hand_ignores_the_pose(monkeypatch, capsys):
+    hand = _FakeHand([100.0, 0.0, 95.0])
+    _reach_wire(monkeypatch, hand)
+    frozen = hand.probe()
+    monkeypatch.setattr(cli, "_exec_probe", lambda c, a: dict(frozen))
+    assert cli.main(["xr", "reach", "right", "Btn", "--iterations", "12"]) == 1
+    body = _out(capsys)
+    assert body["ok"] is False and body["iterations"] == 2
+    assert "not following" in body["error"]
+    # No wound-up pose is reported: it is the starting pose again.
+    assert body["pose"] == [0.0, 0.0, 0.0]

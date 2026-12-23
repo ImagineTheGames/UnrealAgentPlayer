@@ -230,7 +230,7 @@ def _finish(capsys, verdict="pass"):
 def test_window_shot_is_stamped_attached_and_passes_the_gate(capsys, tmp_path, stub_os):
     _start(capsys)
     f = str(tmp_path / "b.png")
-    rc, body = _run(capsys, ["screenshot", f, "--window", "Context_2", "--caption", "mouth open",
+    rc, body = _run(capsys, ["screenshot", f, "--png", "--window", "Context_2", "--caption", "mouth open",
                              "--agent", "shot-agent"])
     assert rc == 0 and body["ok"], body
     assert body["provenance"] == "SchoolsOut"
@@ -254,7 +254,7 @@ def test_window_shot_is_stamped_attached_and_passes_the_gate(capsys, tmp_path, s
 def test_window_burst_saves_n_stamped_frames_and_reports_motion(capsys, tmp_path, stub_os):
     _start(capsys)
     f = str(tmp_path / "talk.png")
-    rc, body = _run(capsys, ["screenshot", f, "--window", "pid:100", "--frames", "3",
+    rc, body = _run(capsys, ["screenshot", f, "--png", "--window", "pid:100", "--frames", "3",
                              "--interval-ms", "0", "--agent", "shot-agent"])
     assert rc == 0 and body["ok"], body
     paths = [fr["path"] for fr in body["frames"]]
@@ -352,7 +352,7 @@ def test_tokenless_capture_does_not_attach_to_an_owned_report(capsys, tmp_path, 
                                                               monkeypatch):
     monkeypatch.delenv("UAP_AGENT_ID", raising=False)
     _start(capsys, agent="someone-else")
-    rc, body = _run(capsys, ["screenshot", str(tmp_path / "t.png"), "--window", "Context_2"])
+    rc, body = _run(capsys, ["screenshot", str(tmp_path / "t.png"), "--png", "--window", "Context_2"])
     assert rc == 0 and "no --agent token" in body["report"]
     assert (tmp_path / "t.png").exists()
 
@@ -383,3 +383,40 @@ def test_select_refuses_a_title_that_names_several_pie_windows_of_one_process():
         wc.select(_pie_desktop(), "NetMode")
     assert "ambiguous" in str(ei.value)
     assert {c.hwnd for c in ei.value.candidates} == {9000, 9001, 9002}
+
+
+def _fake_clock(monkeypatch, capture_cost_s):
+    """Virtual clock: sleep advances it, each capture costs capture_cost_s. No real waiting."""
+    import types
+    clock = [1000.0]
+    fake = types.SimpleNamespace(**{k: getattr(cli.time, k) for k in dir(cli.time)
+                                    if not k.startswith("__")})
+    fake.monotonic = lambda: clock[0]
+    fake.sleep = lambda s: clock.__setitem__(0, clock[0] + max(0.0, s))
+    monkeypatch.setattr(cli, "time", fake)
+    real_capture = wc.capture_bgra
+
+    def slow_capture(hwnd):
+        clock[0] += capture_cost_s
+        return real_capture(hwnd)
+    monkeypatch.setattr(wc, "capture_bgra", slow_capture)
+
+
+def test_burst_offsets_honour_interval_when_capture_is_fast(capsys, tmp_path, stub_os, monkeypatch):
+    _fake_clock(monkeypatch, capture_cost_s=0.02)
+    rc, body = _run(capsys, ["screenshot", str(tmp_path / "b.png"), "--window", "Context_1",
+                             "--frames", "6", "--interval-ms", "100"])
+    assert rc == 0, body
+    offs = [f["offset_ms"] for f in body["frames"]]
+    assert all(abs(o - i * 100) <= 1 for i, o in enumerate(offs)), offs
+    assert body["requested_interval_ms"] == 100 and 99 <= body["achieved_interval_ms"] <= 101
+    assert "warning_interval" not in body
+
+
+def test_burst_warns_when_capture_is_slower_than_interval(capsys, tmp_path, stub_os, monkeypatch):
+    _fake_clock(monkeypatch, capture_cost_s=0.8)
+    rc, body = _run(capsys, ["screenshot", str(tmp_path / "s.png"), "--window", "Context_1",
+                             "--frames", "4", "--interval-ms", "100"])
+    assert rc == 0, body
+    assert 799 <= body["achieved_interval_ms"] <= 801
+    assert "ms > requested 100 ms" in body["warning_interval"]

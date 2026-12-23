@@ -13,76 +13,10 @@ import time
 
 import pytest
 
+from tests._rebuild_fakes import FakeRestart, P, _state
 from unreal_agent_player import cli
 from unreal_agent_player import coordination as coord
 from unreal_agent_player import rebuild_broker as rb
-
-P = "BrokerProj"
-
-
-class Clock:
-    def __init__(self, t: float = 1_000_000.0):
-        self.t = t
-
-    def now(self) -> float:
-        return self.t
-
-    def sleep(self, s: float) -> None:
-        self.t += max(float(s), 0.01)
-
-
-@pytest.fixture
-def clock(monkeypatch):
-    c = Clock()
-    monkeypatch.setattr(rb, "_now", c.now)
-    monkeypatch.setattr(rb, "_sleep", c.sleep)
-    monkeypatch.setattr(rb, "SERVE_POLL", 60.0)      # fewer fake-clock iterations, same logic
-    return c
-
-
-@pytest.fixture
-def proj_root(tmp_path, monkeypatch):
-    """A project root with a Restart-Editor.ps1, pinned like uap.ps1 pins it."""
-    root = tmp_path / "Proj"
-    (root / "Saved" / "Logs").mkdir(parents=True)
-    (root / "Restart-Editor.ps1").write_text("# never run by these tests\n", encoding="utf-8")
-    monkeypatch.setenv("UAP_UPROJECT", str(root / "BrokerProj.uproject"))
-    monkeypatch.delenv("UAP_REBUILD_COMMAND", raising=False)
-    monkeypatch.delenv("UAP_REBUILD_WINDOW", raising=False)
-    monkeypatch.delenv("UAP_REBUILD_RETRY", raising=False)
-    return root
-
-
-@pytest.fixture
-def spawns(monkeypatch):
-    calls = []
-    monkeypatch.setattr(rb, "spawn_runner", lambda project: calls.append(project) or 4242)
-    return calls
-
-
-class FakeRestart:
-    """The mocked restart: returns the scripted exit codes in order (last one repeats) and can run
-    a hook mid-run (to file a request while a rebuild is running)."""
-
-    def __init__(self, clock: Clock, codes=(0,), duration: float = 90.0, during=None):
-        self.clock, self.codes, self.duration, self.during = clock, list(codes), duration, during
-        self.calls = []
-
-    def __call__(self, cmd, env, log, heartbeat):
-        self.calls.append({"cmd": cmd, "env": env, "at": self.clock.t, "log": str(log)})
-        heartbeat()
-        if self.during:
-            hook, self.during = self.during, None
-            self.clock.t += 1          # the late request arrives a moment after the run started
-            hook()
-        self.clock.t += self.duration
-        code = self.codes[min(len(self.calls) - 1, len(self.codes) - 1)]
-        return code
-
-
-def _state():
-    return json.loads(rb._state_path(P).read_text(encoding="utf-8"))
-
 
 # --- request -------------------------------------------------------------------------------
 
@@ -535,3 +469,66 @@ def test_cli_cancel(proj_root, spawns, capsys, clock):
     body = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert body["restart_skipped"] is True
     assert cli.main(["rebuild", "cancel", "--project", P, "--agent", "cli-c"]) == 1
+
+
+# --- a dead runner's run is reaped, its lease freed, pending requests get a fresh runner ------
+
+def test_status_reaps_dead_runner_run_and_restarts_pending(proj_root, spawns, clock, monkeypatch):
+    """2026-12-20: runner pid 80404 died mid-run (log stopped waiting on an editor lease). Its run
+    stayed `running` forever, an older run stayed `running` too, the rebuild-<pid> lease showed
+    STILL HELD, and two pending requests sat unserved because only request/wait ever spawned a
+    runner and nobody called either. status now heals all of it."""
+    dead = 999_999_999
+    log = rb.logs_dir() / "BrokerProj-dead.log"
+    log.write_text(f"[Restart-Editor] The rebuild lease (rebuild-{dead}) is STILL HELD\n",
+                   encoding="utf-8")
+    rb.request(P, agent="a1", task="x")
+    released = []
+    monkeypatch.setattr(coord, "release", lambda proj, agent=None: released.append(agent) or {})
+    with rb._locked(P):
+        st = rb._load(P)
+        st["runner"] = {"pid": dead, "state": "running", "run_id": "r2",
+                        "heartbeat_at": clock.t - 1000}
+        st["runs"] = [{"id": "r1", "result": "running", "log": str(log), "batch": []},
+                      {"id": "r2", "result": "running", "log": str(log), "batch": []}]
+        rb._save(P, st)
+    spawns.clear()
+    res = rb.status(P)
+    assert res["reaped"]["runs"] == ["r1", "r2"]
+    assert released == [f"rebuild-{dead}"]
+    assert spawns == [P] and res["runner_started"] is True
+    st = _state()
+    assert [r["result"] for r in st["runs"]] == ["failed", "failed"]
+    assert "runner process died" in st["runs"][0]["error"]
+    assert [q["served_by"] for q in st["requests"]] == [None]       # still pending: re-served
+
+
+def test_status_leaves_a_live_runners_run_alone(proj_root, spawns, clock):
+    rb.request(P, agent="a1", task="x")
+    with rb._locked(P):
+        st = rb._load(P)
+        st["runner"] = {"pid": os.getpid(), "state": "running", "run_id": "r1",
+                        "heartbeat_at": clock.t}
+        st["runs"] = [{"id": "r1", "result": "running", "log": None, "batch": []}]
+        rb._save(P, st)
+    spawns.clear()
+    res = rb.status(P)
+    assert "reaped" not in res and spawns == []
+    assert _state()["runs"][0]["result"] == "running"
+
+
+def test_status_reaps_orphan_runs_even_when_a_new_runner_is_alive(proj_root, spawns, clock):
+    """2026-12-20 01:33: a late request spawned a new runner before anyone reaped; the two runs
+    of the dead runner stayed `running` next to the live runner's own run."""
+    rb.request(P, agent="a1", task="x")
+    with rb._locked(P):
+        st = rb._load(P)
+        st["runner"] = {"pid": os.getpid(), "state": "running", "run_id": "r3",
+                        "heartbeat_at": clock.t}
+        st["runs"] = [{"id": i, "result": "running", "log": None, "batch": []}
+                      for i in ("r1", "r2", "r3")]
+        rb._save(P, st)
+    res = rb.status(P)
+    assert res["reaped"]["runs"] == ["r1", "r2"]
+    assert [r["result"] for r in _state()["runs"]] == ["failed", "failed", "running"]
+    assert _state()["runner"]["pid"] == os.getpid()

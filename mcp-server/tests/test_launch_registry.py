@@ -53,7 +53,15 @@ def test_unwritable_dir_is_harmless(tmp_path):
 
 
 def test_non_windows_noop(tmp_path, monkeypatch):
-    monkeypatch.setattr(reg.os, "name", "posix")
+    # Swap the module-level `os` for a proxy. Patching reg.os.name would patch the global os
+    # module, flip pathlib to PosixPath and break pytest tmp_path/basetemp (INTERNALERROR).
+    class _PosixOs:
+        name = "posix"
+
+        def __getattr__(self, attr):
+            return getattr(os, attr)
+
+    monkeypatch.setattr(reg, "os", _PosixOs())
     assert reg.register_launch(5, directory=tmp_path) is None
     assert list(tmp_path.iterdir()) == []
 

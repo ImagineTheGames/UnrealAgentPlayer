@@ -3,6 +3,7 @@
 #include "UnrealAgentPlayerRuntimeModule.h"
 #include "AgentActivity.h"
 #include "AgentInput.h"
+#include "AgentWorldWidget.h"
 #include "AgentLogCapture.h"
 #include "AgentHelperDiscovery.h"
 #include "AgentSampler.h"
@@ -210,6 +211,12 @@ FString UUAPAgentRuntimeSubsystem::ClickMouse(EAgentMouseButton Button, FString 
     return FAgentInput::ForEachClientJson(Client, [&]() { return FAgentInput::ClickMouseJson(Button, X, Y); });
 }
 
+FString UUAPAgentRuntimeSubsystem::ClickWorldWidget(FString Label, FString Index, FString Action, FString Client)
+{
+    UAP_ACTIVITY(TEXT("click-world"), Label);
+    return FAgentInput::ForEachClientJson(Client, [&]() { return FAgentWorldWidget::ClickJson(Label, Index, Action); });
+}
+
 bool UUAPAgentRuntimeSubsystem::InjectAxis(FString AxisName, float Value, FString SlateUser, FString Client)
 {
     UAP_ACTIVITY(TEXT("input axis"), AxisName);
@@ -347,6 +354,15 @@ bool UUAPAgentRuntimeSubsystem::ClearXRControllerOverride(EAgentXRHand Hand, FSt
     FAgentMotionController* MC = Rtm ? Rtm->GetMotionController() : nullptr;
     if (!MC) { return false; }
     return MC->ClearPose(Client, Hand);
+}
+
+FString UUAPAgentRuntimeSubsystem::ThrowXRController(EAgentXRHand Hand, FVector Velocity, int32 Frames, bool bWorldSpace, FString Client)
+{
+    UAP_ACTIVITY(TEXT("input xr-throw"), FString());
+    FUnrealAgentPlayerRuntimeModule* Rtm = FUnrealAgentPlayerRuntimeModule::Get();
+    FAgentMotionController* MC = Rtm ? Rtm->GetMotionController() : nullptr;
+    if (!MC) { return TEXT("{\"ok\":false,\"status\":\"refused\",\"error\":\"agent motion controller not registered\"}"); }
+    return MC->ThrowJson(Client, Hand, Velocity, Frames, bWorldSpace);
 }
 
 FString UUAPAgentRuntimeSubsystem::SetXRAimEmulation(bool bEnabled, FVector GripToAimLocation, FRotator GripToAimRotation, FString Client)

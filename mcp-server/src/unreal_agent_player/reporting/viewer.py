@@ -60,13 +60,13 @@ def env_no_open() -> bool:
 
 
 def env_open() -> bool:
-    """True when the environment OPTS IN to opening the report (`UAP_REPORT_OPEN=1`).
+    """True when the report should be opened (the default).
 
-    Opening is OFF by default: a new browser window takes the OS foreground, over whatever the
-    human at this machine is doing, and uap never brings a window to the front (owner rule
-    2026-11-11). The report path is always printed; the human opens it when they want to.
+    Opening a report in the browser is fine (owner 2026-12-15: only real OS input and raising
+    or focusing GAME/EDITOR windows are banned). Opt out with `UAP_REPORT_NO_OPEN=1` or
+    `UAP_NO_BROWSER=1` (see `env_no_open`). `UAP_REPORT_OPEN=1` is still accepted.
     """
-    return _env_flag("UAP_REPORT_OPEN")
+    return not env_no_open()
 
 
 def _open_timeout() -> float:
@@ -262,8 +262,8 @@ def open_report(html_path: Any, *, no_open: bool | None = None,
         open_ = env_open()
     if not open_:
         return {"opened": False, "mode": "none", "reason": "not-requested",
-                "note": "reports are not opened by default (a new window takes the foreground); "
-                        "pass --open or set UAP_REPORT_OPEN=1 to open one"}
+                "note": "report opening is off; unset UAP_REPORT_NO_OPEN / UAP_NO_BROWSER "
+                        "or pass --open to open it"}
 
     url = Path(html_path).as_uri()
     exe = find_app_browser()

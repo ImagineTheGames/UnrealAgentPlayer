@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 
+from unreal_agent_player import client_shutdown as _shutdown
 from unreal_agent_player import coordination as _coord
 from unreal_agent_player import launch_registry as _reg
 from unreal_agent_player import steam_session as _steam_session
@@ -46,6 +47,11 @@ def project_launch_args() -> list[str]:
 def _project_dir() -> str:
     uproject = os.environ.get("UAP_UPROJECT", r"E:\ImagineGames\SchoolsOutVR\SchoolsOut.uproject")
     return os.path.dirname(uproject)
+
+
+def client_logs_dir() -> str:
+    """Saved/Logs of the project: where a uap-launched client writes its SchoolsOut_<n>.log."""
+    return os.path.join(_project_dir(), "Saved", "Logs")
 
 
 def project_preflight() -> list[str]:
@@ -95,15 +101,16 @@ def _no_activate_kwargs() -> dict:
     """Popen kwargs that start the child window minimised WITHOUT activating it.
 
     A new game window normally takes the foreground, over whatever the human at this machine is
-    doing. STARTF_USESHOWWINDOW + SW_SHOWMINNOACTIVE (7) is the process-wide default for the
-    first ShowWindow the child makes, so its window opens in the taskbar instead. Owner rule
+    doing. STARTF_USESHOWWINDOW + SW_SHOWNOACTIVATE (4) is the process-wide default for the
+    first ShowWindow the child makes, so its window opens unminimised behind the others (window
+    capture refuses a minimised window) without taking focus. Owner rule
     2026-11-11: uap never brings a window to the front. Windows only; elsewhere no kwargs.
     """
     if os.name != "nt":
         return {}
     info = subprocess.STARTUPINFO()
     info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    info.wShowWindow = 7   # SW_SHOWMINNOACTIVE
+    info.wShowWindow = 4   # SW_SHOWNOACTIVATE
     return {"startupinfo": info}
 
 
@@ -238,12 +245,22 @@ async def game_stop(
 ) -> dict[str, Any]:
     if registry.get(instance_id) is None:
         return error_response(ErrorCode.INSTANCE_NOT_FOUND, f"Unknown instance {instance_id!r}.")
+    info = registry.get(instance_id) or {}
     proc = _PROCS.pop(instance_id, None)
+    notes: list[str] = []
     if proc:
+        # 17tm467bnqy: terminating a client mid seamless travel or mid its own shutdown crashes it
+        # (WorldPartitionSubsystem destroyed while initialised). Wait on its log markers first.
+        notes = await _shutdown.settle_before_stop(
+            _shutdown.find_client_log(info.get("port"), client_logs_dir()),
+            lambda: proc.poll() is None)
         try:
             proc.terminate()
         except Exception:
             pass
     _reg.unregister_launch(_REG_FILES.pop(instance_id, None))
     registry.remove(instance_id)
-    return ok_response({"stopped": instance_id})
+    out: dict[str, Any] = {"stopped": instance_id}
+    if notes:
+        out["notes"] = notes
+    return ok_response(out)

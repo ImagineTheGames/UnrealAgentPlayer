@@ -255,6 +255,34 @@ def test_the_project_lease_holder_releasing_still_frees_the_projects_hold(monkey
     assert _holder() is None
 
 
+def test_an_evicted_agents_release_never_frees_another_agents_machine_hold(monkeypatch, capsys):
+    """`highlight` was evicted by an editor restart; its `lease release` carried a `lease_evicted`
+    note and used to free `carryjitter`'s machine hold on the same project mid two-client run.
+    The release must check the holder: an evicted caller frees only its own hold."""
+    def unreachable(project):
+        raise AgentError(ErrorCode.UE_UNREACHABLE, "editor busy")
+
+    def note_eviction():
+        state = co._load("SchoolsOut")
+        state.setdefault("evicted", {})["highlight"] = {"reason": "editor_not_running"}
+        co._save("SchoolsOut", state)
+
+    _stub_rc(monkeypatch, {"IsPIEInProgress": unreachable, "IsInPIE": unreachable})
+    co.acquire_machine("SchoolsOut", reason="pie:start", agent="carryjitter", pid=0, wait=0)
+    note_eviction()
+    assert cli.main(["lease", "release", "--agent", "highlight", "--project", "SchoolsOut"]) == 0
+    out = _out(capsys)
+    assert out.get("lease_evicted"), "test must exercise the evicted-note path"
+    assert out["machine"]["released"] is False
+    assert _holder()["agent"] == "carryjitter"
+    # ...and the evicted agent still frees a hold that IS its own.
+    co.release_machine(force=True)
+    co.acquire_machine("SchoolsOut", reason="pie:start", agent="highlight", pid=0, wait=0)
+    note_eviction()
+    assert cli.main(["lease", "release", "--agent", "highlight", "--project", "SchoolsOut"]) == 0
+    assert _holder() is None
+
+
 # --- suspect 3: eviction / release crossing projects through an agent-name match --------------
 
 def test_a_pie_stop_in_one_project_never_frees_the_other_projects_hold(monkeypatch, capsys):
