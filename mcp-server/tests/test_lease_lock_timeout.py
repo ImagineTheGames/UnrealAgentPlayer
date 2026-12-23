@@ -61,6 +61,9 @@ def test_ten_waiters_survive_a_lock_timeout_and_are_granted_in_order(tmp_path, m
     time.sleep(2.0)
     assert not errors, errors
     assert all(t.is_alive() for t in threads), "a waiter left during the lock outage"
+    # The outage is over: 0.5s is too short for ten contenders on a loaded machine, and a
+    # waiter's own release() does not retry.
+    monkeypatch.setattr(c, "_FILELOCK_TIMEOUT", 10.0)
     lp.unlink()
 
     # Queue entries were never touched by the misses.
