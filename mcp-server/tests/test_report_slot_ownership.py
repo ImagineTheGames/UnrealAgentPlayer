@@ -270,3 +270,48 @@ def test_a_legacy_bare_path_pointer_is_still_understood(capsys):
     rec = sess.get_active_owner()
     assert rec["run_dir"] == first["run_dir"] and rec["agent"] is None
     assert cli.main(["report", "note", "still works"]) == 0
+
+
+@pytest.mark.parametrize("token_via", ["flag", "env"])
+def test_exec_and_screenshot_by_a_non_owner_add_nothing_to_the_open_report(
+        capsys, monkeypatch, tmp_path, token_via):
+    """17tm466ka6j, through the real verbs: janitor's `exec` / `screenshot` landed in grip's open
+    report although every call passed --agent. The owner's same calls are recorded, so an empty
+    foreign capture is not just capture being broken."""
+
+    class _FakeExec:
+        def __init__(self, **kw):
+            pass
+
+        def exec_python(self, code):
+            return {"success": True, "result": "ok", "output": []}
+
+    def _fake_capture_viewport(func, params, project=None, why=""):
+        Path(params["Filename"]).write_bytes(PNG)
+        return True
+
+    monkeypatch.setattr(cli, "PythonRemoteExecClient", _FakeExec)
+    monkeypatch.setattr(cli, "_rc_call", lambda func, params, project=None: True)   # IsInPIE
+    monkeypatch.setattr(cli, "_rc_require", _fake_capture_viewport)
+    monkeypatch.setattr(cli, "_refuse_blank_frame", lambda body, *a, **k: body)
+    monkeypatch.setattr(cli, "_exec_project_name", lambda project=None: "Proj")
+
+    def _run(agent, shot):
+        extra = ["--agent", agent]
+        if token_via == "env":
+            monkeypatch.setenv("UAP_AGENT_ID", agent)
+            extra = []
+        for argv in (["exec", "x = 1"], ["screenshot", str(tmp_path / shot), "--png"]):
+            assert cli.main([*argv, *extra]) == 0, capsys.readouterr().out
+            capsys.readouterr()
+
+    run = _start(capsys, "grip transfer", "--agent", "grip")
+    _run("janitor", "foreign.png")          # janitor has no report of its own
+    data = _data(run["run_dir"])
+    assert data["timeline"] == [] and data["screenshots"] == []
+    assert list((Path(run["run_dir"]) / "screenshots").iterdir()) == []
+
+    _run("grip", "mine.png")
+    data = _data(run["run_dir"])
+    assert [t["tool"] for t in data["timeline"]] == ["exec", "screenshot"]
+    assert len(data["screenshots"]) == 1
