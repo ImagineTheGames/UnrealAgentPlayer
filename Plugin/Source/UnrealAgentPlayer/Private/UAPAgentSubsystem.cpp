@@ -122,6 +122,45 @@ void UUAPAgentSubsystem::Deinitialize()
     Super::Deinitialize();
 }
 
+// Put the overlay's current lines on screen NOW. Remote exec holds the game thread for the whole
+// script, so a frame left to the normal tick would only be drawn after the exec had finished.
+static void UAPRepaintForActivity()
+{
+    const IConsoleVariable* Overlay = IConsoleManager::Get().FindConsoleVariable(TEXT("uap.Overlay"));
+    if (!GEditor || !FSlateApplication::IsInitialized() || (Overlay && Overlay->GetInt() == 0))
+    {
+        return;
+    }
+    for (FLevelEditorViewportClient* VC : GEditor->GetLevelViewportClients())
+    {
+        if (VC && VC->Viewport && VC->IsVisible())
+        {
+            FScopedConditionalWorldSwitcher WorldSwitcher(VC);
+            VC->Invalidate();
+            VC->Viewport->Draw();
+        }
+    }
+    TArray<TSharedRef<SWindow>> Windows;
+    FSlateApplication::Get().GetAllVisibleWindowsOrdered(Windows);
+    for (const TSharedRef<SWindow>& Window : Windows)
+    {
+        FSlateApplication::Get().ForceRedrawWindow(Window);
+    }
+}
+
+void UUAPAgentSubsystem::NoteActivity(FString Verb, FString Detail, bool bBegin)
+{
+    if (bBegin)
+    {
+        FUAPActivity::Begin(Verb, Detail);
+    }
+    else
+    {
+        FUAPActivity::End();
+    }
+    UAPRepaintForActivity();
+}
+
 FString UUAPAgentSubsystem::GetPluginVersion() const
 {
     return TEXT("0.0.1");

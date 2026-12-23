@@ -99,6 +99,7 @@ PURPOSE = {
     "StopPropertySample": "`sample` teardown",
     "ListTestHelpersJson": "`helpers` -- helper names and arg schemas (the struct return "
                            "arrives empty)",
+    "NoteActivity": "`exec` / `exec-file` -- the overlay naming a running Python exec",
     "GetLogCursor": "`log cursor` -- reading the editor log ring buffer through the plugin",
     "GetLogsSince": "`log since` / `log tail`",
     "DumpViewportUI": "`read-ui` / `click` -- reading on-screen UMG text and focus",

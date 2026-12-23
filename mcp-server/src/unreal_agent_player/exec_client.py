@@ -177,6 +177,19 @@ def _uap_net_mode(_w):
         return "Unknown"
 
 
+def _uap_stamp(_begin):
+    # Tell the in-viewport overlay this exec is running [17tm466grrv]. Remote exec has no engine
+    # hook, so the wrapper stamps itself. Display only: an older plugin has no note_activity, and
+    # no failure here may ever fail the script.
+    if not __UAP_STAMP__:
+        return False
+    try:
+        _uap_u.get_editor_subsystem(_uap_u.UAPAgentSubsystem).note_activity("exec", "", _begin)
+        return True
+    except Exception:
+        return False
+
+
 _uap_code = __UAP_USER__
 if _uap_err is None and _uap_world is not None and "get_game_world" in _uap_code:
     # unreal's wrapped classes are immutable, so get_game_world() CANNOT be pointed at client N:
@@ -211,6 +224,7 @@ else:
         if _uap_nm == "Unknown" and len(_uap_found) > 1:
             _uap_nm = "Unknown (multi-client PIE: networked)"
         print("@@UAP_NET_MODE@@ " + _uap_nm)
+    _uap_stamped = _uap_stamp(True)
     try:
         # A PRIVATE namespace per run [17tm466r7xu]: remote exec otherwise runs every script in
         # the one shared console dict, so two scripts saw and overwrote each other's names.
@@ -245,6 +259,8 @@ else:
                 del _uap_ns[_uap_k]
             _uap_ns = None
             _uap_collect_now()
+        if _uap_stamped:
+            _uap_stamp(False)
         _uap_cleanup()
 '''
 
@@ -402,7 +418,7 @@ def build_isolated_code(code: str, file_path: str | None = None, shared_globals:
 
 
 def build_client_code(code: str, selector: str, owner: str = "", file_path: str | None = None,
-                      shared_globals: bool = False) -> str:
+                      shared_globals: bool = False, stamp: bool = False) -> str:
     """Wrap `code` so it runs against client `selector`'s PIE world. See the module docstring.
 
     `selector` AUTO (no --client given) targets the SERVER world (index 0) explicitly when any PIE
@@ -415,7 +431,7 @@ def build_client_code(code: str, selector: str, owner: str = "", file_path: str 
     text = (_PREAMBLE.replace("__UAP_GUARD__", guard_source(owner)).replace("__UAP_PICK__", pick)
             .replace("__UAP_SEL__", str(idx)).replace("__UAP_NS__", "globals()" if shared_globals else _NS_SEED % repr(file_path))
             .replace("__UAP_SCAN__", _SCAN_SRC).replace("__UAP_NULLS__", _NULLS_SRC)
-            .replace("__UAP_USER__", repr(code)))
+            .replace("__UAP_STAMP__", repr(bool(stamp))).replace("__UAP_USER__", repr(code)))
     return guard_py_path_trigger(text)
 
 
