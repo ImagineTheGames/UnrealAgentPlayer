@@ -175,6 +175,16 @@ Stuck? [docs/setup.md](docs/setup.md#if-it-does-not-work) has a symptom → caus
 - **Windows only.** See below.
 - **Non-VR standalone:** `game_launch` defaults to `no_vr=true`, adding `-nohmd` so a VR project's boot flow takes its no-HMD/desktop path instead of waiting for a headset — verified end-to-end (boot → EOS login → onboarding menu, readable + clickable by the agent). Run with the **editor closed** to avoid GPU contention (a standalone sharing the GPU with a live editor can stall its render thread → RC times out). Per-instance ports require `-game` launched from the editor binary (`WITH_EDITOR`); packaged-build per-instance ports are a follow-up.
 
+## An editor dialog is blocking everything
+
+A Slate modal freezes the editor: no Python, RemoteControl or `uap` verb runs while it is up. The plugin can press that dialog's **Cancel** / **Skip** button from inside the modal loop:
+
+1. `Saved/Logs/<Project>.log` shows `Modal open, editor blocked: title='...'`.
+2. After that line, write exactly that title to `Saved/UAP/close-modal.request`.
+3. Read the next log line: `Pressing Cancel/Skip on modal ...` or `Modal close refused: ...`.
+
+It only ever presses Cancel, Skip or Skip Restore, never OK, Yes, No, Save, Overwrite or Delete. It refuses a dialog with no such button, a title that does not match, and any dialog while the keyboard or mouse was used in the last 60 seconds. Native Windows message boxes, the crash reporter and untitled dialogs are not covered.
+
 ## Platform support
 
 The plugin and Remote Control / Python bridges are cross-platform in principle, but this project is **built and tested on Windows only**. Editor-menu UIAutomation is Windows-specific (`comtypes`). macOS is unimplemented (no hardware to build/test the UE Meta fork; editor-menu driving would need an AppleScript/Accessibility rewrite).
