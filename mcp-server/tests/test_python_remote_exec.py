@@ -90,6 +90,26 @@ def _new_client(**kw) -> PythonRemoteExecClient:
     return c
 
 
+def _patient_client(monkeypatch, fake_node: str) -> PythonRemoteExecClient:
+    """For a test whose every step has to SUCCEED (ClickUp 17tm467jc88): bounds a loaded machine
+    cannot reach, none of which costs time when it is idle, and only `fake_node` is discovered.
+    A real editor on this machine answers the ping too, and a busy one never connects back."""
+    monkeypatch.setenv("UAP_EXEC_PROBE_TIMEOUT", "60")
+    monkeypatch.setenv("UAP_EXEC_SELECT_TIMEOUT", "120")
+    client = _new_client(discovery_timeout=30.0, exec_timeout=60.0, node_project_substr="Fake")
+    monkeypatch.setattr(client, "CONNECT_BACK_WAIT", 30.0)
+    decode = client._decode
+
+    def ignore_foreign_pongs(raw):
+        msg = decode(raw)
+        if msg and msg.get("type") == client.T_PONG and msg.get("source") != fake_node:
+            return None
+        return msg
+
+    monkeypatch.setattr(client, "_decode", ignore_foreign_pongs)
+    return client
+
+
 class _FakeEditor:
     """A UE-side stand-in that only ever talks to the node ids it was given.
 
@@ -393,7 +413,7 @@ def test_a_node_whose_quiet_probe_fails_is_still_discovered_by_the_logged_one(mo
     """Never trade discoverability for a quiet log: if the quiet answer cannot be read, fall
     back to the old printed probe rather than leave a live editor unreachable."""
     monkeypatch.setenv("UAP_NODE_CACHE", "0")
-    client = _new_client(discovery_timeout=4.0, exec_timeout=4.0, node_project_substr="Fake")
+    client = _patient_client(monkeypatch, "old-node")
     with _FakeEditor("old-node", {client._node_id}, echo=True, quiet_probe=False) as fake:
         result = client.exec_python("print('TOKEN-OLD')")
     assert "TOKEN-OLD" in "".join(o["output"] for o in result["output"])
