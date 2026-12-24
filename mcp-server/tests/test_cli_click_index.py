@@ -76,6 +76,38 @@ def test_screen_order_holds_on_a_plugin_whose_dump_has_no_index(monkeypatch, cap
     assert clicks == [(400.0, 200.0), (400.0, 260.0)]
 
 
+# Three `>` in the dump, the middle one not on screen (inactive menu page) [17tm467j4uz].
+_ONE_HIDDEN = [_e(0, ">", 400, 200), {**_e(1, ">", 400, 230), "on_screen": False},
+               _e(2, ">", 400, 260)]
+
+
+def test_index_picks_the_visible_match_when_one_is_hidden(monkeypatch, capsys):
+    clicks = _stub(monkeypatch, _ONE_HIDDEN)
+    assert cli.main(["click", ">", "--index", "2"]) == 0
+    assert clicks == [(400.0, 260.0)]
+    assert [m["index"] for m in _out(capsys)["matches"]] == [0, 2]
+
+
+def test_a_hidden_match_is_never_clicked(monkeypatch, capsys):
+    clicks = _stub(monkeypatch, _ONE_HIDDEN)
+    assert cli.main(["click", ">", "--index", "1"]) == 1
+    assert clicks == []
+
+
+def test_a_hidden_exact_match_does_not_beat_a_visible_one(monkeypatch, capsys):
+    texts = [{**_e(0, "Play", 100, 100), "on_screen": False}, _e(1, "Play again", 100, 200)]
+    clicks = _stub(monkeypatch, texts)
+    assert cli.main(["click", "Play"]) == 0
+    assert clicks == [(100.0, 200.0)]
+
+
+def test_only_hidden_matches_sends_nothing_and_says_so(monkeypatch, capsys):
+    clicks = _stub(monkeypatch, [{**_e(0, "Play", 100, 100), "on_screen": False}])
+    assert cli.main(["click", "Play"]) == 1
+    assert "not on screen" in _out(capsys)["error"]
+    assert clicks == []
+
+
 def test_help_click_shows_how_to_pick_one(capsys):
     assert cli.main(["help", "click"]) == 0
     assert "--index" in capsys.readouterr().out.split('uap click "<label>"', 1)[1][:600]
