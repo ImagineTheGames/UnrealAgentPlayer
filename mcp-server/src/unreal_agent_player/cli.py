@@ -7732,7 +7732,7 @@ def _glue_negative_vectors(argv: list[str]) -> list[str]:
     `--rotation=-12,90,0` so argparse takes the whole vector as the flag's value."""
     out: list[str] = []
     flags = _VECTOR_FLAGS
-    if any(a == "xr" and b == "aim" for a, b in zip(argv, argv[1:])):
+    if any(a == "xr" and b == "aim" for a, b in itertools.pairwise(argv)):
         flags = flags | _AIM_VECTOR_FLAGS
     i = 0
     while i < len(argv):
