@@ -20,7 +20,12 @@ from unreal_agent_player import cli
 from unreal_agent_player.errors import AgentError, ErrorCode
 from unreal_agent_player.transport import PythonRemoteExecClient
 
-from .test_python_remote_exec import _FakeEditor, _multicast_available, _new_client
+from .test_python_remote_exec import (
+    _FakeEditor,
+    _multicast_available,
+    _new_client,
+    _patient_client,
+)
 
 
 @pytest.mark.skipif(not _multicast_available(), reason="multicast port unavailable")
@@ -60,8 +65,7 @@ def test_select_phase_has_an_overall_deadline(monkeypatch):
 
 @pytest.mark.skipif(not _multicast_available(), reason="multicast port unavailable")
 def test_healthy_node_still_works_with_probe_bound(monkeypatch):
-    monkeypatch.setenv("UAP_EXEC_PROBE_TIMEOUT", "0.5")
-    client = _new_client(discovery_timeout=4.0, exec_timeout=4.0, node_project_substr="Fake")
+    client = _patient_client(monkeypatch, "ok-node")  # probe bound set, far above any answer
     with _FakeEditor("ok-node", {client._node_id}):
         res = client.exec_python("print('hello')")
     assert res["success"] is True
