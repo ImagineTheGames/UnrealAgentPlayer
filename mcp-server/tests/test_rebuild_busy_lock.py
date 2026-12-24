@@ -206,14 +206,14 @@ def test_request_gives_up_without_filing_when_the_lock_never_frees(proj_root, sp
 
 def test_runner_kept_waiting_past_the_stale_limit_still_counts_as_alive(proj_root, clock):
     runner = {"pid": os.getpid(), "state": "running", "heartbeat_at": clock.t}
-    clock.t += rb.RUNNER_STALE + 60
+    clock.t += rb.RUNNER_HUNG + 60                  # mid-run: see test_rebuild_takeover.py
     assert rb._runner_alive(runner, P) is False
     rb._touch_beat(P)
     assert rb._runner_alive(runner, P) is True
 
 
 def test_run_command_survives_a_failing_heartbeat(tmp_path):
-    def boom():
+    def boom(*_):
         raise coord.LeaseUnavailable("busy")
 
     code = rb.run_command([sys.executable, "-c", "raise SystemExit(3)"], dict(os.environ),
