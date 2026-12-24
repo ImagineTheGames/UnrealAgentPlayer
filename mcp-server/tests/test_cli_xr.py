@@ -20,6 +20,9 @@ def _isolate(monkeypatch, tmp_path):
     monkeypatch.setenv("UAP_REPORTS_DIR", str(tmp_path / "reports"))
     monkeypatch.setenv("UAP_RC_PORT", "30010")
     monkeypatch.setenv("UAP_MACHINE_LOCK", "0")
+    # The delivery read [17tm466gfx4] is editor Python: without this a pose test would reach a LIVE editor.
+    monkeypatch.setattr(cli, "_exec_probe",
+                        lambda code, args: {"ok": True, "delivered": True, "pawn": "BP_Pawn_C"})
 
 
 def _wire(monkeypatch, answers: dict | None = None):
