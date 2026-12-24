@@ -112,7 +112,28 @@ def test_class_filter_partial_ambiguous_and_miss():
     ns, calls = _env([a, b])
     assert ns["_find_actor"]("StaticMeshActor_99") == (None, [])
     assert calls["all"] == [_Static] and calls["labels"] == 0
-    assert "class filter _Static" in ns["_fa_fail"]("StaticMeshActor_99", [])
+    why = ns["_fa_fail"]("StaticMeshActor_99", [])
+    assert "class filter _Static" in why
+    assert "2 of that class in the world: ['StaticMeshActor_11', 'StaticMeshActor_12']" in why
+
+
+def test_unknown_names_say_what_is_there():
+    """17tm467jtn1 live check: an unknown actor's error listed no names."""
+    ns, calls = _env([_Actor("Other_1")])
+    assert ns["_find_actor"]("StaticMeshActor") == (None, [])
+    assert "no actor of that class is in the loaded world" in ns["_fa_fail"]("StaticMeshActor", [])
+
+    ns, calls = _env([])
+    u = ns["_u"]
+    assets = [types.SimpleNamespace(asset_name=n, package_name="/Game/X/" + n)
+              for n in ("BP_Lighter", "BP_Window", "BP_Door")]
+    reg = types.SimpleNamespace(get_assets_by_class=lambda path, sub: assets)
+    u.TopLevelAssetPath = lambda pkg, name: (pkg, name)
+    u.AssetRegistryHelpers = types.SimpleNamespace(get_asset_registry=lambda: reg)
+    assert ns["_find_actor"]("BP_Lightr") == (None, [])
+    why = ns["_fa_fail"]("BP_Lightr", [])
+    assert "similar name: ['BP_Lighter'" in why
+    assert calls["all"] == []
 
 
 def test_blueprint_class_name_finds_its_one_instance():

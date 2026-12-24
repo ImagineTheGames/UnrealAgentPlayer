@@ -383,8 +383,11 @@ def _aim_main(_hand, _spec, _point, _uv, _off):
     far = sum((a - b) ** 2 for a, b in zip(tp, org)) ** 0.5 + 500.0
     a = _u.Vector(org[0], org[1], org[2])
     b = _u.Vector(org[0] + far * fwd[0], org[1] + far * fwd[1], org[2] + far * fwd[2])
-    h = _u.SystemLibrary.line_trace_single(_w, a, b, _u.TraceTypeQuery.TRACE_TYPE_QUERY1, False, [_pawn],
-                                           _u.DrawDebugTrace.NONE, True)
+    # Visibility. UE 5.8 names it ECC_VISIBILITY and warns on every use of the old name.
+    vis = getattr(_u.TraceTypeQuery, "ECC_VISIBILITY", None)
+    if vis is None:
+        vis = _u.TraceTypeQuery.TRACE_TYPE_QUERY1
+    h = _u.SystemLibrary.line_trace_single(_w, a, b, vis, False, [_pawn], _u.DrawDebugTrace.NONE, True)
     res["trace"] = None
     if h is not None:
         td, ta, tc = _hit_dict(h, org)

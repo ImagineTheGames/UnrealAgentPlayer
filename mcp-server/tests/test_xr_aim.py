@@ -306,7 +306,7 @@ class Rig:
             get_all_actors_of_class=lambda w, c: self.of_class(c))
         u.VRMenuKioskActor = type("VRMenuKioskActor", (Actor,), {})
         u.WidgetGeometryMode = types.SimpleNamespace(PLANE="PLANE", CYLINDER="CYLINDER")
-        u.TraceTypeQuery = types.SimpleNamespace(TRACE_TYPE_QUERY1=1)
+        u.TraceTypeQuery = types.SimpleNamespace(ECC_VISIBILITY=0)
         u.DrawDebugTrace = types.SimpleNamespace(NONE=0)
         u.MathLibrary = types.SimpleNamespace(
             transform_location=lambda tf, v: Vector(*tf.point(_l(v))), inverse_transform_location=_inv_t,

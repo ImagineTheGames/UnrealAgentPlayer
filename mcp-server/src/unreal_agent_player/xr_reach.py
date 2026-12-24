@@ -68,6 +68,21 @@ def _fa_actor_class(spec):
     return _fa_bp_class(name)
 
 
+def _fa_like(name):
+    # Blueprint class names that look like a name nobody has: asset data only, no actor is touched.
+    import difflib as _dl
+    want = name.lower()
+    try:
+        reg = _u.AssetRegistryHelpers.get_asset_registry()
+        names = {str(ad.asset_name).lower(): str(ad.asset_name) for ad in
+                 reg.get_assets_by_class(_u.TopLevelAssetPath("/Script/Engine", "Blueprint"), True)}
+    except Exception:
+        return []
+    near = [n for n in sorted(names) if want in n][:8]
+    near += [n for n in _dl.get_close_matches(want, list(names), 8) if n not in near]
+    return [names[n] for n in near][:8]
+
+
 def _fa_levels():
     # World.persistent_level is NOT exposed to Python (17tm467jt50: the old read of it always failed,
     # so no Blueprint actor was ever found by name). The level is a plain subobject of the world.
@@ -99,7 +114,9 @@ def _fa_scan(spec, want):
     try:
         cls = _fa_actor_class(spec)
         if cls is None:
-            return [], "actor %r not found: no exact object in the loaded levels and no actor class of that name (class tried: none); whole-actor scan is disabled, pass the exact actor name" % spec
+            why = "actor %r not found: no exact object in the loaded levels and no actor class of that name (class tried: none); whole-actor scan is disabled, pass the exact actor name" % spec
+            near = _fa_like(spec)
+            return [], why + ("; Blueprint classes with a similar name: %s" % near if near else "")
         pool = _u.GameplayStatics.get_all_actors_of_class(_w, cls)
         for a in pool:
             n = str(a.get_fname()).lower()
@@ -111,7 +128,10 @@ def _fa_scan(spec, want):
         if not hits and not spec[-1:].isdigit():
             hits = list(pool)   # the spec is a class name: its instances, subclasses included
         if not hits:
-            return [], "actor %r not found by exact name or by class filter %s; whole-actor scan is disabled" % (spec, getattr(cls, "__name__", None) or cls.get_name())
+            found = sorted(str(a.get_fname()) for a in pool)
+            have = ("%d of that class in the world: %s" % (len(found), found[:8]) if found
+                    else "no actor of that class is in the loaded world right now")
+            return [], "actor %r not found by exact name or by class filter %s (%s); whole-actor scan is disabled" % (spec, getattr(cls, "__name__", None) or cls.get_name(), have)
         return [(h, h.get_name()) for h in hits], ""
     finally:
         del pool
