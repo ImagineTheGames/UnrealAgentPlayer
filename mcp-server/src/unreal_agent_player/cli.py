@@ -1996,7 +1996,8 @@ def _exec(args) -> int:
             try:
                 code = _xc.build_client_code(code, sel, _agent_token(getattr(args, "agent", None)),
                                              _script_file(args),
-                                             shared_globals=bool(getattr(args, "shared_globals", False)))
+                                             shared_globals=bool(getattr(args, "shared_globals", False)),
+                                             stamp=True)
             except ValueError as exc:
                 raise AgentError(ErrorCode.SCHEMA_VALIDATION, str(exc)) from exc
             wrapped = True

@@ -27,6 +27,12 @@ public:
     UFUNCTION(BlueprintCallable, Category="Agent|Status")
     int32 GetRemoteControlPort() const;
 
+    // Overlay stamp for a verb the plugin cannot see itself: the CLI's `uap exec` wrapper calls
+    // this from Python on entry (bBegin true) and exit (false). Repaints at once, because the
+    // script that follows blocks the game thread. ClickUp 17tm466grrv.
+    UFUNCTION(BlueprintCallable, Category="Agent|Status")
+    void NoteActivity(FString Verb, FString Detail, bool bBegin);
+
     UFUNCTION(BlueprintCallable, Category="Agent|PIE")
     EAgentPIEPhase GetPIEPhase() const;
 
