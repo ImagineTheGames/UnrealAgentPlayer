@@ -654,7 +654,7 @@ so TTL alone cannot tell it from an abandoned lease.
 
 - A `pie`/`level` lease is released as `editor_unresponsive` only when Remote Control has been
   silent for the grace AND the editor log has not been written for `UAP_LOG_MOVING_SECONDS`
-  (120 s; 0 turns the check off).
+  (300 s; 0 turns the check off).
 - The log is the editor's `-abslog=` file, else `Saved/Logs/<Project>.log`. If it cannot be read,
   the silence alone decides, as before.
 - A gone editor process still releases the lease at once.

@@ -1055,7 +1055,7 @@ def _mid_rebuild(state: dict) -> bool:
 # A silent Remote Control alone does not prove a hang: a level load, a shader compile or a long
 # cook can hold the game thread past RC_EVICT_GRACE while the editor keeps writing its log. Such
 # an editor is BUSY, not dead, and keeps its holder's lease.
-LOG_MOVING_SECONDS = 120.0
+LOG_MOVING_SECONDS = 300.0
 
 
 def log_moving_seconds() -> float:
