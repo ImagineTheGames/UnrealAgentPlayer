@@ -4,6 +4,7 @@ Only the CLI recorded the PIE session, so an MCP agent with no exclusive lease g
 `pie_left_running` for its OWN PIE. These drive the real tools against a fake editor; ownership is
 NOT mocked.
 """
+import asyncio
 import time
 
 import pytest
@@ -108,7 +109,7 @@ async def test_the_reaper_leaves_an_mcp_session_alone(monkeypatch, cause):
         state = co._load(PROJECT)
         state["pending_reap"] = {"agent": "mcp-agent", "evicted_at": started, "attempted_at": 0.0}
         co._save(PROJECT, state)
-    time.sleep(0.05)
+    await asyncio.sleep(0.05)
     co.reap_stale_pie(PROJECT)
     assert not stopped
     assert co.status(PROJECT)["pie_session"]["agent"] == "mcp-agent"
