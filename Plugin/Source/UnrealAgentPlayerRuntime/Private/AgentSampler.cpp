@@ -488,6 +488,8 @@ FString FAgentSampler::Read(const FString& SeriesName)
     O->SetStringField(TEXT("name"), SeriesName);
     O->SetBoolField(TEXT("active"), Series.bActive);
     if (Series.bWorldEnded) { O->SetBoolField(TEXT("world_ended"), true); }
+    // Destroyed since it was sampled (PIE may still be live): the samples are history, not a reading.
+    if (!Series.Object.IsValid()) { O->SetBoolField(TEXT("object_gone"), true); }
     O->SetStringField(TEXT("object"), Series.ObjectLabel);
     O->SetStringField(TEXT("property"), Series.PropertyPath);
     O->SetNumberField(TEXT("count"), Series.Values.Num());

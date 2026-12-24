@@ -1650,6 +1650,9 @@ PNG with `ok:true, exists:true`.
   slots (max 16) hung around into the next session. A series that watched a game world is now retired on
   `FWorldDelegates::OnWorldBeginTearDown` (samples stay readable, `world_ended:true`) and the next `sample start`
   purges them, so a new session starts with every slot free.
+* **Dead object (17tm466fv0v):** `sample read` returns `object_gone:true` once the sampled object is destroyed, and the
+  CLI warns `STALE` for it and `READ FAILED` whenever the series carries `last_error`. `object_gone` needs the plugin
+  re-synced and rebuilt; the `last_error` warning works with an older plugin.
 
 ## 51. No `level` verb, and swapping levels with `load_level` from `uap exec` KILLED the shared editor -- FIXED (86akezbrp)
 
