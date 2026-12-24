@@ -7,10 +7,12 @@ answered `not_queued` instantly. Agents spun, each retry re-queueing at the BACK
 """
 import threading
 import time
+import types
 
 import pytest
 
 import unreal_agent_player.coordination as co
+from tests._rebuild_fakes import Clock
 from unreal_agent_player.cli import main
 
 
@@ -31,15 +33,19 @@ def _hold(agent="A"):
     assert co.acquire("demo", "exclusive", reason="pie", agent=agent, pid=0, wait=0)["granted"]
 
 
-def test_wait_turn_blocks_full_seconds_when_original_budget_is_spent():
+def test_wait_turn_blocks_full_seconds_when_original_budget_is_spent(monkeypatch):
+    # Virtual time: only coordination's own sleeps move the clock, so a slow machine cannot spend
+    # the budget between two steps (ClickUp 17tm467j339).
+    clock = Clock(time.time())
+    monkeypatch.setattr(co, "_now", clock.now)
+    monkeypatch.setattr(co, "time", types.SimpleNamespace(time=clock.now, sleep=clock.sleep))
     _hold()
-    # --wait 2.1 with --max-block 1.0: at most 1.1s of budget is left for the 1.5s resume. The 1.1s
-    # also absorbs a slow first acquire: with 0.1s of slack a busy machine spent the whole budget.
-    r = co.acquire("demo", "exclusive", reason="pie", agent="B", wait=2.1, max_block=1.0)
+    # --wait 1.1 with --max-block 1.0: only 0.1s of budget is left for the 1.5s resume.
+    r = co.acquire("demo", "exclusive", reason="pie", agent="B", wait=1.1, max_block=1.0)
     assert r["still_waiting"] and r["position"] == 1
-    t0 = time.time()
+    t0 = clock.now()
     r = co.wait_turn("demo", agent="B", seconds=1.5)
-    assert time.time() - t0 >= 1.45, "wait_turn returned early instead of blocking"
+    assert clock.now() - t0 >= 1.45, "wait_turn returned early instead of blocking"
     assert r["busy"] and r["still_waiting"] and r["position"] == 1
 
 

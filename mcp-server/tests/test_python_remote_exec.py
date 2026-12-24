@@ -15,6 +15,10 @@ So every fake in this file answers ONLY nodes in an explicit allowlist of the cl
 test created. Do not add a fake that talks to anyone who pings.
 """
 
+# socket.create_connection (the fake editor's connect-back) imports this codec on first use. Cold,
+# on a loaded machine, that file read alone outlasted the client's whole connect-back window, so
+# load it here, before any timed exchange (ClickUp 17tm467j339).
+import encodings.idna  # noqa: F401
 import json
 import os
 import socket
@@ -121,7 +125,9 @@ class _FakeEditor:
         self.commands: list[tuple[str, str, str]] = []
         self.project = project
         self.serve = serve
-        self.real_delay = 0.0     # holds back only the caller's own command, not identity probes
+        # When set, the reply to the caller's own command (never an identity probe) is held
+        # until the test sets the event.
+        self.hold: threading.Event | None = None
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._th = threading.Thread(target=self._run, daemon=True)
@@ -129,7 +135,7 @@ class _FakeEditor:
 
     def __enter__(self):
         self._th.start()
-        self._ready.wait(2.0)
+        self._ready.wait(30.0)
         time.sleep(0.1)
         return self
 
@@ -188,7 +194,7 @@ class _FakeEditor:
         if self.connect_delay:
             time.sleep(self.connect_delay)
         try:
-            conn = socket.create_connection((d["command_ip"], d["command_port"]), timeout=3)
+            conn = socket.create_connection((d["command_ip"], d["command_port"]), timeout=30)
         except OSError:
             return
         try:
@@ -220,8 +226,8 @@ class _FakeEditor:
             self.commands.append((exec_mode, command, out))
             if self.delay:
                 time.sleep(self.delay)
-            if self.real_delay and "UAPNODE" not in command:
-                time.sleep(self.real_delay)
+            if self.hold is not None and "UAPNODE" not in command:
+                self.hold.wait(60.0)
             conn.sendall(self._enc("command_result", dest=requester, data={
                 "success": success, "result": result, "command": command,
                 "output": [{"type": "Info", "output": out}] if out else []}))
@@ -398,17 +404,29 @@ def test_a_node_whose_quiet_probe_fails_is_still_discovered_by_the_logged_one(mo
 
 
 @pytest.mark.skipif(not _multicast_available(), reason="multicast port unavailable")
-def test_a_long_script_that_outlives_exec_timeout_is_never_resent():
+def test_a_long_script_that_outlives_exec_timeout_is_never_resent(monkeypatch):
     """ClickUp 17tm467097f: a script delivered to a busy editor ran, the client gave up on the
     result, re-advertised, re-sent it (a mesh reimport ran twice) and finally reported
-    UE_REMOTE_EXEC_OFF. Now: one run, and an error that says it may have run."""
-    client = _new_client(discovery_timeout=3.0, exec_timeout=1.0, node_project_substr="Fake")
+    UE_REMOTE_EXEC_OFF. Now: one run, and an error that says it may have run.
+
+    Only ONE timeout is meant to expire: the exec timeout of the long script, whose reply is held
+    until the client has given up. Every step that has to SUCCEED gets a bound a loaded machine
+    cannot reach (ClickUp 17tm467j339); none of them costs time when the machine is idle."""
+    monkeypatch.setenv("UAP_EXEC_PROBE_TIMEOUT", "60")
+    monkeypatch.setenv("UAP_EXEC_SELECT_TIMEOUT", "120")
+    client = _new_client(discovery_timeout=30.0, exec_timeout=60.0, node_project_substr="Fake")
+    monkeypatch.setattr(client, "CONNECT_BACK_WAIT", 30.0)
+    release = threading.Event()
     with _FakeEditor("slow-node", {client._node_id}, echo=True) as ed:
         client.exec_python("print('warm')")
-        ed.real_delay = 3.0                               # now the "reimport": longer than exec_timeout
-        with pytest.raises(AgentError) as err:
-            client.exec_python("print('LONG-IMPORT')")
-        time.sleep(0.5)
+        ed.hold = release                                 # now the "reimport": no reply yet
+        monkeypatch.setattr(client, "_exec_timeout", 1.0)
+        try:
+            with pytest.raises(AgentError) as err:
+                client.exec_python("print('LONG-IMPORT')")
+        finally:
+            release.set()
+    # Leaving the block joined the fake's workers, so every command it was sent is recorded.
     assert err.value.code is ErrorCode.UE_EXEC_MAY_HAVE_RUN
     assert err.value.code is not ErrorCode.UE_REMOTE_EXEC_OFF
     assert "NOT off" in err.value.message and "NOT re-sent" in err.value.message
