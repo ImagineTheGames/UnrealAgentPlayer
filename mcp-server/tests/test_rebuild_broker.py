@@ -387,7 +387,7 @@ def test_run_command_real_process(tmp_path):
     beats = []
     log = tmp_path / "run.log"
     code = rb.run_command([sys.executable, "-c", "print('restart says hi'); raise SystemExit(7)"],
-                          dict(os.environ), log, lambda: beats.append(1))
+                          dict(os.environ), log, lambda *_: beats.append(1))
     assert code == 7 and beats
     assert "restart says hi" in log.read_text(encoding="utf-8", errors="replace")
 
