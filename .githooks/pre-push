@@ -12,6 +12,11 @@
 # It also blocks a push that CHANGES a plugin UFUNCTION signature without saying so in a
 # commit message -- see CONTRIBUTING.md, "Changing a signature". Override: UAP_SKIP_SIGCHECK=1.
 
+# git runs a hook from the root of the work tree being pushed, and in a linked worktree also
+# exports GIT_DIR. Left set, `git status` from mcp-server/ takes that folder for the work tree (a
+# clean tree reads as dirty), and a test's `git init` is aimed at this repository.
+unset GIT_DIR GIT_WORK_TREE
+
 root=$(git rev-parse --show-toplevel) || exit 0
 
 # The remote's current sha for the branch being pushed, read from the refs git feeds us on
@@ -29,7 +34,11 @@ git rev-parse --verify --quiet "$base" >/dev/null 2>&1 || base=""
 cd "$root/mcp-server" 2>/dev/null || exit 0   # no python package here -> nothing to check
 
 PY="./.venv/Scripts/python.exe"
+# A linked worktree has no .venv of its own: borrow the main checkout's.
+[ -x "$PY" ] || PY="$(git rev-parse --git-common-dir)/../mcp-server/.venv/Scripts/python.exe"
 [ -x "$PY" ] || PY="python"
+# Test THIS checkout's package, not the one a borrowed venv has installed.
+export PYTHONPATH="$root/mcp-server/src"
 
 if [ -n "$base" ]; then
     echo "[pre-push] plugin UFUNCTION signature check (vs $base)"

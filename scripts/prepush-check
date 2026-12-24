@@ -13,6 +13,8 @@ if [ -n "$(git -C "$root" status --porcelain)" ]; then
 fi
 cd "$root/mcp-server" || exit 1
 PY="./.venv/Scripts/python.exe"
+# A linked worktree has no .venv of its own: borrow the main checkout's.
+[ -x "$PY" ] || PY="$(git rev-parse --git-common-dir)/../mcp-server/.venv/Scripts/python.exe"
 [ -x "$PY" ] || PY="python"
 # Test THIS checkout's package. In a worktree that borrows another checkout's venv, the venv's
 # editable install would otherwise import that other checkout, and a pass would say nothing.
