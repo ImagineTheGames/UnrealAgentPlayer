@@ -34,7 +34,12 @@ The runner (`uap rebuild serve`, started by `request`) is the only thing that ru
     holders / build lock busy) is not a result: the batch stays pending and is retried after
     $UAP_REBUILD_RETRY seconds (default 60), up to `MAX_DEFERRALS` times, then failed;
   * it exits when nothing is pending. A runner that died is replaced by the next `request` or
-    `wait` (liveness = pid alive AND heartbeat fresh, so a reused pid is never mistaken for it).
+    `wait`. Identity is pid + process start time, so a reused pid is never mistaken for it;
+  * a silent runner whose process still lives (a frozen PC) is not dead at once: while its restart
+    is running it keeps the job, mid-run without a known restart it gets RUNNER_HUNG, otherwise it
+    is superseded. A runner checks it is still the registered one before it takes requests, starts
+    a restart or writes state; if not, it kills its own restart that has not touched the editor
+    yet and exits.
 
 The restart command is the project's own script. Default: `<project root>/Restart-Editor.ps1`
 (project root = the directory of $UAP_UPROJECT, which the project's uap.ps1 launcher pins), run
@@ -67,7 +72,8 @@ BROKER_AGENT = _coord.BROKER_AGENT
 DEFAULT_WINDOW = 240.0          # 4 min batching window (analysis: 3-5 min)
 DEFAULT_RETRY = 60.0            # after a "not now" answer (lease held / PIE live / DLL holders)
 MAX_DEFERRALS = 6
-RUNNER_STALE = 120.0            # a runner whose heartbeat is older than this is dead
+RUNNER_STALE = 120.0            # an idle runner silent this long is superseded
+RUNNER_HUNG = 900.0             # same, for a live process that is in the middle of a run
 CLAIM_TTL = 30.0                # a "starting" claim older than this belonged to a spawn that failed
 POLL = 2.0                      # `wait` re-check interval
 SERVE_POLL = 5.0                # runner re-check interval (editor-down probe, new requests)
@@ -89,6 +95,13 @@ EXIT_LAUNCH_FAILED = 5         # editor DOWN
 EXIT_SLOW = 6                  # relaunched, still loading, left running
 EXIT_PREFLIGHT_FAILED = 7      # compile preflight failed: editor NOT touched, still running
 DEFER_EXITS = (EXIT_LEASE_HELD, EXIT_PIE_LIVE, EXIT_BLOCKED)
+EXIT_CANCELLED = -2            # not a script code: a superseded runner killed its waiting restart
+
+# Restart-Editor.ps1 lines after which the restart has begun on the editor and must not be killed
+# (that would leave it DOWN).
+_COMMITTED_MARKS = (b"[Restart-Editor] Killing editor now.",
+                    b"[Restart-Editor] Stopping SchoolsOut editor",
+                    b"[Restart-Editor] No SchoolsOut editor running.")
 
 
 def _now() -> float:
@@ -312,18 +325,39 @@ def _side_beat(project: str | None, pid: int) -> float:
         return 0.0
 
 
+class RunnerReplaced(Exception):
+    """This runner is no longer the registered one."""
+
+
+def _my_pid() -> int:
+    return os.getpid()
+
+
+def _child_alive(holder: dict | None) -> bool:
+    """Is the restart process recorded on a runner or run record still going?"""
+    child = (holder or {}).get("restart") or {}
+    return bool(child) and _coord._same_process(int(child.get("pid") or 0),
+                                                child.get("proc_start"))
+
+
 def _runner_alive(r: dict | None, project: str | None) -> bool:
-    """A runner counts as alive while its pid lives AND its heartbeat is fresh, or while a spawn
-    claim is younger than CLAIM_TTL (the spawned process has not registered yet)."""
+    """Does the registered runner keep the job? Its process must still be the same one; a silent
+    one keeps it while its restart runs (or up to RUNNER_HUNG mid-run). A spawn claim counts while
+    younger than CLAIM_TTL (the spawned process has not registered yet)."""
     if not r:
         return False
     now = _now()
     if r.get("state") == "starting" and not r.get("pid"):
         return now - float(r.get("claimed_at") or 0) < CLAIM_TTL
-    beat = max(float(r.get("heartbeat_at") or 0), _side_beat(project, int(r.get("pid") or 0)))
-    if now - beat > RUNNER_STALE:
+    pid = int(r.get("pid") or 0)
+    if not _coord._same_process(pid, r.get("proc_start")):
         return False
-    return _coord._pid_alive(int(r.get("pid") or 0))
+    silent = now - max(float(r.get("heartbeat_at") or 0), _side_beat(project, pid))
+    if silent <= RUNNER_STALE:
+        return True
+    if r.get("state") != "running":
+        return False                  # idle: superseding it loses nothing, it checks on waking
+    return _child_alive(r) or silent <= RUNNER_HUNG
 
 
 _REAP_LOG_TAIL = 65536
@@ -357,7 +391,8 @@ def _reap_dead_runner(st: dict, project: str | None) -> dict | None:
     alive = _runner_alive(r, project)
     live_run = (r or {}).get("run_id") if alive else None
     orphans = [x for x in st.get("runs", [])
-               if x.get("result") == "running" and x.get("id") != live_run]
+               if x.get("result") == "running" and x.get("id") != live_run
+               and not _child_alive(x)]          # its restart still runs: not over yet
     if not orphans and (alive or not r):
         return None
     now = _now()
@@ -492,24 +527,54 @@ def restart_env() -> dict:
     return env
 
 
+def _committed(log_path: pathlib.Path, offset: int) -> bool:
+    """Has this attempt (its output starts at `offset`) begun on the editor? Unreadable = yes."""
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(offset)
+            text = f.read()
+    except OSError:
+        return True
+    return any(mark in text for mark in _COMMITTED_MARKS)
+
+
+def _kill_tree(proc) -> None:
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdin=subprocess.DEVNULL,
+                       capture_output=True, creationflags=_CREATE_NO_WINDOW, check=False)
+    else:
+        proc.kill()
+    proc.wait()
+
+
 def run_command(cmd, env: dict, log_path: pathlib.Path, heartbeat) -> int:
-    """Run one restart, output to `log_path`, calling `heartbeat()` every few seconds.
+    """Run one restart, output to `log_path`, calling `heartbeat(child_pid)` every few seconds.
+    When the heartbeat raises RunnerReplaced the restart is killed, unless it has already begun on
+    the editor (or is a custom command line, whose progress cannot be told): then it finishes.
     Replaced by tests (the mocked runner)."""
     with open(log_path, "ab") as log:
+        offset = log.seek(0, os.SEEK_END)
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log,
                                 stderr=subprocess.STDOUT, env=env,
                                 creationflags=_creationflags(False),
                                 shell=isinstance(cmd, str) and os.name != "nt")
         nxt = 0.0
+        replaced = False
         while proc.poll() is None:
-            if _now() >= nxt:
+            if not replaced and _now() >= nxt:
                 # Best effort: an exception here would report the restart as failed while the
                 # child keeps running.
                 try:
-                    heartbeat()
+                    heartbeat(proc.pid)
+                except RunnerReplaced:
+                    replaced = True
                 except Exception as exc:
                     print(f"[uap rebuild broker] heartbeat skipped: {exc}", file=sys.stderr)
                 nxt = _now() + HEARTBEAT_EVERY
+                if replaced and isinstance(cmd, list) and not _committed(log_path, offset):
+                    _kill_tree(proc)
+                    _log_note(log_path, "another runner took over: cancelled this waiting restart")
+                    return EXIT_CANCELLED
             time.sleep(0.5)
         return int(proc.returncode)
 
@@ -887,10 +952,26 @@ def serve(project: str | None, *, window: float | None = None, retry: float | No
     """The coalescing runner. Returns when nothing is pending (or another runner is alive)."""
     run = run or run_command
     poll = SERVE_POLL if poll is None else poll
-    me = os.getpid()
+    me = _my_pid()
+    born = _now()
+    registered = False
+
+    def _mine(rr: dict) -> bool:
+        return int(rr.get("pid") or 0) == me and rr.get("started_at") == born
+
+    def _replaced() -> dict:
+        print("[uap rebuild broker] another runner is registered: exiting", file=sys.stderr,
+              flush=True)
+        return {"ok": True, "served_runs": runs_done, "replaced": True}
+
+    def _still_registered() -> bool:
+        with _held():
+            return _mine(_load(project).get("runner") or {})
 
     def _waiting(message: str) -> None:
-        _touch_beat(project)
+        with contextlib.suppress(OSError, _coord.CoordinationError):   # unlocked read
+            if registered and _mine(_load(project).get("runner") or {}):
+                _touch_beat(project)
         print(f"[uap rebuild broker] {message}", file=sys.stderr, flush=True)
 
     def _held():
@@ -905,21 +986,28 @@ def serve(project: str | None, *, window: float | None = None, retry: float | No
         reaped = None
         if not (r and int(r.get("pid") or 0) == me):
             reaped = _reap_dead_runner(st, project)
-        st["runner"] = {"pid": me, "state": "window", "started_at": _now(),
-                        "heartbeat_at": _now(), "deferrals": 0}
+        st["runner"] = {"pid": me, "proc_start": _coord._proc_start(me), "state": "window",
+                        "started_at": born, "heartbeat_at": _now(), "deferrals": 0}
         _save(project, st)
+    registered = True
     _release_stale_leases(project, reaped)
     runs_done = 0
 
-    def _beat(**fields) -> None:
+    def _beat(child_pid: int = 0) -> None:
+        if not _mine(_load(project).get("runner") or {}):
+            raise RunnerReplaced()
         _touch_beat(project)
         with contextlib.suppress(BrokerLockBusy), _locked(project):
             s = _load(project)
             rr = s.get("runner") or {}
-            if int(rr.get("pid") or 0) != me:
-                return                      # replaced (we were presumed dead): stop writing
+            if not _mine(rr):
+                raise RunnerReplaced()      # we were presumed dead: stop writing
             rr["heartbeat_at"] = _now()
-            rr.update(fields)
+            if child_pid:
+                rr["restart"] = {"pid": child_pid, "proc_start": _coord._proc_start(child_pid)}
+                rec = _run_for(s, rr.get("run_id"))
+                if rec is not None:
+                    rec["restart"] = rr["restart"]
             s["runner"] = rr
             _save(project, s)
 
@@ -930,11 +1018,16 @@ def serve(project: str | None, *, window: float | None = None, retry: float | No
             with _held():
                 has_pending = bool(_pending(_load(project)))
             down = _editor_down(project) if has_pending else False
+            reaped = None
             with _held():
                 st = _load(project)
                 rr = st.get("runner") or {}
-                if int(rr.get("pid") or 0) != me:
-                    return {"ok": True, "served_runs": runs_done, "replaced": True}
+                if not _mine(rr):
+                    return _replaced()
+                # A restart left by an earlier runner: never start a second one beside it.
+                reaped = _reap_dead_runner(st, project)
+                orphan = any(x.get("result") == "running" and _child_alive(x)
+                             for x in st.get("runs", []))
                 pend = _pending(st)
                 if not pend:
                     st["runner"] = None
@@ -945,8 +1038,8 @@ def serve(project: str | None, *, window: float | None = None, retry: float | No
                 retry_at = float(rr.get("retry_at") or 0)
                 now = _now()
                 due = (retry_at and now >= retry_at) or (not retry_at and (down or now >= fa))
-                if not due:
-                    nxt = retry_at or fa
+                if orphan or not due:
+                    nxt = now + poll if orphan else retry_at or fa
                     rr.update({"state": "retry" if retry_at else "window",
                                "fires_at": nxt, "heartbeat_at": now})
                     st["runner"] = rr
@@ -975,6 +1068,7 @@ def serve(project: str | None, *, window: float | None = None, retry: float | No
                                "heartbeat_at": now, "fires_at": None})
                     st["runner"] = rr
                     _save(project, st)
+            _release_stale_leases(project, reaped)
             if batch is None:
                 _sleep(nap)
                 continue
@@ -987,6 +1081,8 @@ def serve(project: str | None, *, window: float | None = None, retry: float | No
                     f"rebuild broker: {len(batch)} request(s): " + ", ".join(tasks))
                 stale_reruns, stale_files = 0, []
                 while True:
+                    if not _still_registered():
+                        return _replaced()
                     started = _now()
                     try:
                         code, extra_err = run(cmd, env, log, _beat), None
@@ -1020,7 +1116,11 @@ def serve(project: str | None, *, window: float | None = None, retry: float | No
             with _held():
                 st = _load(project)
                 rr = st.get("runner") or {}
+                if not _mine(rr):
+                    break
+                rr.pop("restart", None)
                 rec = _run_for(st, run_id) or {}
+                rec.pop("restart", None)
                 rec.update({"finished_at": _now(), "exit_code": code})
                 if result == "deferred":
                     defers = int(rr.get("deferrals") or 0) + 1
@@ -1054,13 +1154,16 @@ def serve(project: str | None, *, window: float | None = None, retry: float | No
                 st["runner"] = rr
                 _prune(st)
                 _save(project, st)
+        # Only the `break` above ends the loop: replaced while the restart ran.
+        _release_stale_leases(project, {"agents": _stale_rebuild_agents(str(log))})
+        return _replaced()
     except BaseException:
         # A dying runner must not leave a claim that blocks its replacement until it goes stale.
         with contextlib.suppress(Exception), \
                 _locked(project, give_up_at=_now() + LOCK_PATIENCE):
             st = _load(project)
             rr = st.get("runner") or {}
-            if int(rr.get("pid") or 0) == me:
+            if _mine(rr):
                 st["runner"] = None
                 _save(project, st)
         raise
