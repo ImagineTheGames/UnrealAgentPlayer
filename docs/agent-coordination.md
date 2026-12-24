@@ -649,3 +649,16 @@ so TTL alone cannot tell it from an abandoned lease.
 - A fresh non-rebuild exclusive lease is not granted while the editor process is up and Remote
   Control does not answer (`editor_not_answering`). The waiter keeps its place. This covers the
   case where the call already timed out and its lease lapsed while the dialog is still open.
+
+## Silent but alive is busy (17tm467jc2e)
+
+- A `pie`/`level` lease is released as `editor_unresponsive` only when Remote Control has been
+  silent for the grace AND the editor log has not been written for `UAP_LOG_MOVING_SECONDS`
+  (300 s; 0 turns the check off).
+- The log is the editor's `-abslog=` file, else `Saved/Logs/<Project>.log`. If it cannot be read,
+  the silence alone decides, as before.
+- A gone editor process still releases the lease at once.
+- A hung editor that keeps writing its log keeps the lease for at most `UAP_BUSY_HOLD_MAX`
+  (900 s) of continuous Remote Control silence, as watched by waiters, then is released. A call of
+  the holder still in flight at that point is let finish first (`UAP_BLOCKED_HOLD_MAX`).
+- A hung editor whose log stops is released once the log has been quiet for 300 s.
