@@ -153,7 +153,9 @@ def _fake_unreal(actor, pawn):
     u = types.ModuleType("unreal")
     u.Actor, u.SceneComponent, u.PrimitiveComponent = Actor, SceneComponent, PrimitiveComponent
     u.Vector, u.Transform = Vector, Transform
-    u.find_object = lambda lvl, name: actor if name.lower() == actor.get_name().lower() else None
+    u.find_object = lambda outer, name: (
+        "level" if name == "PersistentLevel" else
+        actor if outer == "level" and name.lower() == actor.get_name().lower() else None)
     pc = types.SimpleNamespace(get_controlled_pawn=lambda: pawn)
     u.GameplayStatics = types.SimpleNamespace(
         get_player_controller=lambda w, i: pc, get_all_actors_of_class=lambda w, c: [])
@@ -169,7 +171,7 @@ def _run(code):
     actor, pawn = Actor("SOBookItem_1"), Pawn()
     saved = sys.modules.get("unreal")
     sys.modules["unreal"] = _fake_unreal(actor, pawn)
-    world = types.SimpleNamespace(persistent_level=object())
+    world = types.SimpleNamespace()   # like the real one: no persistent_level
     ns = {"UAP_WORLD": world, "__name__": "__main__"}
     out = io.StringIO()
     LIVE.clear()

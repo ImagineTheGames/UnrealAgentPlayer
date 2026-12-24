@@ -43,8 +43,6 @@ class _Outer:
 
 
 class World(_W):
-    persistent_level = object()
-
     def get_outer(self):
         return _Outer()
 
@@ -101,7 +99,8 @@ def _fake_unreal(mover):
     u.MovementComponent = object
     u.NetRole = types.SimpleNamespace(ROLE_AUTHORITY="AUTH")
     u.log = lambda *_a: None
-    u.find_object = lambda lvl, name: mover if name.endswith(mover.get_name()) else None
+    u.find_object = lambda outer, name: (
+        "level" if name == "PersistentLevel" else mover if name.endswith(mover.get_name()) else None)
     u.GameplayStatics = types.SimpleNamespace(
         get_player_controller=lambda w, i: mover._ctl, get_all_actors_of_class=lambda w, c: [mover])
     mover._ctl.get_controlled_pawn = lambda: mover
