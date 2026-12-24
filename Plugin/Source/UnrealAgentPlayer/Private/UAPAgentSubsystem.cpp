@@ -86,7 +86,8 @@ void UUAPAgentSubsystem::Initialize(FSubsystemCollectionBase& Collection)
     HCancelPIE     = FEditorDelegates::CancelPIE.AddUObject(this, &UUAPAgentSubsystem::OnCancelPIE);
     HPreMapLoad    = FEditorDelegates::OnMapLoad.AddUObject(this, &UUAPAgentSubsystem::OnPreMapLoad);
     const UUAPAgentSettings* Settings = GetDefault<UUAPAgentSettings>();
-    LogCapture = MakeShared<FAgentLogCapture>(Settings ? Settings->LogBufferCapacity : 4096);
+    LogCapture = MakeShared<FAgentLogCapture>(
+        Settings ? Settings->LogBufferCapacity : 4096, Settings && Settings->bCaptureVerboseAndBelow);
     GLog->AddOutputDevice(LogCapture.Get());
 
     // Expose this subsystem over RemoteControl from Initialize (reliably runs) rather than
@@ -557,11 +558,15 @@ FString UUAPAgentSubsystem::GetLogsSince(
     }
     TArray<FAgentLogEntry> Entries;
     int64 Cursor = AfterCursor;
+    int64 Floor = 0;
+    int64 HeadCursor = 0;
     FName CatName = CategoryFilter.IsEmpty() ? NAME_None : FName(*CategoryFilter);
-    LogCapture->ReadSince(AfterCursor, MaxLines, CatName, MinVerbosity, Entries, Cursor);
+    LogCapture->ReadSince(AfterCursor, MaxLines, CatName, MinVerbosity, Entries, Cursor, Floor, HeadCursor);
 
     TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
     Root->SetNumberField(TEXT("cursor"), (double)Cursor);
+    Root->SetNumberField(TEXT("floor"), (double)Floor);
+    Root->SetNumberField(TEXT("head"), (double)HeadCursor);
     TArray<TSharedPtr<FJsonValue>> Arr;
     for (const FAgentLogEntry& E : Entries)
     {

@@ -4106,7 +4106,7 @@ _LOG_SCAN_MAX = 200000
 
 
 def _log_scan(after: int, category: str, verbosity: str, project,
-              chunk: int, max_records: int) -> tuple[list, bool]:
+              chunk: int, max_records: int, meta: dict | None = None) -> tuple[list, bool]:
     """Every retained record past `after` that passes the plugin-side filters, oldest first.
 
     One `GetLogsSince` cannot answer this. `FAgentLogCapture::ReadSince`
@@ -4123,6 +4123,10 @@ def _log_scan(after: int, category: str, verbosity: str, project,
     reached the newest record. Returns (records, scan_complete, resume_cursor) -- the resume
     cursor is the plugin's OWN reported cursor from the last page, which is what a follow-up
     `log since` should be given, not something re-derived from the records.
+
+    `meta`, when given, receives the plugin's retained `floor` (oldest cursor held) and `head`
+    (newest assigned) from the last page. A plugin that predates them leaves the keys unset
+    (ClickUp 17tm466fyyp).
     """
     records: list = []
     cursor = after
@@ -4135,6 +4139,10 @@ def _log_scan(after: int, category: str, verbosity: str, project,
         page = parsed.get("lines") or []
         records.extend(page)
         reported = int(parsed.get("cursor") or cursor)
+        if meta is not None:
+            for key in ("floor", "head"):
+                if parsed.get(key) is not None:
+                    meta[key] = int(parsed[key])
         if len(page) < chunk:
             return records, True, reported
         if reported <= cursor:
@@ -4146,7 +4154,8 @@ def _log_scan(after: int, category: str, verbosity: str, project,
             return records, False, reported
 
 
-def _log_dropped(after: int, first_returned: int | None, project) -> tuple[int, int | None]:
+def _log_dropped(after: int, first_returned: int | None, project,
+                 meta: dict | None = None) -> tuple[int, int | None]:
     """How many records between `after` and the oldest SURVIVING record were evicted.
 
     Capture cursors are handed out by a single `NextCursor++` per log record, so they are
@@ -4164,6 +4173,12 @@ def _log_dropped(after: int, first_returned: int | None, project) -> tuple[int, 
     """
     if first_returned is not None and first_returned <= after + 1:
         return 0, first_returned
+    if meta is not None and "floor" in meta and "head" in meta:
+        # The plugin reports the retained floor and head itself: no probe call needed.
+        if meta["head"] <= after:
+            return 0, None
+        oldest = max(meta["floor"], after + 1)
+        return max(0, meta["floor"] - after - 1), oldest
     probe = _rc_require("GetLogsSince",
                         {"AfterCursor": after, "MaxLines": 1,
                          "CategoryFilter": "", "MinVerbosity": "VeryVerbose"},
@@ -4245,6 +4260,29 @@ def _audio(args) -> int:
     return 0 if body.get("ok") else 1
 
 
+_LOG_CAPTURE_OBJ = "/Script/UnrealAgentPlayerRuntime.Default__UAPLogCaptureLibrary"
+
+
+def _log_verbose(args) -> int:
+    """`uap log verbose <Category> [--very | --off]`: raise ONE category and have the plugin's ring
+    keep its Verbose records until the process exits (ClickUp 17tm466g07n)."""
+    t0 = time.monotonic()
+    try:
+        body = _rc_object_json(
+            _LOG_CAPTURE_OBJ, "SetVerboseCapture",
+            {"Category": args.verbose_category, "bEnable": not args.off, "bVeryVerbose": args.very},
+            args.project, needs="capturing Verbose records (uap log verbose); sync + rebuild the plugin")
+        if body.get("ok") and not args.off:
+            body["next"] = ("read with --verbosity " + ("VeryVerbose" if args.very else "Verbose")
+                            + f" --category {body.get('category')}; the default read stops at Log")
+    except (AgentError, json.JSONDecodeError) as exc:
+        body = _err(exc)
+    _capture("log:verbose", {"category": args.verbose_category, "off": args.off}, body,
+             int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body.get("ok") else 1
+
+
 def _log(args) -> int:
     """Read the editor's log through the plugin's in-process capture, so log evidence lands in
     the report instead of being tailed out-of-band with shell tools -- and so it targets the
@@ -4291,8 +4329,9 @@ def _log(args) -> int:
             # exhausted in ONE call (a page of exactly `chunk` cannot).
             chunk = min(max(limit, 1) + 1, _LOG_SCAN_CHUNK) if sub == "tail" \
                 else max(_LOG_SCAN_CHUNK, limit)
+            scan_meta: dict = {}
             scanned, scan_complete, resume = _log_scan(after, args.category, args.verbosity,
-                                                       args.project, chunk, max_scan)
+                                                       args.project, chunk, max_scan, scan_meta)
             cursors = [int(ln.get("cursor", 0)) for ln in scanned
                        if ln.get("cursor") is not None]
             lines = scanned
@@ -4337,7 +4376,7 @@ def _log(args) -> int:
                 body["scan_incomplete"] = True
                 warnings.append(_LOG_SCAN_BOUND_NOTE.format(scanned=len(scanned)))
             dropped, oldest = _log_dropped(after, min(cursors) if cursors else None,
-                                           args.project)
+                                           args.project, scan_meta)
             body["oldest_cursor"] = oldest
             body["dropped"] = dropped
             if dropped:
@@ -4346,7 +4385,8 @@ def _log(args) -> int:
             elif oldest is None and not scanned:
                 # Nothing at all past the cursor. Honest when the cursor is at the head, a lie
                 # when it is past it -- so only here, where it can matter, pay for the head.
-                head = int(_rc_require("GetLogCursor", {}, args.project, _NEEDS_LOG) or 0)
+                head = scan_meta["head"] if "head" in scan_meta else int(
+                    _rc_require("GetLogCursor", {}, args.project, _NEEDS_LOG) or 0)
                 body["head_cursor"] = head
                 if after > head:
                     body["stale_cursor"] = True
@@ -7210,6 +7250,14 @@ def build_parser() -> argparse.ArgumentParser:
     lc.add_argument("--raw", action="store_true",
                     help="print only the bare integer (for `$(uap log cursor --raw)`)")
     lc.set_defaults(func=_log)
+    lv = lgs.add_parser("verbose", parents=[proj],
+                        help="keep ONE category's Verbose lines in the ring (off by default)")
+    lv.add_argument("verbose_category", metavar="category", help="exact log category, e.g. LogIrisRpc")
+    lvx = lv.add_mutually_exclusive_group()
+    lvx.add_argument("--very", action="store_true", help="raise to VeryVerbose instead of Verbose")
+    lvx.add_argument("--off", action="store_true",
+                     help="put the category back to its default and stop keeping its Verbose lines")
+    lv.set_defaults(func=_log_verbose)
 
     # Sound starts, from the plugin's in-engine ring (ClickUp 17tm46749xn).
     au = sub.add_parser("audio", help="did a one-shot sound start? (cursor-based, name-filtered)")
