@@ -516,6 +516,8 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
 
     # A crashing editor can drop the socket a little before its process is gone.
     DEAD_EDITOR_WAIT = 10.0
+    # How long each open_connection waits for the editor to connect back before re-sending.
+    CONNECT_BACK_WAIT = 2.0
 
     def _died_error(self) -> AgentError | None:
         """UE_EDITOR_DIED when the process this call was running on has exited, else None."""
@@ -999,7 +1001,7 @@ _uap_out = json.dumps({'project': unreal.Paths.get_project_file_path(),
         # Only the address we advertise: nothing off this machine can reach the command port.
         cmd_server.bind((self._command_ip, 0))
         cmd_server.listen(1)
-        cmd_server.settimeout(2.0)
+        cmd_server.settimeout(self.CONNECT_BACK_WAIT)
         cmd_port = cmd_server.getsockname()[1]
         # Foreign replies refused during this exchange. Kept so a caller -- and the stress
         # harness -- can SEE that a crossing happened and was caught, not infer it.
