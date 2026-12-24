@@ -46,7 +46,7 @@ def pushed_worktree(tmp_path: Path):
 
     def git(cwd: Path, *args: str) -> str:
         done = subprocess.run(
-            ["git", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=120
+            ["git", *args], cwd=cwd, env=env, capture_output=True, text=True, check=False, timeout=120
         )
         assert done.returncode == 0, f"git {args}: {done.stdout}{done.stderr}"
         return done.stdout.strip()
