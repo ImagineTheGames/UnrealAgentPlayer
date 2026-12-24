@@ -1489,7 +1489,8 @@ def _rc_batch(args) -> int:
     cmds = list(args.commands)
     for c in cmds:
         net = (_quit_console_refusal(str(c)) or _net_emulation_refusal(str(c), args.project, scan=False)
-               or _automation_pie_refusal(str(c), args.project, scan=False))
+               or _automation_pie_refusal(str(c), args.project, scan=False)
+               or _game_console_py_refusal(str(c), getattr(args, "instance", None)))
         if net:
             _emit({"ok": False, "error": net})
             return 1
@@ -1666,7 +1667,9 @@ def _rc(args) -> int:
     if func == "ExecuteConsoleCommand":
         net = (_quit_console_refusal(str(params.get("Command", "")))
                or _net_emulation_refusal(str(params.get("Command", "")), args.project, scan=False)
-               or _automation_pie_refusal(str(params.get("Command", "")), args.project, scan=False))
+               or _automation_pie_refusal(str(params.get("Command", "")), args.project, scan=False)
+               or _game_console_py_refusal(str(params.get("Command", "")),
+                                           getattr(args, "instance", None)))
         if net:
             _emit({"ok": False, "error": net})
             return 1
@@ -1964,7 +1967,7 @@ def _exec(args) -> int:
     if not net and not getattr(args, "unsafe_level_load", False)             and getattr(args, "level_guard", "refuse") != "warn":
         net = _exec_travel_refusal(code)
     if not net and _EXEC_EDITOR_ONLY_RE.search(scan) and _standalone_instance_selected(args, None):
-        net = _exec_editor_only_refusal(scan)
+        net = _exec_editor_only_refusal(scan, getattr(args, "instance", None))
     if net:
         body = {"ok": False, "error": net}
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
@@ -5372,13 +5375,44 @@ def _exec_matprop_loop_refusal(code: str) -> str | None:
             "use (e.g. MP_BASE_COLOR, MP_NORMAL), one explicit call each. The script was NOT run.")
 
 
+# What to call INSTEAD on a standalone -game client, per group of editor-only names [17tm467ju8a].
+# {i} is the --instance selector the caller used.
+_USE_GAME_STATE = ("read game state with `uap rc CallTestHelper Name=<Class::Function> --instance {i}` "
+                   "(list: `uap helpers --instance {i}`), `uap read-ui --instance {i}` or "
+                   "`uap log tail --instance {i}`; run a command in its world with "
+                   "`uap console <command> --instance {i}`")
+_USE_ACTORS = ("watch an actor with `uap sample start <actor> <property> --instance {i}`, move one "
+               "with `uap actor teleport <actor> ... --instance {i}`, or call a test helper with "
+               "`uap rc CallTestHelper`")
+_USE_ASSETS = ("`unreal.load_asset(<path>)` to read an asset in the client; to edit or save one, run "
+               "the script on the editor")
+_USE_LEVEL = ("`uap console open <map> --instance {i}` to travel the client (`uap level` is editor "
+              "only)")
+_EDITOR_ONLY_USE_INSTEAD = {
+    "EditorLevelLibrary": _USE_GAME_STATE,
+    "UnrealEditorSubsystem": _USE_GAME_STATE,
+    "EditorUtilitySubsystem": _USE_GAME_STATE,
+    "EditorUtilityLibrary": _USE_GAME_STATE,
+    "get_editor_subsystem": _USE_GAME_STATE,
+    "EditorActorSubsystem": _USE_ACTORS,
+    "EditorFilterLibrary": _USE_ACTORS,
+    "LayersSubsystem": _USE_ACTORS,
+    "LevelEditorSubsystem": _USE_LEVEL,
+    "EditorLevelUtils": _USE_LEVEL,
+    "EditorLoadingAndSavingUtils": _USE_LEVEL,
+    "EditorAssetLibrary": _USE_ASSETS,
+    "EditorStaticMeshLibrary": _USE_ASSETS,
+    "StaticMeshEditorSubsystem": _USE_ASSETS,
+    "SkeletalMeshEditorSubsystem": _USE_ASSETS,
+    "AssetEditorSubsystem": _USE_ASSETS,
+    "MaterialEditingLibrary": _USE_ASSETS,
+}
 _EXEC_EDITOR_ONLY_RE = re.compile(
-    r"\b(EditorLevelLibrary|EditorAssetLibrary|EditorActorSubsystem|LevelEditorSubsystem|"
-    r"EditorUtilityLibrary|EditorFilterLibrary|EditorStaticMeshLibrary|UnrealEditorSubsystem)\b|"
+    r"\b(" + "|".join(n for n in _EDITOR_ONLY_USE_INSTEAD if n != "get_editor_subsystem") + r")\b|"
     r"\b(get_editor_subsystem)\s*\(\s*(?!(?:unreal\s*\.\s*)?UAP)\w")
 
 
-def _exec_editor_only_refusal(code: str) -> str | None:
+def _exec_editor_only_refusal(code: str, instance: str | None = None) -> str | None:
     """Refusal for editor-only Python modules aimed at a `-game` client [17tm466fbe0]. The classes
     exist there (WITH_EDITOR is true) so a getattr guard passes, but the call dereferences editor
     state that is absent and ends the client (EXCEPTION_ACCESS_VIOLATION in EvalString)."""
@@ -5386,10 +5420,40 @@ def _exec_editor_only_refusal(code: str) -> str | None:
     if not m:
         return None
     name = m.group(1) or m.group(2)
+    use = _EDITOR_ONLY_USE_INSTEAD[name].format(i=instance or "pid:<n>")
     return ("refusing: editor-only module `" + name + "` on a -game client crashes it "
-            "(access violation in FPythonScriptPlugin::EvalString, 17tm466fbe0). Read state with "
-            "`uap rc CallTestHelper` or the client -ABSLOG log instead; run this script on the "
-            "editor (no --instance, or --instance editor). The script was NOT run.")
+            "(access violation in FPythonScriptPlugin::EvalString, 17tm466fbe0). Use instead: "
+            + use + ". Or run this script on the editor (no --instance, or --instance editor). "
+            "The script was NOT run.")
+
+
+# The `py` console command runs Python in the process that receives it: the same crash, by a
+# route that never passes through `uap exec` [17tm467ju8a].
+_CONSOLE_PY_RE = re.compile(r"^\s*(?:defer\s+)?py\s+(?P<body>.+)$", re.IGNORECASE | re.DOTALL)
+_CONSOLE_PY_FILE_RE = re.compile(r'^(?:"(?P<quoted>[^"]+\.py)"|(?P<bare>\S+\.py))(?:\s|$)',
+                                 re.IGNORECASE)
+
+
+def _game_console_py_refusal(command: str, instance: str | None) -> str | None:
+    """Refusal for a `py <code|file.py>` console command naming editor-only modules, when the
+    resolved --instance target is a standalone -game client. A .py file the CLI cannot read (a
+    path only the engine can resolve) is not scanned."""
+    tgt = _RC_TARGET[0]
+    m = _CONSOLE_PY_RE.match(command or "")
+    if not m or not (tgt and tgt.get("role") == "game"):
+        return None
+    source = m.group("body").strip()
+    script = None
+    fm = _CONSOLE_PY_FILE_RE.match(source)
+    if fm:
+        path = fm.group("quoted") or fm.group("bare")
+        if os.path.isfile(path):
+            script = path
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                source = fh.read()
+    included = _exec_included_source(source, script)
+    refusal = _exec_editor_only_refusal(source + "\n" + (included or ""), instance)
+    return refusal and refusal.replace("The script was NOT run.", "The command was NOT sent.")
 
 
 def _exec_travel_refusal(code: str) -> str | None:
@@ -5743,6 +5807,8 @@ DRIVE + OBSERVE
   uap exec "<python>"             run `import unreal; ...` in the editor (escape hatch)
                                   REFUSED on a -game --instance when it names editor-only modules
                                   (EditorLevelLibrary, UnrealEditorSubsystem ...): they crash the client.
+                                  The refusal names what to call instead. `py ...` sent with
+                                  console / rc / rc-batch to that client is refused the same way.
   uap read-ui                     dump on-screen UMG: [{text, x, y}, ...] + focused
                                   A hit means the widget EXISTS and its own visibility is on, NOT
                                   that it is drawn: a widget inside a Collapsed/Hidden parent can
