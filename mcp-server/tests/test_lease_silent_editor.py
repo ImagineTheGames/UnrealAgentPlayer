@@ -45,14 +45,14 @@ def _hold():
     assert co.acquire(PROJ, "exclusive", reason="pie", agent="holder", pid=0, wait=0)["granted"]
 
 
-def _silent_past_the_grace(monkeypatch):
+def _silent_past_the_grace(monkeypatch, silent_for=300):
     """Hold a pie lease, then make Remote Control silent long enough to be evicted on that alone."""
     _hold()
     monkeypatch.setattr(co, "_rc_probe", lambda project: False)
     co._RC_CACHE.clear()
     state = co._load(PROJ)
     now = time.time()
-    state.update(rc_down_since=now - 300, rc_down_last=now - 10, rc_down_count=5)
+    state.update(rc_down_since=now - silent_for, rc_down_last=now - 10, rc_down_count=5)
     co._save(PROJ, state)
     co.acquire(PROJ, "exclusive", reason="relaunch", agent="restart", pid=0, wait=0)
     return co.status(PROJ)
@@ -68,6 +68,13 @@ def test_silent_editor_with_a_quiet_log_loses_the_hold(editor, monkeypatch):
     _quiet_for(editor["log"], 600)
     st = _silent_past_the_grace(monkeypatch)
     assert st["last_eviction"]["why"] == co.EVICT_EDITOR_UNRESPONSIVE, st
+
+
+def test_a_moving_log_keeps_the_hold_only_up_to_the_cap(editor, monkeypatch):
+    """A hung editor can go on writing its log, and its holder's calls renew the TTL."""
+    st = _silent_past_the_grace(monkeypatch, silent_for=co.BUSY_HOLD_MAX + 1)
+    assert st["exclusive"] is None, st
+    assert st["last_eviction"]["why"] == co.EVICT_EDITOR_UNRESPONSIVE
 
 
 def test_gone_process_loses_the_hold_even_with_a_fresh_log(editor):

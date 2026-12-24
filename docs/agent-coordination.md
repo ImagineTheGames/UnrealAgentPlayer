@@ -658,4 +658,7 @@ so TTL alone cannot tell it from an abandoned lease.
 - The log is the editor's `-abslog=` file, else `Saved/Logs/<Project>.log`. If it cannot be read,
   the silence alone decides, as before.
 - A gone editor process still releases the lease at once.
-- A hung editor that keeps writing its log keeps the lease until the holder stops calling (TTL).
+- A hung editor that keeps writing its log keeps the lease for at most `UAP_BUSY_HOLD_MAX`
+  (900 s) of continuous Remote Control silence, as watched by waiters, then is released. A call of
+  the holder still in flight at that point is let finish first (`UAP_BLOCKED_HOLD_MAX`).
+- A hung editor whose log stops is released once the log has been quiet for 300 s.

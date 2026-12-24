@@ -817,7 +817,8 @@ _editor_probe: Callable[[str | None], bool | None] = editor_running
 #                      non-rebuild exclusive lease is granted (the waiter stays queued, FIFO among
 #                      its peers, and is told `editor_down`);
 #   * RC_EVICT_GRACE   a pie/level lease held on that editor is auto-released, unless the editor
-#                      log still moves (`_log_still_moves`): that editor is busy.
+#                      log still moves (`_log_still_moves`): that editor is busy. Never past
+#                      BUSY_HOLD_MAX of silence, moving log or not.
 # Fail safe as ever: an undecidable probe (None) changes nothing and clears nothing.
 EVICT_EDITOR_UNRESPONSIVE = "editor_unresponsive"
 RC_DOWN_GRACE = 30.0
@@ -1055,11 +1056,18 @@ def _mid_rebuild(state: dict) -> bool:
 # A silent Remote Control alone does not prove a hang: a level load, a shader compile or a long
 # cook can hold the game thread past RC_EVICT_GRACE while the editor keeps writing its log. Such
 # an editor is BUSY, not dead, and keeps its holder's lease.
+# A hung editor can go on writing its log (a spinning loop, another thread), and the holder's own
+# calls keep renewing the TTL, so the log excuses at most this much continuous silence.
 LOG_MOVING_SECONDS = 300.0
+BUSY_HOLD_MAX = 900.0
 
 
 def log_moving_seconds() -> float:
     return _env_seconds("UAP_LOG_MOVING_SECONDS", LOG_MOVING_SECONDS)
+
+
+def busy_hold_max() -> float:
+    return _env_seconds("UAP_BUSY_HOLD_MAX", BUSY_HOLD_MAX)
 
 
 def editor_log_age(project: str | None) -> float | None:
@@ -1140,7 +1148,7 @@ def _evict_dead_editor(state: dict, project: str | None,
         if (rc is not False or count < rc_evict_confirms() or last is None
                 or _now() - float(last) > rc_streak_gap()):
             return None                  # one stale/lone reading is not a hang
-        if _log_still_moves(project):
+        if down < busy_hold_max() and _log_still_moves(project):
             return None                  # silent but still writing its log: busy, not dead
         evidence = {"unreachable_readings": count, "first_unreachable_s_ago": round(down),
                     "last_unreachable_s_ago": round(_now() - float(last)),
