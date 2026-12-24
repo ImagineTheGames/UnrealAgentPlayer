@@ -96,6 +96,8 @@ def _no_live_editor_probe(monkeypatch):
     monkeypatch.setattr(_coordination, "_editor_probe", lambda project: None)
     # Same for the hung-editor (Remote Control) probe: "cannot tell" never gates or evicts.
     monkeypatch.setattr(_coordination, "_rc_probe", lambda project: None)
+    # ...and the editor-log probe behind it: a developer's real log must not keep a test's lease.
+    monkeypatch.setattr(_coordination, "_log_probe", lambda project: None)
     _coordination._RC_CACHE.clear()
     monkeypatch.setenv("UAP_RC_LIVENESS", "0")      # child processes of a test inherit the stub
     # Same for the machine lock's live-PIE probe, which the CLI wires to a real RC call: with no
