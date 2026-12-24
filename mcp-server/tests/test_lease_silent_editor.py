@@ -73,7 +73,8 @@ def test_silent_editor_with_a_quiet_log_loses_the_hold(editor, monkeypatch):
 def test_a_moving_log_keeps_the_hold_only_up_to_the_cap(editor, monkeypatch):
     """A hung editor can go on writing its log, and its holder's calls renew the TTL."""
     st = _silent_past_the_grace(monkeypatch, silent_for=co.BUSY_HOLD_MAX + 1)
-    assert st["exclusive"] is None, st
+    assert st["exclusive"]["agent"] == "restart", st      # the queued relaunch got it
+    assert st["last_eviction"]["agent"] == "holder"
     assert st["last_eviction"]["why"] == co.EVICT_EDITOR_UNRESPONSIVE
 
 
