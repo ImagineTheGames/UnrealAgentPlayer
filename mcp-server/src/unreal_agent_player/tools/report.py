@@ -7,6 +7,7 @@ from unreal_agent_player.errors import ErrorCode, error_response, ok_response
 from unreal_agent_player.reporting import session as sess
 from unreal_agent_player.reporting import viewer as _viewer
 from unreal_agent_player.reporting.render import render
+from unreal_agent_player.tools import machine as _machine
 
 
 def _no_session() -> dict[str, Any]:
@@ -76,7 +77,12 @@ async def report_finish(*, rc: Any = None, py_exec: Any = None,
                 # Shared editor: only the session's owner stops PIE (ClickUp 17tm467ee1c, same
                 # gap the CLI closed in 17tm466wp41). Identity = $UAP_AGENT_ID, else this pid.
                 who = _coord.default_agent_id()
-                own = _coord.pie_ownership(getattr(s, "project", None) or None, who)
+                # The PIE is in the editor this SERVER drives, so ask about that project; the
+                # report's project is free text and only matters when the server is unpinned.
+                proj = _machine.machine_project()
+                own = _coord.pie_ownership(proj or None, who)
+                if not own["owner"] and not proj and getattr(s, "project", None):
+                    own = _coord.pie_ownership(s.project, who)
                 if not own["owner"]:
                     pie_left_running = (f"PIE left running: caller {who!r} does not own it "
                                         f"({own['reason']}). Stop it as its owner or with "
