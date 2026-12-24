@@ -92,3 +92,63 @@ def test_exec_file_scan_code_refused(capsys):
               script_path=None, level_guard="warn")
     assert cli._exec(a) == 1
     assert "EditorAssetLibrary" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", sorted(cli._EDITOR_ONLY_USE_INSTEAD))
+def test_every_name_says_what_to_call_instead(name):
+    code = ("unreal.get_editor_subsystem(unreal.Foo)" if name == "get_editor_subsystem"
+            else f"unreal.{name}.x()")
+    msg = cli._exec_editor_only_refusal(code, "pid:123")
+    assert "Use instead: " in msg and "{i}" not in msg
+    assert msg.endswith("The script was NOT run.")
+
+
+def test_get_game_world_names_the_replacement(capsys):
+    """The script behind crash 5A264ED9."""
+    assert cli._exec(_args("unreal.EditorLevelLibrary.get_game_world()")) == 1
+    err = json.loads(capsys.readouterr().out)["error"]
+    assert "uap rc CallTestHelper" in err and "--instance pid:123" in err
+
+
+_PY = "py unreal.EditorLevelLibrary.get_game_world()"
+
+
+def _main(monkeypatch, argv, role="game"):
+    sent = []
+    target = {"port": 1, "preset": "x", "pid": 123, "role": role}
+    monkeypatch.setattr(cli, "_resolve_instance_target", lambda *a, **k: target)
+    monkeypatch.setattr(cli, "_keepalive_lease", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_rc_call", lambda f, p, proj=None: sent.append((f, p)) or "ok")
+    monkeypatch.setattr(cli, "_live_contract", lambda p: None)
+    return cli.main(argv), sent
+
+
+@pytest.mark.parametrize("argv", [
+    ["console", _PY],
+    ["console", "DEFER " + _PY],
+    ["rc", "ExecuteConsoleCommand", json.dumps({"Command": _PY})],
+    ["rc-batch", "stat fps", _PY],
+])
+def test_console_py_refused_on_game(argv, monkeypatch, capsys):
+    rc, sent = _main(monkeypatch, [*argv, "--instance", "pid:123"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 1 and sent == []
+    assert "Use instead: " in out["error"] and "The command was NOT sent." in out["error"]
+
+
+def test_console_py_file_refused_on_game(tmp_path, monkeypatch, capsys):
+    script = tmp_path / "s p.py"
+    script.write_text("import unreal\nunreal.EditorAssetLibrary.load_asset('x')\n")
+    rc, sent = _main(monkeypatch, ["console", f'py "{script}"', "--instance", "pid:123"])
+    assert rc == 1 and sent == []
+    assert "EditorAssetLibrary" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command,role", [
+    (_PY, "editor"),
+    ("py print(1)", "game"),
+    ("stat fps", "game"),
+])
+def test_console_still_sent(command, role, monkeypatch, capsys):
+    rc, sent = _main(monkeypatch, ["console", command, "--instance", "pid:123"], role)
+    assert rc == 0 and sent[0][1]["Command"] == command

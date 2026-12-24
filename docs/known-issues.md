@@ -971,6 +971,11 @@ CLI-only. No plugin change, no rebuild, no change under `Plugin/Source/`. Covere
 
 ## 31. An editor-only Python call KILLS a `-game` client outright -- GUIDANCE (+ guard rail)
 
+**Guard (17tm466fbe0, 17tm467ju8a):** `uap exec` / `exec-file`, and a `py ...` command sent with
+`uap console` / `rc ExecuteConsoleCommand` / `rc-batch`, refuse editor-only names when `--instance`
+is a `-game` client. Nothing is sent; the message names what to call instead. A `.py` path that
+only the engine can resolve is not scanned.
+
 Not a `uap` defect, but the thing that made #30 expensive, and worth knowing before anyone
 deliberately targets a client with `--instance`.
 
