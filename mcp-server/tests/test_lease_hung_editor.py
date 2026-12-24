@@ -4,13 +4,16 @@
 four `relaunch-preflight` (Restart-Editor) waiters sat behind pie waiters, so nobody could recover
 without releasing by hand. The process-gone case was already handled (test_lease_dead_editor.py);
 these pin the process-alive case: relaunch jumps the queue, no pie is granted on a dead editor, and
-a pie lease held on one is released after a grace. Every probe is faked.
+a pie lease held on one is released after a grace. Every probe is faked, and so is the clock
+(17tm467jcm9): against real time a loaded machine let the 0.2s grace pass between two statements.
 """
 import time
+from types import SimpleNamespace
 
 import pytest
 
 import unreal_agent_player.coordination as co
+from tests._rebuild_fakes import Clock
 
 PROJ = "demo"
 
@@ -32,6 +35,15 @@ def _env(tmp_path, monkeypatch):
     monkeypatch.setattr(co, "_editor_probe", lambda project: True)   # process IS running
 
 
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    """The only time lease code sees: it moves when a test or a poll loop sleeps, never by itself.
+    Starts at the real time, because the file lock compares it with file mtimes."""
+    c = Clock(time.time())
+    monkeypatch.setattr(co, "time", SimpleNamespace(time=c.now, sleep=c.sleep))
+    return c
+
+
 class Rc:
     """Controllable Remote Control probe."""
     def __init__(self, monkeypatch, answer=False):
@@ -40,7 +52,7 @@ class Rc:
 
 
 def _wait_down():
-    time.sleep(0.3)         # past the 0.2s down grace
+    co.time.sleep(0.3)      # past the 0.2s down grace
 
 
 def _queue():
@@ -112,14 +124,14 @@ def test_fifo_is_kept_while_the_editor_is_up(monkeypatch):
     assert _queue() == ["p1", "rl", "p2"]
 
 
-def test_pie_lease_on_a_hung_editor_is_released_after_the_grace(monkeypatch):
+def test_pie_lease_on_a_hung_editor_is_released_after_the_grace(monkeypatch, clock):
     rc = Rc(monkeypatch, True)
     assert _ask("tooltips", "pie")["granted"]
     rc.answer = False
     _ask("rl", "relaunch-preflight", wait=30, max_block=0.01)     # notices: down_since set
     assert co.status(PROJ)["exclusive"]["agent"] == "tooltips", "evicted inside the grace"
     for _ in range(4):                                # a continuous watch, each reading < gap
-        time.sleep(0.55)
+        clock.sleep(0.55)
         _ask("rl", "relaunch-preflight", wait=30, max_block=0.01)
     r = _ask("rl", "relaunch-preflight", wait=0.5, max_block=0.4)
     assert r["granted"], r
@@ -132,15 +144,15 @@ def test_pie_lease_on_a_hung_editor_is_released_after_the_grace(monkeypatch):
     assert "consecutive" in note["message"] and "probes" in note["message"]
 
 
-def test_a_brief_stall_that_recovers_never_evicts_or_refuses(monkeypatch):
+def test_a_brief_stall_that_recovers_never_evicts_or_refuses(monkeypatch, clock):
     rc = Rc(monkeypatch, True)
     assert _ask("holder", "pie")["granted"]
     rc.answer = False
     _ask("w", "pie", wait=30, max_block=0.01)
-    time.sleep(0.1)                           # inside the 0.2s grace
+    clock.sleep(0.1)                          # inside the 0.2s grace
     rc.answer = True                          # level finished loading
     _ask("w", "pie", wait=30, max_block=0.01)
-    time.sleep(0.8)
+    clock.sleep(0.8)
     _ask("w", "pie", wait=30, max_block=0.01)
     assert co.status(PROJ)["exclusive"]["agent"] == "holder"
     assert "rc_down_since" not in co._load(PROJ)
@@ -164,16 +176,16 @@ def test_queued_pie_waiter_keeps_its_place_and_is_told_editor_down(monkeypatch):
     assert _queue() == ["a"]
 
 
-def test_undecidable_probe_changes_nothing(monkeypatch):
+def test_undecidable_probe_changes_nothing(monkeypatch, clock):
     Rc(monkeypatch, None)
     assert _ask("holder", "pie")["granted"]
-    time.sleep(0.8)
+    clock.sleep(0.8)
     r = _ask("w", "pie")
     assert r["busy"] and not r.get("editor_down")
     assert co.status(PROJ)["exclusive"]["agent"] == "holder"
 
 
-def test_stale_down_since_plus_one_lone_failure_never_evicts(monkeypatch):
+def test_stale_down_since_plus_one_lone_failure_never_evicts(monkeypatch, clock):
     """2026-11-28 (job 45d5874f): a sighting made while the editor stalled stayed stored after
     the editor recovered (the holder's own calls were answered, nobody probed True), and the next
     lone unreachable reading counted as 121 s of continuous silence and voided a live lease."""
@@ -182,7 +194,7 @@ def test_stale_down_since_plus_one_lone_failure_never_evicts(monkeypatch):
     rc.answer = False
     _ask("w", "pie", wait=30, max_block=0.01)          # stall seen once: down_since set
     rc.answer = None                                   # recovered, but no waiter probed it
-    time.sleep(2.5)                                    # past the evict grace AND the streak gap
+    clock.sleep(2.5)                                   # past the evict grace AND the streak gap
     rc.answer = False                                  # one new transient failure
     _ask("w", "pie", wait=30, max_block=0.01)
     _ask("rl", "relaunch-preflight", wait=0.3, max_block=0.1)
