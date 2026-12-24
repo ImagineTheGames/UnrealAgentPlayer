@@ -56,9 +56,27 @@ def test_the_broken_type_loses_its_weakref_slot_and_a_second_run_is_a_no_op():
 
 
 def test_a_type_whose_slot_is_inside_the_object_is_left_alone():
+    if sys.version_info < (3, 12):
+        t = type(BROKEN, (), {"__slots__": ("a", "__weakref__")})
+    else:
+        # 3.12 puts a declared __weakref__ in front of the object (negative offset), so place
+        # one inside by hand, over the last member. No instance is ever made of this type.
+        t = type(BROKEN, (), {"__slots__": ("a", "b")})
+        _slot(t).value = t.__basicsize__ - 8
+        _IMMORTAL.append(t)
+    before = t.__weakrefoffset__
+    assert 0 < before <= t.__basicsize__ - 8                # precondition: really inside
+    assert _fix()(t) == "not needed"
+    assert t.__weakrefoffset__ == before
+    if sys.version_info >= (3, 12):
+        _slot(t).value = 0
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="managed weakref slots start in 3.12")
+def test_a_type_with_a_managed_weakref_slot_is_left_alone():
     t = type(BROKEN, (), {"__slots__": ("a", "__weakref__")})
     before = t.__weakrefoffset__
-    assert before > 0
+    assert before < 0                                       # precondition: really managed
     assert _fix()(t) == "not needed"
     assert t.__weakrefoffset__ == before
 
