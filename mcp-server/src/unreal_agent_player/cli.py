@@ -3226,6 +3226,13 @@ def _xr_throw(args) -> int:
 def _xr(args) -> int:
     """`uap xr pose|clear|aim|state|grip|trigger|throw`. See the block comment above."""
     sub = args.xr_cmd
+    if sub == "aim" and args.mode is None:
+        return _xr_aim_at(args)
+    if sub == "aim" and (args.hand or args.at):
+        _emit({"ok": False, "action": "xr aim",
+               "error": f"`uap xr aim {args.mode}` switches the aim emulation; --hand/--at point a hand. "
+                        "Use one or the other"})
+        return 1
     if sub == "throw":
         return _xr_throw(args)
     if sub == "release":
@@ -3610,6 +3617,156 @@ def _xr_reach(args) -> int:
         body = _err(exc) if isinstance(exc, AgentError) else {"ok": False, "error": str(exc)}
     _capture("xr:reach", {"hand": args.hand, "target": args.target}, body,
              int((time.monotonic() - t0) * 1000))
+    _emit(body)
+    return 0 if body.get("ok") else 1
+
+
+_AIM_CORRECTIONS = 2
+_AIM_POLL_S = 0.15
+_AIM_MAX_POLLS = 10
+_AIM_STILL_DEG = 0.05
+_AIM_STILL_CM = 0.05
+
+
+def _aim_probe(args, point, uv, offset) -> dict:
+    from unreal_agent_player import xr_aim as _xa
+    return _exec_probe(_xa.aim_code(args.hand, "" if point else args.at, point, uv, offset), args)
+
+
+def _aim_settled(args, point, uv, offset) -> dict:
+    """Read the ray after a pose once the hand AND the laser's own trace have caught up: at least two
+    game frames later, and the same ray twice."""
+    from unreal_agent_player import xr_aim as _xa
+    first = prev = _aim_probe(args, point, uv, offset)
+    for _ in range(_AIM_MAX_POLLS):
+        if not prev.get("ok"):
+            return prev
+        time.sleep(_AIM_POLL_S)
+        cur = _aim_probe(args, point, uv, offset)
+        if not cur.get("ok"):
+            return cur
+        frames = 2 if cur["frame"] is None else cur["frame"] - first["frame"]
+        if (frames >= 2 and _vdist(cur["origin_t"], prev["origin_t"]) <= _AIM_STILL_CM
+                and _xa.angle_deg(cur["direction_t"], prev["direction_t"]) <= _AIM_STILL_DEG):
+            return cur
+        prev = cur
+    return {"ok": False, "error": "the hand never came to rest after the pose (the game draws no new "
+                                  "frames, or something keeps moving the hand)"}
+
+
+def _xr_injected_pose(project, hand: str) -> tuple[list[float], list[float]] | None:
+    """(position, (pitch, yaw, roll)) this hand is injected at now, tracking space; None = none."""
+    st = _rc_json("GetXRControllerState", {}, project, needs=_NEEDS_XR_STATE)
+    blocks = st.get("clients") if isinstance(st.get("clients"), list) else [st]
+    entry = next(((b.get("hands") or {}).get(hand) for b in blocks if isinstance(b, dict)), None) or {}
+    grip = entry.get("grip") or {}
+    if not entry.get("active") or entry.get("world") or "pos" not in grip or "rot" not in grip:
+        return None
+    return list(grip["pos"]), [grip["rot"][k] for k in ("pitch", "yaw", "roll")]
+
+
+def _xr_aim_at(args) -> int:
+    """`uap xr aim --hand H --at TARGET [--uv U,V]`: turn a hand so its laser hits the target.
+
+    Reads where the laser really starts and points, works out the pose, sets it ONCE, reads back what
+    the laser hits and corrects at most twice. ok only when the target is really hit; otherwise the
+    result says what was hit instead. In-engine only [17tm467jtn1]."""
+    from unreal_agent_player import xr_aim as _xa
+    t0 = time.monotonic()
+    body: dict = {"ok": True, "action": "xr aim", "hand": args.hand, "at": args.at}
+    try:
+        if not args.hand or not args.at:
+            raise AgentError(ErrorCode.SCHEMA_VALIDATION,
+                             "xr aim wants --hand left|right AND --at TARGET (or on|off|status for the "
+                             "aim emulation)", recoverable=False)
+        if _client_tag() == "all":
+            raise AgentError(ErrorCode.SCHEMA_VALIDATION,
+                             "xr aim points one player's hand: pass --client N, not all", recoverable=False)
+        tgt = _INSTANCE_TARGET[0]
+        if tgt and tgt.get("role") == "game":
+            raise AgentError(ErrorCode.SCHEMA_VALIDATION,
+                             "xr aim reads the laser with editor Python, which a standalone -game client "
+                             "does not have: use a PIE client", recoverable=False)
+        point = _xr_vec3(args.at, "--at") if _NUMBER_RUN.match(args.at.strip()) else None
+        offset = _reach_offset(args)
+        uv = None
+        if args.uv is not None:
+            try:
+                uv = [float(v) for v in re.split(r"[,\s]+", args.uv.strip()) if v]
+            except ValueError:
+                uv = []
+            if len(uv) != 2 or not all(0.0 <= v <= 1.0 for v in uv):
+                raise AgentError(ErrorCode.SCHEMA_VALIDATION,
+                                 f"--uv wants U,V, two fractions 0..1 (0,0 = top left), got {args.uv!r}",
+                                 recoverable=False)
+        if (uv or offset) and point or (uv and offset):
+            raise AgentError(ErrorCode.SCHEMA_VALIDATION,
+                             "--uv is for a panel, --offset for an actor or component; a world point "
+                             "takes neither", recoverable=False)
+        known = _xr_injected_pose(args.project, args.hand)
+        probe = _aim_probe(args, point, uv, offset)
+        if not probe.get("ok"):
+            raise ValueError(probe.get("error", "probe failed"))
+        # No injected pose yet: the controller's own placement stands in for it. If a profile offset
+        # makes that inexact, the first correction (from the pose we then know) removes the error.
+        pos, rot = known or (probe["ctrl_loc_t"], probe["ctrl_rot_t"])
+        laser_frame = _xa.calibrate(pos, rot, probe["origin_t"], probe["direction_t"])
+        if args.from_ and args.from_.strip().lower() != "rest":
+            pos = list(_xr_vec3(args.from_, "--from"))
+        elif args.from_ or not known:
+            pos = probe["rest_t"] or pos
+        poses = 0
+        while True:
+            aim = _xa.solve(pos, probe["target_t"], *laser_frame, probe["up_t"])
+            laser = probe.get("laser")
+            if probe["kind"] == "panel" and laser and aim["distance"] > laser["range_cm"]:
+                raise ValueError(f"the panel spot is {aim['distance']:.0f} cm from the hand and the laser "
+                                 f"is {laser['range_cm']:.0f} cm long: move the pawn closer (`uap pawn "
+                                 "place`) or the hand (--from X,Y,Z)")
+            before = probe
+            rot = aim["rot"]
+            if not _rc_call("InjectXRControllerPose",
+                            {"Hand": _XR_HANDS[args.hand],
+                             "Position": {"X": pos[0], "Y": pos[1], "Z": pos[2]},
+                             "Orientation": {"Pitch": rot[0], "Yaw": rot[1], "Roll": rot[2]},
+                             "bTracked": True}, args.project):
+                raise ValueError("InjectXRControllerPose returned false (no such PIE client, no enabled "
+                                 "HMD, or the agent motion controller is missing; the log names which)")
+            poses += 1
+            probe = _aim_settled(args, point, uv, offset)
+            if not probe.get("ok"):
+                raise ValueError(probe.get("error", "probe failed"))
+            hit, why = _xa.judge(probe, args.tolerance)
+            miss = _xa.ray_miss(probe["origin_t"], probe["direction_t"], probe["target_t"])
+            if hit or poses > _AIM_CORRECTIONS or miss <= 0.25 * args.tolerance:
+                break       # on target, out of corrections, or aimed right and something else is wrong
+            asked = (_xa.angle_deg(before["direction_t"], aim["direction"]) > 1.0
+                     or _vdist(before["origin_t"], aim["origin"]) > 1.0)
+            moved = (_xa.angle_deg(before["direction_t"], probe["direction_t"]) > 0.2
+                     or _vdist(before["origin_t"], probe["origin_t"]) > 0.2)
+            if asked and not moved:
+                why = ("the hand did not follow the pose at all: this pawn does not take injected hands "
+                       "(use the VR pawn), or the game is paused")
+                break
+            laser_frame = _xa.calibrate(pos, rot, probe["origin_t"], probe["direction_t"])
+        if probe["kind"] == "panel":
+            hits = (probe.get("laser") or {}).get("hit")
+        else:
+            hits = probe.get("trace")
+        body.update({"ok": hit, "hits": hits, "kind": probe["kind"], "corrections": poses - 1,
+                     "miss_cm": round(miss, 2), "distance_cm": round(aim["distance"], 1),
+                     "pose": {"position": [round(v, 3) for v in pos],
+                              "pitch_yaw_roll": [round(v, 3) for v in rot]},
+                     "target_point": [round(v, 2) for v in probe["target"]],
+                     "target_how": probe["target_how"], "ray": probe["ray"]})
+        body.update({k: probe[k] for k in ("actor", "component", "uv") if probe.get(k) is not None})
+        body.update(_xr_grip_status(args.project, _XR_HANDS[args.hand]))
+        if not hit:
+            body["error"] = why
+    except (AgentError, json.JSONDecodeError, ValueError) as exc:
+        body = _err(exc) if isinstance(exc, AgentError) else {**body, "ok": False, "error": str(exc)}
+    _capture("xr:aim", {k: v for k, v in vars(args).items() if k in ("hand", "at", "uv", "offset")},
+             body, int((time.monotonic() - t0) * 1000))
     _emit(body)
     return 0 if body.get("ok") else 1
 
@@ -5726,6 +5883,12 @@ VR HANDS (the injected Quest controllers -- drive the REAL VR pawn's hands with 
                                        check of "does it point where I point" is meaningless.
                                        ON (default delta = Quest: pitch -60, loc 7.35 0 -6.73)
                                        makes lasers / distance grab see a real aim ray
+  uap xr aim --hand left|right --at TARGET [--uv U,V]   POINT the laser at TARGET in one call; never
+                                       guess angles. TARGET = X,Y,Z (world cm) | Actor | Actor.Component
+                                       (name or class). --uv = spot on a widget panel, 0,0 top left:
+                                         uap xr aim --hand left --at VRMenuKioskActor.MenuPanelWidget --uv 0.3,0.6
+                                       ok ONLY when the laser really hits it; `hits` says what it hit.
+                                       The hand stays there: `uap xr trigger` next. PIE only.
   uap xr state                         grip + aim pose per hand, and whether aim is emulated
   uap xr clear [left|right|both|head|all]   drop the injected pose(s) (head stays where it was last put)
   --client N|all on any `uap xr` verb: the hands are PER PIE CLIENT. Default = client 0 ONLY (pose,
@@ -6815,9 +6978,22 @@ def build_parser() -> argparse.ArgumentParser:
     xc.add_argument("hand", nargs="?", default="both", choices=["left", "right", "both", "head", "all"])
     xc.set_defaults(func=_xr)
     xa = xrs.add_parser("aim", parents=[proj],
-                        help="opt-in aim-pose emulation: '<Hand>Aim' = grip_to_aim * grip "
+                        help="--hand H --at TARGET: point that hand's laser at a target in one call. "
+                             "on|off|status: opt-in aim-pose emulation, '<Hand>Aim' = grip_to_aim * grip "
                              "(default delta = Quest: pitch -60, loc 7.35 0 -6.73). OFF by default")
-    xa.add_argument("mode", choices=["on", "off", "status"])
+    xa.add_argument("mode", nargs="?", default=None, choices=["on", "off", "status"])
+    xa.add_argument("--hand", default=None, choices=["left", "right"])
+    xa.add_argument("--at", default=None, metavar="TARGET",
+                    help="X,Y,Z (world cm) | Actor | Actor.Component. An actor is its name or its class "
+                         "(one instance); a widget panel is its component")
+    xa.add_argument("--uv", default=None, metavar="U,V",
+                    help="spot on a widget panel, fractions 0..1 from the top left (default 0.5,0.5)")
+    xa.add_argument("--offset", default=None, metavar="X,Y,Z",
+                    help="cm in the component's LOCAL space: aim there instead of at its centre")
+    xa.add_argument("--from", dest="from_", default=None, metavar="X,Y,Z|rest",
+                    help="where the hand is held, tracking cm (default: where it was posed, else 'rest' = "
+                         "ahead of the head on its own side)")
+    xa.add_argument("--tolerance", type=float, default=1.0, help="cm, for a point or a panel spot (default 1)")
     xa.add_argument("--loc", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
                     help="grip->aim offset in the grip frame, cm (RIGHT hand; left is mirrored)")
     xa.add_argument("--rot", type=float, nargs=3, default=None, metavar=("PITCH", "YAW", "ROLL"),
@@ -7547,15 +7723,22 @@ _NUMBER = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
 _NUMBER_RUN = re.compile(rf"^{_NUMBER}(?:[,;]{_NUMBER})*$")
 
 
+# Only for `xr aim`: other verbs use --at / --from / --offset for things that are not vectors.
+_AIM_VECTOR_FLAGS = frozenset({"--at", "--from", "--offset"})
+
+
 def _glue_negative_vectors(argv: list[str]) -> list[str]:
     """Join `--rotation -12,90,0`, `--location=-900 -1300 900` and `--rotation -12 90 0` into
     `--rotation=-12,90,0` so argparse takes the whole vector as the flag's value."""
     out: list[str] = []
+    flags = _VECTOR_FLAGS
+    if any(a == "xr" and b == "aim" for a, b in zip(argv, argv[1:])):
+        flags = flags | _AIM_VECTOR_FLAGS
     i = 0
     while i < len(argv):
         tok = argv[i]
         flag, eq, val = tok.partition("=")
-        if flag not in _VECTOR_FLAGS:
+        if flag not in flags:
             out.append(tok)
             i += 1
             continue

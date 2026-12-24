@@ -37,12 +37,14 @@ def _env(actors, direct=None):
         return [a for a in actors if isinstance(a, cls)]
 
     def find_object(lvl, name):
+        if lvl is world:
+            return "level" if name == "PersistentLevel" else None
         calls["find"] += 1
-        return (direct or {}).get(name.lower())
+        return (direct or {}).get(name.lower()) if lvl == "level" else None
 
     u.find_object = find_object
     u.GameplayStatics = types.SimpleNamespace(get_all_actors_of_class=get_all, get_player_controller=lambda w, i: None)
-    world = types.SimpleNamespace(persistent_level=object())
+    world = types.SimpleNamespace()   # like the real one: no persistent_level [17tm467jt50]
     for a in actors:
         orig = a.get_actor_label
 
@@ -111,3 +113,27 @@ def test_class_filter_partial_ambiguous_and_miss():
     assert ns["_find_actor"]("StaticMeshActor_99") == (None, [])
     assert calls["all"] == [_Static] and calls["labels"] == 0
     assert "class filter _Static" in ns["_fa_fail"]("StaticMeshActor_99", [])
+
+
+def test_blueprint_class_name_finds_its_one_instance():
+    """17tm467jt50: BP_Lighter / BP_Lighter_C resolve through asset data, never a whole-actor scan."""
+    class BP_Lighter_C(_Actor):
+        pass
+
+    a = BP_Lighter_C("BP_Lighter_C_7")
+    for spec in ("BP_Lighter", "BP_Lighter_C"):
+        ns, calls = _env([a, _Actor("Other_1")])
+        u = ns["_u"]
+        asset = types.SimpleNamespace(asset_name="BP_Lighter", package_name="/Game/X/BP_Lighter")
+        reg = types.SimpleNamespace(get_assets_by_class=lambda path, sub, asset=asset: [asset])
+        u.TopLevelAssetPath = lambda pkg, name: (pkg, name)
+        u.AssetRegistryHelpers = types.SimpleNamespace(get_asset_registry=lambda reg=reg: reg)
+        u.find_object = lambda outer, name: BP_Lighter_C if name == "/Game/X/BP_Lighter.BP_Lighter_C" else None
+        assert ns["_find_actor"](spec) == (a, [])
+        assert calls["all"] == [BP_Lighter_C]
+
+
+def test_plain_actor_is_never_scanned():
+    ns, calls = _env([_Actor("Actor_1"), _Actor("Actor_2")])
+    assert ns["_find_actor"]("Actor") == (None, [])
+    assert calls["all"] == []

@@ -42,19 +42,48 @@ def _cname(c):
 _FA_CACHE = {}
 
 
+def _fa_bp_class(name):
+    # Blueprint class by name (BP_Lighter or BP_Lighter_C), through asset data only: no actor is touched.
+    want = (name[:-2] if name.lower().endswith("_c") else name).lower()
+    try:
+        reg = _u.AssetRegistryHelpers.get_asset_registry()
+        for ad in reg.get_assets_by_class(_u.TopLevelAssetPath("/Script/Engine", "Blueprint"), True):
+            if str(ad.asset_name).lower() == want:
+                obj = _u.find_object(None, "%s.%s_C" % (ad.package_name, ad.asset_name))
+                if obj is not None:
+                    return obj
+    except Exception:
+        pass
+    return None
+
+
 def _fa_actor_class(spec):
-    # BP_Lighter_C_0 -> BP_Lighter_C ; StaticMeshActor_12 -> StaticMeshActor (native classes only).
+    # StaticMeshActor_12 or StaticMeshActor -> that native class; BP_Lighter_C_0, BP_Lighter_C or
+    # BP_Lighter -> the Blueprint's class. Never plain Actor: that would be the whole-actor scan.
     import re as _re
-    m = _re.match(r"^(.*?)_\d+$", spec)
-    cls = getattr(_u, m.group(1), None) if m else None
-    return cls if isinstance(cls, type) and issubclass(cls, _u.Actor) else None
+    name = _re.sub(r"_\d+$", "", spec)
+    cls = getattr(_u, name, None)
+    if isinstance(cls, type) and issubclass(cls, _u.Actor):
+        return cls if cls is not _u.Actor else None
+    return _fa_bp_class(name)
+
+
+def _fa_levels():
+    # World.persistent_level is NOT exposed to Python (17tm467jt50: the old read of it always failed,
+    # so no Blueprint actor was ever found by name). The level is a plain subobject of the world.
+    yield _u.find_object(_w, "PersistentLevel")
+    try:
+        streamed = _u.EditorLevelUtils.get_levels(_w)
+    except Exception:
+        return
+    for lvl in streamed:
+        yield lvl
 
 
 def _fa_direct(spec):
-    # Exact object name in the world's persistent level: one lookup, no actor enumeration.
-    for getter in (lambda: _w.persistent_level, lambda: _w.get_level(0)):
+    # Exact object name in the persistent level, then in each streamed level: no actor enumeration.
+    for lvl in _fa_levels():
         try:
-            lvl = getter()
             obj = _u.find_object(lvl, spec) if lvl is not None else None
         except Exception:
             continue
@@ -70,7 +99,7 @@ def _fa_scan(spec, want):
     try:
         cls = _fa_actor_class(spec)
         if cls is None:
-            return [], "actor %r not found: no exact object in the persistent level and no native class filter derivable from the name (class tried: none); whole-actor scan is disabled, pass the exact actor name" % spec
+            return [], "actor %r not found: no exact object in the loaded levels and no actor class of that name (class tried: none); whole-actor scan is disabled, pass the exact actor name" % spec
         pool = _u.GameplayStatics.get_all_actors_of_class(_w, cls)
         for a in pool:
             n = str(a.get_fname()).lower()
@@ -79,8 +108,10 @@ def _fa_scan(spec, want):
             elif want in n:
                 part.append(a)
         hits = exact or part
+        if not hits and not spec[-1:].isdigit():
+            hits = list(pool)   # the spec is a class name: its instances, subclasses included
         if not hits:
-            return [], "actor %r not found by exact name or by class filter %s; whole-actor scan is disabled" % (spec, cls.__name__)
+            return [], "actor %r not found by exact name or by class filter %s; whole-actor scan is disabled" % (spec, getattr(cls, "__name__", None) or cls.get_name())
         return [(h, h.get_name()) for h in hits], ""
     finally:
         del pool

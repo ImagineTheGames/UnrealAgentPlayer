@@ -186,11 +186,12 @@ def _run_place_probe(has_direct, actor="Door_C_1", native=False):
     u.Vector = lambda x, y, z: types.SimpleNamespace(x=x, y=y, z=z)
     u.Rotator = lambda p, y, r: types.SimpleNamespace(pitch=p, yaw=y, roll=r)
     u.log = lambda *_a: None
-    u.find_object = lambda lvl, name: direct_actor if direct_actor and name == direct_actor.n else None
+    u.find_object = lambda outer, name: (
+        outer if name == "PersistentLevel" else
+        direct_actor if direct_actor and name == direct_actor.n else None)
     u.GameplayStatics = types.SimpleNamespace(get_player_controller=lambda w, i: Pc(),
                                               get_all_actors_of_class=get_all)
-    world = types.SimpleNamespace(persistent_level=object(),
-                                  get_outer=lambda: types.SimpleNamespace(get_name=lambda: "UEDPIE_0_M"),
+    world = types.SimpleNamespace(get_outer=lambda: types.SimpleNamespace(get_name=lambda: "UEDPIE_0_M"),
                                   get_name=lambda: "M")
     saved = sys.modules.get("unreal")
     sys.modules["unreal"] = u
