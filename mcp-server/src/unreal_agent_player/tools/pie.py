@@ -4,6 +4,7 @@ import asyncio
 import time
 from typing import Any
 
+from unreal_agent_player import coordination as _coord
 from unreal_agent_player.errors import AgentError, ErrorCode
 from unreal_agent_player.tools import machine as _machine
 from unreal_agent_player.transport import SUBSYSTEM_OBJECT_PATH, RemoteControlClient
@@ -21,6 +22,23 @@ async def _get_elapsed(rc: RemoteControlClient) -> float:
 
 async def pie_status(*, rc: RemoteControlClient, py_exec: Any) -> dict[str, Any]:
     return {"ok": True, "phase": await _get_phase(rc), "elapsed": await _get_elapsed(rc)}
+
+
+def _note_started(requested_at: float, confirmed_at: float | None = None) -> None:
+    """Best effort. Records the identity `report_finish` checks, so it can stop this session."""
+    try:
+        _coord.note_pie_started(_machine.machine_project(), agent=_coord.default_agent_id(),
+                                requested_at=requested_at, confirmed_at=confirmed_at,
+                                via=_coord.MCP_PIE_VIA)
+    except Exception:
+        pass
+
+
+def _note_stopped() -> None:
+    try:
+        _coord.note_pie_stopped(_machine.machine_project())
+    except Exception:
+        pass
 
 
 PIE_START_TIMEOUT_SECONDS = 60.0
@@ -83,12 +101,22 @@ async def pie_start(
     else:
         # UE 5.7: editor_play() does not exist; editor_request_begin_play() starts PIE.
         lines.append("_les.editor_request_begin_play()")
+    # A start over a session that is already running is a no-op in the editor: that session is
+    # somebody else's (or already recorded), so it must not be claimed. Unknown counts as running.
+    try:
+        idle_before = await _get_phase(rc) == "NotPlaying"
+    except Exception:
+        idle_before = False
+    requested_at = time.time()
     t0 = time.monotonic()
     try:
         py_exec.exec_python("\n".join(lines))
     except Exception:
         _machine.give_back(grant)
         raise
+    # Recorded BEFORE any wait: a start that times out is still queued, and still this caller's.
+    if idle_before:
+        _note_started(requested_at)
     if not wait:
         # Opt-in fire-and-forget. RequestPlaySession only QUEUES the session and the editor tick
         # creates the play world later, so the phase below is not "the world exists" -- which is
@@ -104,6 +132,8 @@ async def pie_start(
         await asyncio.sleep(_PIE_START_POLL_SECONDS)
         phase = await _get_phase(rc)
     playing = phase in _LIVE_PHASES
+    if playing and idle_before:
+        _note_started(requested_at, time.time())
     out: dict[str, Any] = {"ok": playing, "playing": playing, "phase": phase,
                            "elapsed": await _get_elapsed(rc),
                            "waited_seconds": round(time.monotonic() - t0, 2)}
@@ -149,6 +179,7 @@ async def pie_stop(*, rc: RemoteControlClient, py_exec: Any,
     stopped = phase == "NotPlaying"
     if stopped:
         _machine.release_project()      # the session the machine was held for is over
+        _note_stopped()
     out: dict[str, Any] = {"ok": stopped, "stopped": stopped, "phase": phase}
     if not stopped:
         out["error"] = (f"PIE still in phase {phase!r} {timeout}s after the stop request -- the "

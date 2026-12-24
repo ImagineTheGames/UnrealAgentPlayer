@@ -2346,6 +2346,9 @@ _INFLIGHT_MAX_AGE = 7200.0        # a call record this old belongs to a process 
 # "Is PIE running in this project's editor, and since when?" ->
 #   {"in_progress": True/False/None, "started_at": unix seconds or None}
 _pie_session_probe: Callable[[str], dict | None] | None = None
+# `pie_session.via` of a session the MCP server started. Recorded for OWNERSHIP only: MCP tool
+# calls do not count as uap activity, so the reaper cannot tell an idle one from a driven one.
+MCP_PIE_VIA = "mcp pie_start"
 # Stop PIE in this project's editor and confirm it: -> {"stopped": bool, ...}
 _pie_stopper: Callable[[str], dict] | None = None
 # Put the editor's play layout back to Standalone / 1 client. Run when a lease expired on its
@@ -2541,7 +2544,8 @@ def _reap(project: str | None) -> dict | None:
     started_at = info.get("started_at")
     outcome.update({"in_progress": live, "session_started_at": started_at})
     stop: dict | None = None             # None: no stop was attempted
-    owned = live is True and _session_is_ours(sess, started_at)
+    owned = (live is True and _session_is_ours(sess, started_at)
+             and (sess or {}).get("via") != MCP_PIE_VIA)
     if owned:
         if _claim_still_ours(project, token, sess):
             try:
@@ -2656,6 +2660,9 @@ def _record_reap(project, token, cause, sess, pending, live, started_at, stop, i
                                f"({stop.get('error', 'stop not confirmed')}); it will be retried. "
                                f"Stop it in the editor by hand if it persists.")}
             state["last_reap"] = rec
+        elif (cause == "orphan" and (sess or {}).get("via") == MCP_PIE_VIA
+              and _session_is_ours(sess, started_at)):
+            pass                         # the MCP server's running session: keep its owner
         else:
             # PIE is running, but not a session uap can prove it started: a human's (or the MCP
             # server's, or one an unrecognised API started). Never stopped -- only reported.
@@ -2670,7 +2677,9 @@ def _record_reap(project, token, cause, sess, pending, live, started_at, stop, i
                 rec["probe_error"] = info["error"]
             state["unowned_pie"] = rec
             state["pending_reap"] = None
-            if same_session and started_at is not None:
+            mcp_match = ((sess or {}).get("via") == MCP_PIE_VIA
+                         and _session_is_ours(sess, started_at))
+            if same_session and started_at is not None and not mcp_match:
                 state["pie_session"] = None      # our record is provably not this session
         _save(project, state)
     finally:
