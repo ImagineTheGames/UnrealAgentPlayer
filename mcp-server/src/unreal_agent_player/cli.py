@@ -4268,10 +4268,12 @@ def _find_clickable(elements: list, label: str) -> list:
     """Every on-screen element a label can mean: the exact (case-insensitive) matches, or if
     there are none the substring matches. Screen order (top-to-bottom, then left-to-right),
     each with the `index` `read-ui` prints; a plugin too old to send one gets its position in
-    that same order [17tm466g08h]."""
+    that same order [17tm466g08h]. An element the plugin marks `on_screen: false` (inactive menu
+    page, world-space widget) is never a match; its index stays taken [17tm467j4uz]."""
     ordered = sorted(elements, key=lambda e: (round(e.get("y", 0)), round(e.get("x", 0)),
                                               str(e.get("text", ""))))
     ordered = [{**e, "index": e.get("index", i)} for i, e in enumerate(ordered)]
+    ordered = [e for e in ordered if e.get("on_screen", True)]
     low = label.strip().lower()
     exact = [e for e in ordered if str(e.get("text", "")).strip().lower() == low]
     return exact or [e for e in ordered if low in str(e.get("text", "")).lower()]
@@ -4339,7 +4341,11 @@ def _click(args) -> int:
         listed = [{k: e[k] for k in ("index", "text", "x", "y", "enabled") if k in e} for e in found]
         match = next((e for e in found if args.index in (None, e["index"])), None)
         if not found:
-            body = {"ok": False, "error": f"no on-screen element matching {args.label!r}",
+            hidden = any(args.label.strip().lower() in str(e.get("text", "")).lower()
+                         for e in elements if not e.get("on_screen", True))
+            why = (" (it is in read-ui but not on screen; for a world-space menu use "
+                   "`click --world`)" if hidden else "")
+            body = {"ok": False, "error": f"no on-screen element matching {args.label!r}{why}",
                     "seen": [e.get("text") for e in elements]}
         elif match is None:
             body = {"ok": False, "label": args.label, "clicked": False, "matches": listed,
