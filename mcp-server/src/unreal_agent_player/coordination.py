@@ -18,6 +18,7 @@ Two scopes, because two different resources are contended:
      * a `pie`/`level` exclusive lease protects a live editor session; when no editor process for
        the project is running (and it is not mid-rebuild) there is nothing left to protect, so
        the hold is void and evicted at once rather than after its TTL (`_evict_dead_editor`).
+       An editor that is up but silent loses it only after a grace AND once its log stops moving.
 
 2. **Machine-wide foreground lock** (`<reports>/.leases/_machine.json`). A project lease is
    scoped to its own project, so it says nothing about the OTHER project's editor -- and one
@@ -815,7 +816,9 @@ _editor_probe: Callable[[str | None], bool | None] = editor_running
 #   * RC_DOWN_GRACE    a queued rebuild/relaunch jumps ahead of every non-rebuild waiter, and no
 #                      non-rebuild exclusive lease is granted (the waiter stays queued, FIFO among
 #                      its peers, and is told `editor_down`);
-#   * RC_EVICT_GRACE   a pie/level lease held on that editor is auto-released.
+#   * RC_EVICT_GRACE   a pie/level lease held on that editor is auto-released, unless the editor
+#                      log still moves (`_log_still_moves`): that editor is busy. Never past
+#                      BUSY_HOLD_MAX of silence, moving log or not.
 # Fail safe as ever: an undecidable probe (None) changes nothing and clears nothing.
 EVICT_EDITOR_UNRESPONSIVE = "editor_unresponsive"
 RC_DOWN_GRACE = 30.0
@@ -1049,6 +1052,71 @@ def _mid_rebuild(state: dict) -> bool:
     return any(h and _is_rebuild_reason(h.get("reason")) for h in held)
 
 
+# --- silent but alive: the editor log still moves (17tm467jc2e) -------------------------------
+# A silent Remote Control alone does not prove a hang: a level load, a shader compile or a long
+# cook can hold the game thread past RC_EVICT_GRACE while the editor keeps writing its log. Such
+# an editor is BUSY, not dead, and keeps its holder's lease.
+# A hung editor can go on writing its log (a spinning loop, another thread), and the holder's own
+# calls keep renewing the TTL, so the log excuses at most this much continuous silence.
+LOG_MOVING_SECONDS = 300.0
+BUSY_HOLD_MAX = 900.0
+
+
+def log_moving_seconds() -> float:
+    return _env_seconds("UAP_LOG_MOVING_SECONDS", LOG_MOVING_SECONDS)
+
+
+def busy_hold_max() -> float:
+    return _env_seconds("UAP_BUSY_HOLD_MAX", BUSY_HOLD_MAX)
+
+
+def editor_log_age(project: str | None) -> float | None:
+    """Seconds since `project`'s running editor last wrote its log. None when it cannot be told.
+
+    The log is the editor's `-abslog=` file, else `<project dir>/Saved/Logs/<stem>.log`. Numbered
+    logs (`<stem>_2.log`) belong to further instances (game clients, headless runs) and never count.
+    """
+    key = _scope_key(project)
+    if key in ("_default", MACHINE_SCOPE):
+        return None
+    ages = []
+    try:
+        from unreal_agent_player import window_capture as wc
+
+        for p in _enumerate_editors():
+            info = wc.parse_cmdline(p.get("cmdline"))
+            if info.get("game_client") or (info.get("project") or "").lower() != key:
+                continue
+            log = info.get("log")
+            if not log:
+                uproject = pathlib.Path(info["uproject"])
+                if not uproject.is_absolute():
+                    continue             # relative to the editor's cwd, which we do not know
+                log = uproject.parent / "Saved" / "Logs" / f"{uproject.stem}.log"
+            try:
+                # Through an open handle: NTFS updates the directory entry of a file that is
+                # still being written only lazily.
+                with open(log, "rb") as f:
+                    ages.append(max(0.0, _now() - os.fstat(f.fileno()).st_mtime))
+            except OSError:
+                continue
+    except Exception:
+        return None
+    return min(ages) if ages else None
+
+
+# The seam, like `_editor_probe`.
+_log_probe: Callable[[str | None], float | None] = editor_log_age
+
+
+def _log_still_moves(project: str | None) -> bool:
+    try:
+        age = _log_probe(project)
+    except Exception:
+        return False
+    return age is not None and age < log_moving_seconds()
+
+
 def _evict_dead_editor(state: dict, project: str | None,
                        rc: bool | None = None) -> dict | None:
     """Void a `pie`/`level` exclusive lease whose editor is gone. Returns the eviction record.
@@ -1080,6 +1148,8 @@ def _evict_dead_editor(state: dict, project: str | None,
         if (rc is not False or count < rc_evict_confirms() or last is None
                 or _now() - float(last) > rc_streak_gap()):
             return None                  # one stale/lone reading is not a hang
+        if down < busy_hold_max() and _log_still_moves(project):
+            return None                  # silent but still writing its log: busy, not dead
         evidence = {"unreachable_readings": count, "first_unreachable_s_ago": round(down),
                     "last_unreachable_s_ago": round(_now() - float(last)),
                     "last_answered_s_ago": (round(_now() - float(state["rc_last_up"]))
