@@ -53,7 +53,7 @@ def _processes(monkeypatch, nodes):
 
     monkeypatch.setattr(cli, "PythonRemoteExecClient", FakeDiscovery)
     monkeypatch.setattr(cli._instance_scope, "check_owner", lambda *a, **k: None)
-    monkeypatch.setattr(cli._packaged_scan, "scan_packaged_clients", lambda: [])
+    monkeypatch.setattr(cli._packaged_scan, "scan_packaged_clients", list)
     monkeypatch.setattr(cli._packaged_scan, "select_packaged", lambda rows, sel: [])
 
 
