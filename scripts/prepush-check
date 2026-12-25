@@ -19,6 +19,20 @@ PY="./.venv/Scripts/python.exe"
 # Test THIS checkout's package. In a worktree that borrows another checkout's venv, the venv's
 # editable install would otherwise import that other checkout, and a pass would say nothing.
 export PYTHONPATH="$root/mcp-server/src"
+# CI installs the pinned ruff. Another version can pass here and fail there (17tm467jxuk).
+pin=$(sed -n 's/.*"ruff==\([^"]*\)".*/\1/p' pyproject.toml | tr -d '\r')
+if [ -z "$pin" ]; then
+    echo "[prepush-check] STOP: no ruff== pin found in mcp-server/pyproject.toml."
+    exit 1
+fi
+have=$("$PY" -m ruff --version | tr -d '\r')
+have=${have#ruff }
+if [ "$have" != "$pin" ]; then
+    echo "[prepush-check] STOP: installed ruff is ${have:-missing}, but mcp-server/pyproject.toml pins $pin (what GitHub installs)."
+    echo "                Fix only ruff (from mcp-server/): uv pip install --python \"$PY\" --no-deps ruff==$pin"
+    echo "                Do NOT run uv sync: a resync of the shared venv broke the live uap CLI."
+    exit 1
+fi
 echo "[prepush-check] ruff check src tests"
 "$PY" -m ruff check src tests || exit 1
 echo "[prepush-check] pytest -q"
