@@ -36,6 +36,8 @@ the push fails (including a non-fast-forward), fix the cause or report it; do no
 `scripts/prepush-check` runs ruff + the same pytest as the hook and, only with a clean working
 tree and passing checks, writes `.git/uap-prepush-ok` holding HEAD's sha. The hook skips pytest
 when that file matches HEAD (ruff and the signature check always run); otherwise it runs as before.
+It first compares the installed ruff with the `ruff==` pin and stops if they differ. Update only
+ruff (`uv pip install --no-deps ruff==<pin>`); never `uv sync` the shared venv.
 
 A check that does not run the same thing as the gate it stands in for is not a check. The hook
 and `ci-python` run the same `ruff check src tests`, which is necessary and was not sufficient:
