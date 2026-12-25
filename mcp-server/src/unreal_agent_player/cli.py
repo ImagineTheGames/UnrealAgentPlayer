@@ -1852,13 +1852,20 @@ def _exec_defer(args) -> int:
     The only path that does escape it is the plugin's console DEFER ticker (FAgentWorld::
     ExecConsoleOnClient), which runs the command in the target client's world from a core ticker,
     outside any Python frame. So --defer takes a console command (e.g. `ke <actor> <func>`), not
-    Python, and goes through ExecuteConsoleCommand with the client's index (default 0 = host)."""
+    Python, and goes through ExecuteConsoleCommand with the client's index (default 0 = host).
+    With --instance it goes to that process (_run_parsed resolved it into _RC_TARGET)."""
     code = args.code
     t0 = time.monotonic()
     cmd = code.strip()
     if cmd[:6].upper() == "DEFER ":
         cmd = cmd[6:].lstrip()
+    sel = (getattr(args, "instance", None) or "").strip()
     try:
+        # Never default to the editor when the caller named another process [17tm467jxhw].
+        if sel.lower() not in ("", "editor") and _RC_TARGET[0] is None:
+            raise AgentError(ErrorCode.INSTANCE_NOT_FOUND,
+                             f"--instance {sel!r} was not resolved to a process, so nothing was queued. "
+                             f"`uap instances` lists what is answering.")
         if not cmd:
             raise AgentError(ErrorCode.SCHEMA_VALIDATION, "--defer needs a console command, got nothing.")
         if _DEFER_PYTHON_RE.search(cmd):
@@ -6728,7 +6735,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "crashes the shared editor (TaskGraph RecursionGuard).")
     ex.add_argument("--defer", action="store_true", default=False,
                     help="treat CODE as a CONSOLE command (e.g. `ke <actor> <func>`) and queue it for the "
-                         "next game tick in the --client world (default client 0), OUTSIDE the Python "
+                         "next game tick in the --client world (default client 0) of the --instance "
+                         "process (default the editor), OUTSIDE the Python "
                          "script guard, so Server RPCs it triggers go over the network. Python cannot be "
                          "deferred this way. exec warns (EXEC_NET_LOCAL) when plain Python runs in a "
                          "non-Standalone world, because its RPCs run locally.")
@@ -7854,7 +7862,9 @@ def _run_parsed(args) -> int:
     _set_output_mode(args)
     _CLIENT[0] = (getattr(args, "client", None) or None)
     _INSTANCE_TARGET[0] = None
-    if cmd in _INSTANCE_RC_CMDS and (getattr(args, "instance", None) or "").strip().lower() \
+    # `exec --defer` posts over RemoteControl like the verbs above; plain exec uses remote-exec.
+    uses_rc = cmd in _INSTANCE_RC_CMDS or (cmd == "exec" and getattr(args, "defer", False))
+    if uses_rc and (getattr(args, "instance", None) or "").strip().lower() \
             not in ("", "editor"):
         try:
             _INSTANCE_TARGET[0] = _resolve_instance_target(
