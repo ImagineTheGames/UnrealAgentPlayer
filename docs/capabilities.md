@@ -367,6 +367,8 @@ next frame and failed with *"an idle editor viewport never renders one"*.)
   whose positional order is roll,pitch,yaw). A value that starts with a minus (`-12,90,0`) is fine.
 - **`uap viewport pose [--pane ..] [--location ..] [--rotation .. | --look-at ..] [--fov ..]`** sets
   (when a flag is given) and always reads back the pose on that same pane, with the pane list.
+  `--instance pid:<editor>` poses that editor. A `-game` client has no level viewport, so a selector
+  that resolves to one is refused; so is one that matches nothing or several. Nothing is sent.
 - **Never** set the pose with Python `set_level_viewport_camera_info` and shoot in a second call:
   `UnrealEditorSubsystem` moves the FIRST PERSPECTIVE pane, a capture takes the ACTIVE one, and in a
   multi-pane layout they differ -- same success return, different camera. When the capture pane is not

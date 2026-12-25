@@ -885,12 +885,13 @@ _RUNTIME_PRESET = "UAP_RuntimePreset"
 _UAPRCPORT_RE = re.compile(r"-UAPRCPort=(\d+)", re.IGNORECASE)
 # The verbs the runtime subsystem serves, i.e. the ones a standalone client can be driven with.
 _INSTANCE_RC_CMDS = frozenset({"input", "xr", "pawn", "actor", "click", "tab", "nav", "read-ui", "stat", "rc", "sample", "log", "screenshot",
-                                "game", "helpers", "rc-batch", "console", "net", "status", "pie", "level", "audio"})
+                                "game", "helpers", "rc-batch", "console", "net", "status", "pie", "level", "audio",
+                                "viewport"})
 # Verbs that only exist on the EDITOR subsystem. They accept the global --instance flag, but a
 # standalone `-game` client cannot serve them, so a selector that resolves to one is REFUSED
 # rather than silently answered by the editor (ticket 86akjdaq0). `--instance pid:<editor>` still
 # pins that editor like every other verb.
-_EDITOR_ONLY_CMDS = frozenset({"status", "pie", "level"})
+_EDITOR_ONLY_CMDS = frozenset({"status", "pie", "level", "viewport"})
 
 
 def _resolve_instance_target(instance: str | None, project: str | None,
