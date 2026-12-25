@@ -28,6 +28,7 @@ import re
 from unreal_agent_player.client_world import pick_client_worlds
 from unreal_agent_player.exec_callbacks import guard_source
 from unreal_agent_player.null_guard import NULL_CRASH_CALLS, check_null_call, guard_null_calls
+from unreal_agent_player.safe_picture import uap_picture
 from unreal_agent_player.transport import guard_py_path_trigger
 
 MARK_WORLD = "@@UAP_CLIENT_WORLD@@"
@@ -54,6 +55,9 @@ __UAP_SCAN__
 
 
 __UAP_NULLS__
+
+
+__UAP_PICTURE__
 
 
 def _uap_holds_unreal(v, d=0):
@@ -218,6 +222,7 @@ else:
         _uap_ns["UAP_CLIENT"] = UAP_CLIENT
         _uap_ns["UAP_WORLD"] = UAP_WORLD
         _uap_ns["__uap_null_check__"] = _uap_check_null
+        __UAP_PICTURE_BIND__
         if _uap_ns is not globals():
             for _uap_w in _uap_scan(_uap_code, globals()):
                 print("WARNING uap exec: this script reads the global %r through globals(); it is "
@@ -306,6 +311,17 @@ _NULLS_SRC = "\n\n".join((
     "_uap_null_table = " + repr(NULL_CRASH_CALLS),
     inspect.getsource(check_null_call).replace("def check_null_call(", "def _uap_check_null(", 1),
     inspect.getsource(guard_null_calls).replace("def guard_null_calls(", "def _uap_null_calls(", 1)))
+# `uap_picture()` is shipped only to a script that names it [17tm467jywx].
+_PICTURE_SRC = inspect.getsource(uap_picture).replace("def uap_picture(", "def _uap_picture(", 1)
+
+
+def _picture(code: str, wanted: bool | None) -> tuple[str, str]:
+    """(function source, namespace binding) for the wrapper templates."""
+    if not (wanted or "uap_picture" in code):
+        return "", "pass"
+    return _PICTURE_SRC, '_uap_ns["uap_picture"] = _uap_picture'
+
+
 _SCAN_SRC = inspect.getsource(scan_shared_reads).replace("def scan_shared_reads(", "def _uap_scan(", 1)
 
 # Wrapper for runs with no client preamble (a -game standalone client, or --client 0 against one).
@@ -318,6 +334,7 @@ def _uap_run_isolated():
         _uap_u = None
 __UAP_SCAN_INDENTED__
 __UAP_NULLS_INDENTED__
+__UAP_PICTURE_INDENTED__
     def _uap_holds_unreal(v, d=0):
         # True for an unreal wrapper (actor, component, world, struct) or a small list/tuple/set/dict
         # holding one, up to 3 levels deep [17tm467hjjq]. Types and callables do not count.
@@ -347,6 +364,7 @@ __UAP_NULLS_INDENTED__
                "__uap_null_check__": _uap_check_null}
     if _uap_u is not None:
         _uap_ns["unreal"] = _uap_u
+    __UAP_PICTURE_BIND__
     for _uap_w in _uap_scan(__UAP_USER__, globals()):
         print("WARNING uap exec: this script reads the global %r through globals(); it is "
               "defined in the shared console dict (set by an earlier run) but this run is "
@@ -378,7 +396,8 @@ finally:
 '''
 
 
-def build_isolated_code(code: str, file_path: str | None = None, shared_globals: bool = False) -> str:
+def build_isolated_code(code: str, file_path: str | None = None, shared_globals: bool = False,
+                        picture: bool | None = None) -> str:
     """Wrap `code` so it runs in its OWN globals dict [17tm466r7xu].
 
     UE's remote exec runs every script in one shared console dict (PyConsoleGlobalDict), so
@@ -396,13 +415,17 @@ def build_isolated_code(code: str, file_path: str | None = None, shared_globals:
         return guard_py_path_trigger(code)
     scan, nulls = ("\n".join(("    " + ln) if ln else ln for ln in src.rstrip().splitlines())
                    for src in (_SCAN_SRC, _NULLS_SRC))
+    src, bind = _picture(code, picture)
     text = (_ISOLATE.replace("__UAP_SCAN_INDENTED__", scan).replace("__UAP_NULLS_INDENTED__", nulls)
+            .replace("__UAP_PICTURE_INDENTED__",
+                     "\n".join(("    " + ln) if ln else ln for ln in src.splitlines()))
+            .replace("__UAP_PICTURE_BIND__", bind)
             .replace("__UAP_FILE__", repr(file_path)).replace("__UAP_USER__", repr(code)))
     return guard_py_path_trigger(text)
 
 
 def build_client_code(code: str, selector: str, owner: str = "", file_path: str | None = None,
-                      shared_globals: bool = False) -> str:
+                      shared_globals: bool = False, picture: bool | None = None) -> str:
     """Wrap `code` so it runs against client `selector`'s PIE world. See the module docstring.
 
     `selector` AUTO (no --client given) targets the SERVER world (index 0) explicitly when any PIE
@@ -412,9 +435,11 @@ def build_client_code(code: str, selector: str, owner: str = "", file_path: str 
     idx = -1 if str(selector).strip().lower() == AUTO else client_index(selector)
     # Guard first: the user's code is substituted LAST so a marker inside it is never rewritten.
     pick = inspect.getsource(pick_client_worlds).replace("def pick_client_worlds(", "def _uap_pick(", 1)
+    src, bind = _picture(code, picture)
     text = (_PREAMBLE.replace("__UAP_GUARD__", guard_source(owner)).replace("__UAP_PICK__", pick)
             .replace("__UAP_SEL__", str(idx)).replace("__UAP_NS__", "globals()" if shared_globals else _NS_SEED % repr(file_path))
             .replace("__UAP_SCAN__", _SCAN_SRC).replace("__UAP_NULLS__", _NULLS_SRC)
+            .replace("__UAP_PICTURE__", src).replace("__UAP_PICTURE_BIND__", bind)
             .replace("__UAP_USER__", repr(code)))
     return guard_py_path_trigger(text)
 

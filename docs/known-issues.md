@@ -1745,3 +1745,21 @@ ERROR and failed specs that never asserted it (seen in SweptFill specs, next to
 client gave up is an engine-side ERROR. Wait for the test to finish, then continue. Residual: the
 gate covers `exec`/`exec-file` only; other verbs still use bounded RC HTTP calls, and a pong
 from a different project's editor satisfies the ping (the bounded probe then catches it).
+
+## 56. Exporting a render target the script did not create asserted the SHARED editor -- FIXED (17tm467jywx)
+
+`export_render_target` on the LIV camera's own target hit
+`ConvertTypelessToUnorm(FormatInfo.PlatformFormat) == ConvertTypelessToUnorm(DXGIFormat)`
+(D3D12RenderTarget.cpp:657, `FD3D12DynamicRHI::RHIReadSurfaceData`, CRASH-BE9003BB).
+
+`uap exec` / `exec-file` / MCP `exec_python` now refuse `export_render_target` and every
+`read_render_target*` unless the same file created that target with `create_render_target2d` in
+`RTF_RGBA8` or `RTF_RGBA16F` (or left the format out). `RTF_RGBA8_SRGB` and `RTF_RGBA32F` are
+refused too. No override flag. The check is static, so a target returned by your own function is
+refused: assign the `create_render_target2d` call straight to the name you read.
+
+For a picture, call `uap_picture(source, r'<absolute>.png', width=1280, height=720)` in an exec
+script. `source` is a camera or scene capture (actor or component), a render target (copied with a
+draw, never read directly), or a `(location, rotation)` pair. In PIE it spawns its capture actor
+with the cheat manager's `summon`, so it needs the server / standalone player controller.
+A file you `exec()` with your own globals dict does not see `uap_picture`: pass it in.

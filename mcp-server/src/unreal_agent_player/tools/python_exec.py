@@ -5,6 +5,7 @@ from typing import Any
 from unreal_agent_player.errors import ErrorCode, error_response
 from unreal_agent_player.matexpr_guard import delete_expression_refusal
 from unreal_agent_player.nav_guard import nav_cdo_fn, nav_refusal_message
+from unreal_agent_player.render_target_guard import render_target_read_refusal
 
 
 async def exec_python(
@@ -13,7 +14,7 @@ async def exec_python(
     nav_fn = nav_cdo_fn(code)
     if nav_fn:
         return error_response(ErrorCode.PYTHON_RUNTIME, nav_refusal_message(nav_fn), recoverable=False)
-    dm = delete_expression_refusal(code)
+    dm = delete_expression_refusal(code) or render_target_read_refusal(code)
     if dm:
         return error_response(ErrorCode.PYTHON_RUNTIME, dm, recoverable=False)
     resp = py_exec.exec_python(code)

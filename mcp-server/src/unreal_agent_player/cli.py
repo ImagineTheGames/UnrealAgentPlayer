@@ -33,6 +33,7 @@ from unreal_agent_player.nav_guard import (
 from unreal_agent_player.nav_guard import (
     nav_refusal_message,
 )
+from unreal_agent_player.render_target_guard import render_target_read_refusal
 from unreal_agent_player.reporting import session as sess
 
 
@@ -1922,6 +1923,15 @@ def _exec(args) -> int:
         _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
         _emit(body)
         return 1
+    # No override flag: the editor does not survive the assert [17tm467jywx].
+    pulled = _exec_included_chunks(source, getattr(args, "script_path", None))
+    rt = render_target_read_refusal(source, *pulled)
+    if rt:
+        body = {"ok": False, "error": rt}
+        _capture("exec", {"code": code[:200]}, body, int((time.monotonic() - t0) * 1000))
+        _emit(body)
+        return 1
+    picture = any("uap_picture" in s for s in (source, *pulled))
     if not getattr(args, "allow_pie_transition", False):
         busy_ed = _exec_editor_busy_refusal(args.project)
         if busy_ed:
@@ -2007,7 +2017,8 @@ def _exec(args) -> int:
             try:
                 code = _xc.build_client_code(code, sel, _agent_token(getattr(args, "agent", None)),
                                              _script_file(args),
-                                             shared_globals=bool(getattr(args, "shared_globals", False)))
+                                             shared_globals=bool(getattr(args, "shared_globals", False)),
+                                             picture=picture)
             except ValueError as exc:
                 raise AgentError(ErrorCode.SCHEMA_VALIDATION, str(exc)) from exc
             wrapped = True
@@ -2016,7 +2027,8 @@ def _exec(args) -> int:
             # one, so isolate the run [17tm466r7xu].
             from unreal_agent_player import exec_client as _xc
             code = _xc.build_isolated_code(code, _script_file(args),
-                                           shared_globals=bool(getattr(args, "shared_globals", False)))
+                                           shared_globals=bool(getattr(args, "shared_globals", False)),
+                                           picture=picture)
         res = client.exec_python(code)
         body["result"] = res.get("result")
         body["output"] = [o.get("output", "") for o in (res.get("output") or [])]
@@ -5231,6 +5243,11 @@ _INCLUDE_MAX_BYTES = 2_000_000
 
 
 def _exec_included_source(code: str, script_path: str | None = None) -> str:
+    """`_exec_included_chunks` joined, for the guards that only search the text."""
+    return "\n".join(_exec_included_chunks(code, script_path))
+
+
+def _exec_included_chunks(code: str, script_path: str | None = None) -> list[str]:
     """Source of the local .py files `code` imports or exec()s, followed recursively (bounded).
 
     Search roots: the script's directory, the working directory and literal `sys.path.insert/append`
@@ -5309,7 +5326,7 @@ def _exec_included_source(code: str, script_path: str | None = None) -> str:
             _walk(src, os.path.dirname(f), roots2, depth + 1)
 
     _walk(code or "", roots[0], roots, 0)
-    return "\n".join(chunks)
+    return chunks
 
 
 def _exec_pie_write_refusal(code: str, client_tag: str = "", allowlisted: bool = False,
