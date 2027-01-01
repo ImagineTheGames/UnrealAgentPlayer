@@ -985,6 +985,32 @@ def _level_screenshot_refusal(args, target: dict | None) -> AgentError | None:
     return None
 
 
+def _asset_rename_refusal(args) -> AgentError | None:
+    """An AgentError when `asset rename --instance` names a -game client [17tm467n6v4].
+
+    Rename is editor-only Python sent over remote-exec, so it does not go through
+    _resolve_instance_target (which wants an RC port). A packaged client never answers
+    discovery and is found by the OS process scan instead."""
+    sel = (getattr(args, "instance", None) or "").strip()
+    if args.cmd != "asset" or sel.lower() in ("", "editor"):
+        return None
+    probe = PythonRemoteExecClient(node_project_substr=getattr(args, "project", "") or "",
+                                   node_instance=sel)
+    nodes = [n for n in probe.list_nodes()
+             if probe._matches_project(n) and probe._matches_instance(n)]
+    if nodes:
+        is_game = all(n.get("role") == "game" for n in nodes)
+    else:
+        is_game = bool(_packaged_scan.select_packaged(_packaged_scan.scan_packaged_clients(), sel))
+    if not is_game:
+        return None
+    return AgentError(
+        ErrorCode.INSTANCE_NOT_FOUND,
+        f"`uap asset rename` needs an editor; --instance {sel!r} is a game client and cannot "
+        f"rename assets. Nothing was sent. Drop --instance (or use pid:<editor>).",
+        recoverable=False)
+
+
 def _standalone_instance_selected(args, target: dict | None) -> bool:
     """Is --instance pointing at a standalone `-game` client (not the editor)?
 
@@ -7911,6 +7937,13 @@ def _run_parsed(args) -> int:
         if refusal is not None:
             _emit(_err(refusal))
             return 1
+    try:
+        refusal = _asset_rename_refusal(args)
+    except AgentError as exc:
+        refusal = exc
+    if refusal is not None:
+        _emit(_err(refusal))
+        return 1
     project = getattr(args, "project", "") or _env_project()
     # `screenshot --window` captures a standalone game client from the OS side. It touches no
     # editor, takes no input and needs no foreground, so it must not queue behind a rebuild, an
