@@ -21,7 +21,7 @@ def sent(monkeypatch, tmp_path):
     # The lease / machine-lock bookkeeping is not under test and would touch this workstation.
     monkeypatch.setattr(cli, "_guard_fast", lambda *a, **k: {})
     monkeypatch.setattr(cli, "_run_under_machine_lock", lambda args, *a, **k: args.func(args))
-    monkeypatch.setattr(cli._packaged_scan, "scan_packaged_clients", lambda: [])
+    monkeypatch.setattr(cli._packaged_scan, "scan_packaged_clients", list)
     return calls
 
 
