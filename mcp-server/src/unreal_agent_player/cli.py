@@ -975,7 +975,7 @@ def _level_screenshot_refusal(args, target: dict | None) -> AgentError | None:
     `screenshot` itself works on a client, so it is not in _EDITOR_ONLY_CMDS; only the flags
     served by CaptureLevelViewport do not. `--window` captures from the OS side and is exempt."""
     if (args.cmd == "screenshot" and target is not None and target.get("role") == "game"
-            and not args.window and _wants_level_viewport(args)):
+            and not getattr(args, "window", None) and _wants_level_viewport(args)):
         return AgentError(
             ErrorCode.INSTANCE_NOT_FOUND,
             f"a -game client cannot do this: --editor/--pane/--location/--rotation/--look-at/--fov "
