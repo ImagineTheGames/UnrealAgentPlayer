@@ -377,6 +377,7 @@ next frame and failed with *"an idle editor viewport never renders one"*.)
   frames are drawn before the readback.
 - A `-game` client cannot do level viewport captures: `screenshot --instance <game client>` with
   `--editor`, `--pane`, `--location`, `--rotation`, `--look-at` or `--fov` is refused and nothing is sent.
+- `uap asset rename` needs an editor: with `--instance <game client>` it is refused and nothing is sent.
 - **Refused, never faked:** a minimised window / zero-size pane, an orthographic pane given a pose, and
   an all-one-colour frame all return `ok:false` with the reason and write nothing. A pose on a pane that
   is piloting an actor returns a `pose_warnings` entry (the editor re-applies the pilot's camera).
