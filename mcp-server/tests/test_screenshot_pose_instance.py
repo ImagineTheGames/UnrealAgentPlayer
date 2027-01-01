@@ -25,7 +25,7 @@ def sent(monkeypatch, tmp_path):
         async def call_preset(self, func, params, preset=None):
             calls.append((self.port, preset, func))
             if func == "CaptureLevelViewport":
-                with open(params["Filename"], "wb") as fh:
+                with open(params["Filename"], "wb") as fh:  # noqa: ASYNC230
                     fh.write(b"x")
             return json.dumps({"ok": True})
 
@@ -98,5 +98,6 @@ def test_level_viewport_flag_on_a_game_client_is_refused_and_nothing_is_sent(
 
 def test_pose_screenshot_of_a_named_editor_still_reaches_it(sent, monkeypatch, capsys, tmp_path):
     _process(monkeypatch, "editor")
-    _run(capsys, tmp_path, "--location", "1,2,3")
+    rc, body = _run(capsys, tmp_path, "--location", "1,2,3")
+    assert rc == 0 and body["ok"] is True
     assert (NAMED_PORT, cli._contract.DEFAULT_PRESET, "CaptureLevelViewport") in sent
