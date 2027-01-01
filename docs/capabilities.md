@@ -375,6 +375,8 @@ next frame and failed with *"an idle editor viewport never renders one"*.)
   the one that API moves, the result carries `pane_is_unreal_editor_subsystem_pane:false` and a `warning`.
 - `--editor` forces the level viewport even while PIE runs; `--draw-frames N` (default 3) sets how many
   frames are drawn before the readback.
+- A `-game` client cannot do level viewport captures: `screenshot --instance <game client>` with
+  `--editor`, `--pane`, `--location`, `--rotation`, `--look-at` or `--fov` is refused and nothing is sent.
 - **Refused, never faked:** a minimised window / zero-size pane, an orthographic pane given a pose, and
   an all-one-colour frame all return `ok:false` with the reason and write nothing. A pose on a pane that
   is piloting an actor returns a `pose_warnings` entry (the editor re-applies the pilot's camera).

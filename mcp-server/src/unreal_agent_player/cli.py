@@ -969,6 +969,22 @@ def _editor_only_refusal(cmd: str, instance: str | None, target: dict | None) ->
     return None
 
 
+def _level_screenshot_refusal(args, target: dict | None) -> AgentError | None:
+    """An AgentError when `screenshot` asks a -game client for the level viewport [17tm467n6v3].
+
+    `screenshot` itself works on a client, so it is not in _EDITOR_ONLY_CMDS; only the flags
+    served by CaptureLevelViewport do not. `--window` captures from the OS side and is exempt."""
+    if (args.cmd == "screenshot" and target is not None and target.get("role") == "game"
+            and not getattr(args, "window", None) and _wants_level_viewport(args)):
+        return AgentError(
+            ErrorCode.INSTANCE_NOT_FOUND,
+            f"a -game client cannot do this: --editor/--pane/--location/--rotation/--look-at/--fov "
+            f"capture the LEVEL EDITOR viewport, and --instance {args.instance!r} is a game client "
+            f"with none. Drop those flags to capture the client's own view, or drop --instance (or "
+            f"use pid:<editor>) to capture the editor.", recoverable=False)
+    return None
+
+
 def _standalone_instance_selected(args, target: dict | None) -> bool:
     """Is --instance pointing at a standalone `-game` client (not the editor)?
 
@@ -7890,7 +7906,8 @@ def _run_parsed(args) -> int:
         except AgentError as exc:
             _emit(_err(exc))
             return 1
-        refusal = _editor_only_refusal(cmd, args.instance, _INSTANCE_TARGET[0])
+        refusal = (_editor_only_refusal(cmd, args.instance, _INSTANCE_TARGET[0])
+                   or _level_screenshot_refusal(args, _INSTANCE_TARGET[0]))
         if refusal is not None:
             _emit(_err(refusal))
             return 1
